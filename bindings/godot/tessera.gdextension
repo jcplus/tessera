@@ -1,0 +1,8 @@
+[configuration]
+entry_symbol = "tessera_init"
+compatibility_minimum = "4.3"
+
+[libraries]
+macos = "res://addons/tessera/libtessera_godot.dylib"
+linux.x86_64 = "res://addons/tessera/libtessera_godot.so"
+linux.arm64 = "res://addons/tessera/libtessera_godot.so"

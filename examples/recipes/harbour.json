@@ -1,0 +1,22 @@
+{
+  "engine": "world",
+  "options": {"size": 129, "seed": 8},
+  "steps": [
+    {"op": "planet.anchor", "args": {"climate": "boreal", "elevation": 2}},
+    {"op": "terrain.generate", "args": {"preset": "hills", "amplitude": 4, "paint": false}},
+    {"op": "terrain.region", "args": {"tool": "area", "path": [[78, -10], [140, -10], [140, 140], [70, 140], [84, 64]], "amount": -9, "radius": 10}},
+    {"op": "hydro.edge", "args": {"side": "east", "kind": "sea"}},
+    {"op": "hydro.edge", "args": {"side": "north", "kind": "sea", "from": 80, "to": 128}},
+    {"op": "hydro.river", "args": {"x": 20, "z": 110, "rate": 4, "lakes": false}},
+    {"op": "hydro.simulate", "args": {"seconds": 90}},
+    {"op": "terrain.paint", "args": {}},
+    {"op": "flora.scatter", "args": {"circle": {"x": 25, "z": 30, "r": 20}, "style": "mixed", "seed": 2}},
+    {"op": "settlement.develop", "args": {"seed": 31}},
+    {"op": "weather.reset", "args": {"hour": 9, "day_of_year": 170}},
+    {"op": "fauna.populate", "args": {}},
+    {"op": "fauna.ocean", "args": {"schools": 4, "stay": 60}},
+    {"op": "people.populate", "args": {"per_home": 2}},
+    {"op": "simulate", "args": {"seconds": 30, "dt": 0.05}}
+  ],
+  "export": {"formats": ["package", "glb", "preview"], "preview": {"width": 1280, "height": 800, "yaw": 210, "pitch": 38}}
+}

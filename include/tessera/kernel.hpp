@@ -1,0 +1,21 @@
+// Tessera kernel: the protocol every engine speaks.
+//
+// An engine owns its core algorithms and a present() step that turns its
+// state into neutral render packets. The kernel owns everything engines
+// share: JSON, grid channels, records, render packets, device selection,
+// file output and registration. Include the module headers you need, or
+// this header for all of them.
+#pragma once
+
+#include "tessera/kernel/context.hpp"
+#include "tessera/kernel/design.hpp"
+#include "tessera/kernel/engine.hpp"
+#include "tessera/kernel/gpu.hpp"
+#include "tessera/kernel/grid.hpp"
+#include "tessera/kernel/host.hpp"
+#include "tessera/kernel/io.hpp"
+#include "tessera/kernel/json.hpp"
+#include "tessera/kernel/math.hpp"
+#include "tessera/kernel/scene.hpp"
+#include "tessera/kernel/shape.hpp"
+#include "tessera/kernel/sky.hpp"

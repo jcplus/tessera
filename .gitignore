@@ -1,0 +1,14 @@
+build/
+*.dylib
+*.so
+*.dll
+__pycache__/
+.DS_Store
+logs/
+scripts/
+.claude/
+CLAUDE.md
+AGENTS.md
+SOURCE.md
+licence.md
+docs/ALGORITHM-INVENTORY.md

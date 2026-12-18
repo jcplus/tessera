@@ -1,0 +1,84 @@
+#version 450
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer Vertices { float v[]; };
+layout(std430,binding=1) readonly buffer Indices { uint indices[]; };
+layout(std430,binding=2) readonly buffer Uniforms {
+  mat4 vp;
+  vec4 eye, sun, sky, ground, sunc, fog;
+} u;
+layout(std430,binding=3) buffer Visibility { uvec2 hits[]; };
+layout(std430,binding=4) writeonly buffer OutputPixels { uint rgba[]; };
+layout(std430,binding=5) readonly buffer Frame { uvec2 size; uint triangles, clearColor; } f;
+
+vec3 attr(uint vertex, uint offset) {
+  uint k = indices[vertex]*9u + offset;
+  return vec3(v[k],v[k+1u],v[k+2u]);
+}
+vec3 interpolateAttr(uint first, uint offset, vec3 weights) {
+  return attr(first,offset)*weights.x + attr(first+1u,offset)*weights.y + attr(first+2u,offset)*weights.z;
+}
+float edge(vec2 a, vec2 b) { return a.x*b.y - a.y*b.x; }
+vec3 bary(vec2 p, vec2 a, vec2 b, vec2 c, float area) {
+  vec2 w = vec2(edge(b-p,c-p), edge(c-p,a-p))/area;
+  return vec3(w,1.0-w.x-w.y);
+}
+
+void main() {
+  uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u;
+#ifdef PASS_SHADE
+  if (i >= f.size.x*f.size.y) return;
+  uint tri = hits[i].y;
+  if (tri == 0xffffffffu) {
+    rgba[i] = f.clearColor;
+    return;
+  }
+#else
+  uint tri = i;
+  if (tri >= f.triangles) return;
+#endif
+  uint first = 3u*tri;
+  vec2 xy[3];
+  vec3 z, invW;
+  for (uint j = 0u; j < 3u; ++j) {
+    vec4 p = u.vp * vec4(attr(first+j,0u),1.0);
+    if (p.w <= 0.0001) return;
+    invW[j] = 1.0/p.w;
+    xy[j]   = (p.xy*invW[j]*vec2(0.5,-0.5)+0.5)*vec2(f.size);
+    z[j]    = p.z*invW[j];
+  }
+  float area = edge(xy[1]-xy[0],xy[2]-xy[0]);
+  if (abs(area) < 1e-12) return;
+#ifdef PASS_SHADE
+  vec2 pixel = vec2(i%f.size.x,i/f.size.x)+0.5;
+  vec3 w     = bary(pixel,xy[0],xy[1],xy[2],area)*invW;
+  w         /= w.x+w.y+w.z;
+  vec3 view  = u.eye.xyz-interpolateAttr(first,0u,w);
+  vec3 n     = normalize(interpolateAttr(first,3u,w));
+  if (dot(n,view) < 0.0) n = -n;
+  vec3 hemi  = mix(u.ground.rgb,u.sky.rgb,n.y*0.5+0.5);
+  vec3 color = interpolateAttr(first,6u,w)*(hemi*0.62+u.sunc.rgb*max(0.0,dot(n,u.sun.xyz))*0.95);
+  float d    = length(view)*u.fog.w;
+  color      = mix(color,u.fog.rgb,1.0-exp(-d*d));
+  rgba[i]    = packUnorm4x8(vec4(pow(clamp(color,0.0,1.0),vec3(1.0/2.2)),1.0));
+#else
+  // Resolve depth and equal-depth ties separately; no racing colour writes.
+  vec2 lo = min(xy[0],min(xy[1],xy[2]));
+  vec2 hi = max(xy[0],max(xy[1],xy[2]));
+  ivec2 a = ivec2(clamp(floor(lo),vec2(0),vec2(f.size)));
+  ivec2 b = ivec2(clamp(ceil(hi),vec2(0),vec2(f.size)));
+  for (int y = a.y; y < b.y; ++y)
+    for (int x = a.x; x < b.x; ++x) {
+      vec3 w = bary(vec2(x,y)+0.5,xy[0],xy[1],xy[2],area);
+      if (any(lessThan(w,vec3(0)))) continue;
+      precise float depth = dot(w,z);
+      if (depth < -1.0 || depth >= 2.0) continue;
+      uint k   = uint(y)*f.size.x+uint(x);
+      uint key = floatBitsToUint(depth+1.0);
+#ifdef PASS_DEPTH
+      atomicMin(hits[k].x,key);
+#else
+      if (hits[k].x == key) atomicMin(hits[k].y,tri);
+#endif
+    }
+#endif
+}

@@ -1,0 +1,340 @@
+// develop: roads, lots along them, buildings facing the road.
+#include <algorithm>
+#include <cmath>
+#include <map>
+
+#include "settlement.hpp"
+
+namespace tessera::settlement {
+
+// ----------------------------------------------------------------- layout
+// How a place of each density is laid out.
+struct Profile {
+  const char* id;
+  bool grid;
+  double block_u, block_v;
+  int arterial_every;
+  bool alleys;
+  double front_min, front_max, set_min, set_max, depth_min, depth_max, tol, pad;
+};
+
+const Profile kProfiles[] = {{"rural", false, 0, 0, 0, false, 70, 120, 12, 20, 0, 0, 4.5, 1.5},
+                             {"village", false, 0, 0, 0, false, 13, 19, 3, 6, 0, 0, 4, .8},
+                             {"town", true, 52, 40, 3, false, 7, 11, 0, 1.2, 9, 13, 2.5, .6},
+                             {"city", true, 76, 56, 2, true, 16, 30, 0, 0, 14, 22, 2.5, .3}};
+
+Json Settlement::develop(Context& ctx, const Json& a, std::vector<Site>& sites, std::vector<Road>& roads, int group) {
+  const int n = ctx.n;
+  const double pi = M_PI;
+  // Area.
+  Ground g = ground(ctx, roads);
+  Vec2 c{(n - 1) / 2.0, (n - 1) / 2.0};
+  double R = (n - 1) / 2.0;
+  g.inside.assign(size_t(n) * n, 0);
+  int cells = 0;
+  if (a.has("circle") || a.has("path")) {
+    double sx = 0, sz = 0;
+    auto area = read_area(n, a, 10);
+    for (const Area& ar : area) g.inside[size_t(ar.k)] = 1, sx += ar.x, sz += ar.z, ++cells;
+    if (cells) c = {sx / cells, sz / cells};
+    R = 0;
+    for (const Area& ar : area) R = std::max(R, std::hypot(ar.x - c.x, ar.z - c.z));
+  } else
+    for (int z = 2; z < n - 2; ++z)
+      for (int x = 2; x < n - 2; ++x) g.inside[size_t(z) * n + x] = 1, ++cells;
+  if (cells < 400) throw Error("develop needs an area of at least 400 m2");
+  // Density and style from the planet unless given.
+  std::string climate = "temperate", population = "village";
+  double elevation = 0;
+  auto ps = ctx.records.find("planet.state");
+  if (ps != ctx.records.end() && ps->second.is_object()) {
+    climate = ps->second.text("climate", climate), elevation = ps->second.num("elevation", 0);
+    if (ps->second.has("population")) population = ps->second.get("population").text("class", population);
+  }
+  std::string density = a.text("density", "auto"), style = a.text("style", "auto");
+  if (density == "auto") density = population;
+  const Profile* prof = nullptr;
+  for (const Profile& p : kProfiles)
+    if (density == p.id) prof = &p;
+  if (!prof) throw Error("density must be auto, rural, village, town or city");
+  if (style == "auto") {
+    double mean = 0;
+    if (g.h)
+      for (float v : g.h->data) mean += v;
+    style = climate_style(climate, elevation + (g.h ? mean / g.h->data.size() : 0));
+  }
+  int si = style_index(style);
+  if (si < 0 || si > 5) throw Error("style must be auto, alpine, nordic, temperate, mediterranean, desert or tropical");
+  uint32_t seed = uint32_t(a.num("seed", ctx.seed * 7 + 11));
+  Rng r(seed);
+  auto rr = [&](double lo, double hi) { return lo + (hi - lo) * r(); };
+  bool level = a.flag("level", true), clear = a.flag("clear", true);
+  const size_t first_road = roads.size();
+  std::vector<double> caps(roads.size(), 1e9);
+  std::vector<uint8_t> mains(roads.size(), 0);
+  auto dry = [&](Vec2 p) {
+    if (p.x < 1 || p.z < 1 || p.x > n - 2 || p.z > n - 2) return false;
+    int k = ctx.index(p.x, p.z);
+    if (!g.inside[size_t(k)] || (g.dep && g.dep->data[size_t(k)] > .3f)) return false;
+    if (!g.h || !prof->grid) return true;  // routed roads already pick their way
+    double gx = ctx.height(p.x + 1, p.z) - ctx.height(p.x - 1, p.z), gz = ctx.height(p.x, p.z + 1) - ctx.height(p.x, p.z - 1);
+    return std::hypot(gx, gz) / 2 < .3;
+  };
+  // Keep only the runs of a line that lie on usable land.
+  auto add_runs = [&](const std::vector<Vec2>& line, int cls, double cap, bool main) {
+    std::vector<Vec2> run;
+    auto flush = [&] {
+      if (run.size() >= 2 && length(run) >= 12) {
+        roads.push_back({cls, kRoads[cls].width, run, group});
+        caps.push_back(cap), mains.push_back(main);
+      }
+      run.clear();
+    };
+    for (const Vec2& p : resample(line, 2)) {
+      if (dry(p)) run.push_back(p);
+      else flush();
+    }
+    flush();
+  };
+  if (prof->grid) {
+    double th = a.has("angle") ? a.num("angle", 0) * pi / 180 : r() * pi / 2;
+    Vec2 U{std::cos(th), std::sin(th)}, V{-std::sin(th), std::cos(th)};
+    double E = R * 1.5;
+    auto line = [&](double off, bool along_u) {
+      std::vector<Vec2> pts;
+      for (double t = -E; t <= E; t += 2) {
+        Vec2 d = along_u ? U : V, o = along_u ? V : U;
+        pts.push_back({c.x + d.x * t + o.x * off, c.z + d.z * t + o.z * off});
+      }
+      return pts;
+    };
+    double alley = prof->alleys ? kRoads[kAlley].width / 2 + 1.5 : 1.5;
+    for (int j = -int(E / prof->block_v) - 1; j <= int(E / prof->block_v) + 1; ++j) {
+      int cls = j % prof->arterial_every == 0 ? kArterial : kStreet;
+      add_runs(line(j * prof->block_v, true), cls, prof->block_v / 2 - kRoads[cls].width / 2 - alley, cls == kArterial);
+      if (prof->alleys) add_runs(line((j + .5) * prof->block_v, true), kAlley, 0, false);
+    }
+    for (int i = -int(E / prof->block_u) - 1; i <= int(E / prof->block_u) + 1; ++i) {
+      int cls = i % prof->arterial_every == 0 ? kArterial : kStreet;
+      add_runs(line(i * prof->block_u, false), cls, prof->block_u / 2 - kRoads[cls].width / 2 - 1.5, cls == kArterial);
+    }
+  } else {
+    // A main road across the place, then side roads off it.
+    double phi = a.has("angle") ? a.num("angle", 0) * pi / 180 : r() * pi;
+    Vec2 dir{std::cos(phi), std::sin(phi)};
+    auto edge = [&](double sgn) {
+      double t = 1e9;
+      for (int ax = 0; ax < 2; ++ax) {
+        double dv = (ax ? dir.z : dir.x) * sgn, cv = ax ? c.z : c.x;
+        if (std::fabs(dv) > 1e-9) t = std::min(t, ((dv > 0 ? n - 2.0 : 1.0) - cv) / dv);
+      }
+      return Vec2{c.x + dir.x * sgn * t, c.z + dir.z * sgn * t};
+    };
+    int main_cls = kCountry;
+    add_runs(route(ctx, edge(-1), edge(1), 40), main_cls, 1e9, true);
+    size_t mains_end = roads.size();
+    double main_len = 0;
+    for (size_t i = first_road; i < mains_end; ++i) main_len += length(roads[i].path);
+    int sides = prof->id == std::string("village") ? std::max(2, int(main_len / 30)) : 2 + int(r() * 2);
+    std::vector<double> used;
+    for (int s = 0, tries = 0; s < sides && tries < 40 && mains_end > first_road; ++tries) {
+      const Road& m = roads[first_road + size_t(r() * (mains_end - first_road)) % (mains_end - first_road)];
+      auto pts = resample(m.path, 1);
+      if (pts.size() < 30) continue;
+      size_t at = 10 + size_t(r() * (pts.size() - 20));
+      Vec2 p = pts[at], q = pts[std::min(pts.size() - 1, at + 3)], o = pts[at > 3 ? at - 3 : 0];
+      double tx = q.x - o.x, tz = q.z - o.z, tl = std::hypot(tx, tz);
+      if (tl < 1e-6) continue;
+      bool close = false;
+      bool village = prof->id == std::string("village");
+      for (size_t k = 0; k < used.size(); k += 2) close |= std::hypot(p.x - used[k], p.z - used[k + 1]) < (village ? 24 : 40);
+      if (close) continue;
+      double first = r() < .5 ? -1 : 1;
+      bool made = false;
+      for (double side : {first, -first}) {  // villages often cross the main road
+        if (side != first && (!village || r() < .4)) break;
+        double len = std::min(R, village ? rr(35, 70) : rr(60, 110));
+        Vec2 tgt{p.x - tz / tl * side * len, p.z + tx / tl * side * len};
+        tgt.x = clamp(tgt.x, 6, n - 7), tgt.z = clamp(tgt.z, 6, n - 7);
+        if (std::hypot(tgt.x - p.x, tgt.z - p.z) < 20) continue;
+        size_t before = roads.size();
+        add_runs(route(ctx, p, tgt, 40), village ? kLane : kTrack, 1e9, false);
+        made |= roads.size() > before;
+      }
+      if (made) used.push_back(p.x), used.push_back(p.z), ++s;
+    }
+  }
+  if (roads.size() == first_road) throw Error("no room for roads here: the area is under water, too steep or too small");
+  if (level) level_roads(ctx, roads, first_road);
+  for (size_t i = first_road; i < roads.size(); ++i) reserve(g, roads[i], 0);
+  // Lots along both sides of every road that takes frontages.
+  std::vector<Lot> lots;
+  for (size_t i = first_road; i < roads.size(); ++i) {
+    const Road& rd = roads[i];
+    if (rd.cls == kAlley || rd.cls == kPath) continue;
+    auto pts = resample(rd.path, 1);
+    if (pts.size() < 10) continue;
+    double L = double(pts.size() - 1), margin = prof->grid ? 6 : 4;
+    for (int side : {-1, 1}) {
+      double t = margin + (prof->grid ? 0 : rr(0, prof->front_min * .6));
+      while (true) {
+        double f = std::round(rr(prof->front_min, prof->front_max) * 2) / 2;
+        if (t + f > L - margin) break;
+        size_t at = size_t(std::lround(t + f / 2));
+        Vec2 q = pts[std::min(pts.size() - 1, at + 2)], o = pts[at >= 2 ? at - 2 : 0];
+        double tx = q.x - o.x, tz = q.z - o.z, tl = std::hypot(tx, tz);
+        if (tl > 1e-6) {
+          Lot lot;
+          lot.p = pts[at], lot.t = {tx / tl, tz / tl}, lot.n = {-tz / tl * side, tx / tl * side};
+          lot.f = f, lot.cap = caps[i], lot.half = rd.width / 2, lot.cls = rd.cls, lot.main = mains[i];
+          lot.dist = std::hypot(lot.p.x - c.x, lot.p.z - c.z);
+          lots.push_back(lot);
+        }
+        t += f;
+      }
+    }
+  }
+  std::stable_sort(lots.begin(), lots.end(), [](const Lot& x, const Lot& y) { return x.dist < y.dist; });
+  // Buildings.
+  std::string town_style = style;
+  std::vector<std::string> specials;
+  if (density == "village") specials = {"inn", "shop", "chapel"};
+  if (density == "town") specials = {"chapel", "inn"};
+  std::vector<Site> added;
+  std::map<std::string, int> rejects;
+  auto make = [&](const std::string& type, const Lot& lot, Site& s) -> bool {
+    const Kind& k = *kind_of(type);
+    double w = k.w, d = k.d, set = std::max(.8, rr(prof->set_min, prof->set_max));
+    int fl = k.floors;
+    bool grid = prof->grid;
+    double room = grid ? lot.f : lot.f - 3;
+    if (type == "house") w = rr(7.5, 10.5), d = rr(7, 9), fl = r() < .6 ? 2 : 1;
+    else if (type == "farmhouse") w = rr(11, 14), d = rr(8.5, 10), fl = 2;
+    else if (type == "terrace") w = lot.f, d = rr(prof->depth_min, prof->depth_max), fl = 2 + int(r() * 3);
+    else if (type == "shop") w = grid ? lot.f : 9, d = grid ? rr(prof->depth_min, prof->depth_max) : 10, fl = 2 + int(r() * 2);
+    else if (type == "inn") w = grid ? lot.f : 12, d = grid ? rr(prof->depth_min, prof->depth_max) : 10, fl = 3;
+    else if (type == "chapel") w = 9.5, d = 16, fl = 1;
+    else if (type == "apartment") w = lot.f - .4, d = rr(14, 20), fl = 5 + int(r() * 6);
+    else if (type == "office") {
+      w = lot.f - .4, d = rr(16, 22);
+      double base = 30 - 22 * std::min(1.0, lot.dist / (.45 * R));
+      fl = std::clamp(int(base * rr(.7, 1.3)), 6, 32);
+    }
+    w = std::min(w, room), d = std::min(d, lot.cap - set);
+    w = std::floor(w * 2) / 2, d = std::floor(d * 2) / 2;
+    if (w < 5 || d < 5) return false;
+    s = Site();
+    s.type = type, s.w = w, s.d = d, s.floors = fl, s.group = group;
+    if (density == "city" && (type == "office" || type == "apartment"))
+      s.style = type == "office" ? (r() < .6 ? "glass" : "concrete")
+                                 : (style == "temperate" || style == "nordic" || style == "alpine") && r() < .7 ? "brick" : "concrete";
+    else s.style = town_style;
+    double out = lot.half + set + d / 2;
+    s.x = lot.p.x + lot.n.x * out, s.z = lot.p.z + lot.n.z * out;
+    s.yaw = std::atan2(-lot.n.x, -lot.n.z);
+    finish(s);
+    return true;
+  };
+  auto pad_for = [&](const Site& s, const Site& q) {
+    bool row = kind_of(s.type) && kind_of(q.type) && kind_of(s.type)->party && kind_of(q.type)->party;
+    return row ? -.05 : prof->pad;
+  };
+  std::vector<Road> paths;
+  auto try_site = [&](Site& s, double path_width) -> bool {
+    std::string issue = footprint_issue(g, s, prof->tol);
+    if (issue.empty()) {
+      for (const Site& q : sites)
+        if (overlaps(s, q, pad_for(s, q))) issue = "occupied";
+      for (const Site& q : added)
+        if (issue.empty() && overlaps(s, q, pad_for(s, q))) issue = "occupied";
+    }
+    if (issue.empty() && !clear && on_plants(ctx, s)) issue = "plants";
+    Road path;
+    double reach = 0;
+    if (issue.empty()) {
+      std::vector<Road> all(roads.begin(), roads.end());
+      reach = door_reach(s, all);
+      if (reach > 30) issue = "no_road";
+      else if (reach > .3) {
+        std::vector<Site> others = sites;
+        others.insert(others.end(), added.begin(), added.end());
+        if (!door_path(g, s, others, reach + .7, path_width, path)) issue = "door_blocked";
+      }
+    }
+    if (!issue.empty()) {
+      ++rejects[issue];
+      return false;
+    }
+    added.push_back(s);
+    if (reach > .3) {
+      reserve(g, path, .2);
+      paths.push_back(path);
+    }
+    return true;
+  };
+  for (const Lot& lot : lots) {
+    if (sites.size() + added.size() >= 2000) {
+      ++rejects["limit"];
+      break;
+    }
+    Site s;
+    bool placed = false;
+    if (!specials.empty() && lot.dist < .45 * R && (lot.main || prof->grid) && make(specials.front(), lot, s) && try_site(s, 1.6)) {
+      specials.erase(specials.begin());
+      placed = true;
+    }
+    if (placed) continue;
+    std::string type;
+    if (density == "rural") type = r() < .8 ? "farmhouse" : "house";
+    else if (density == "village") type = lot.dist > .6 * R && r() < .3 ? "farmhouse" : "house";
+    else if (density == "town") type = (lot.cls == kArterial || lot.main) && r() < .7 ? "shop" : "terrace";
+    else type = lot.dist < .45 * R ? (r() < .85 ? "office" : "apartment") : (r() < .8 ? "apartment" : "office");
+    if (!make(type, lot, s)) {
+      ++rejects["small_lot"];
+      continue;
+    }
+    bool farm = type == "farmhouse";
+    if (!try_site(s, farm ? 3 : 1.6)) continue;
+    if (farm) {  // a barn beside the farmhouse, its doors to the road as well
+      const Site home = s;
+      for (int dir : {1, -1}) {
+        Site barn;
+        barn.type = "barn", barn.style = s.style, barn.group = group, barn.floors = 1;
+        barn.w = std::round(rr(12, 16) * 2) / 2, barn.d = std::round(rr(9, 11) * 2) / 2;
+        double along = home.w / 2 + 5 + barn.w / 2, back = rr(1, 5) + (barn.d - home.d) / 2;
+        barn.x = home.x + lot.t.x * dir * along + lot.n.x * back, barn.z = home.z + lot.t.z * dir * along + lot.n.z * back;
+        barn.yaw = home.yaw;
+        finish(barn);
+        if (try_site(barn, 3)) break;
+      }
+    }
+  }
+  // Every door must reach a road or a path.
+  std::vector<Road> all = roads;
+  all.insert(all.end(), paths.begin(), paths.end());
+  int unconnected = 0;
+  for (const Site& s : added)
+    if (door_reach(s, all) > .6) ++unconnected;
+  if (level)
+    for (const Site& s : added) level_site(ctx, s, g.reserved);
+  roads.insert(roads.end(), paths.begin(), paths.end());
+  int cut = clear_plants(ctx, added, roads, first_road);
+  sites.insert(sites.end(), added.begin(), added.end());
+  write(ctx, sites, roads);
+  Json out = Json::object();
+  out["ok"] = !added.empty();
+  out["group"] = group, out["density"] = density, out["style"] = style;
+  out["buildings"] = added.size(), out["roads"] = roads.size() - first_road - paths.size(), out["paths"] = paths.size();
+  double total = 0;
+  for (size_t i = first_road; i < roads.size(); ++i) total += length(roads[i].path);
+  out["road_length"] = std::round(total);
+  std::map<std::string, int> types;
+  int tallest = 0;
+  for (const Site& s : added) ++types[s.type], tallest = std::max(tallest, s.floors);
+  for (auto& [k, v] : types) out["types"][k] = v;
+  out["tallest"] = tallest, out["unconnected"] = unconnected, out["plants_cleared"] = cut;
+  for (auto& [k, v] : rejects) out["rejected"][k] = v;
+  return out;
+}
+
+}  // namespace tessera::settlement

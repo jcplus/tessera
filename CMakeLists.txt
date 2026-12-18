@@ -1,0 +1,189 @@
+cmake_minimum_required(VERSION 3.20)
+project(tessera VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+option(TESSERA_GPU "Build the GPU backend where the platform has one" ON)
+option(TESSERA_VULKAN "Use an installed Vulkan SDK and glslc instead of the default backend" OFF)
+if(EMSCRIPTEN)
+  set(TESSERA_GPU OFF)
+  add_compile_options(-fexceptions)
+endif()
+include(cmake/Backends.cmake)
+
+# Every builtin engine: one directory each under engines/.
+set(TESSERA_ENGINES world planet terrain weather hydro flora settlement navigation fauna people physics render)
+
+# Kernel: protocol, JSON, host, C ABI, file formats, device layer, bodies.
+file(GLOB KERNEL_SOURCES CONFIGURE_DEPENDS src/kernel/*.cpp src/kernel/io/*.cpp src/body/*.cpp src/plant/*.cpp)
+list(FILTER KERNEL_SOURCES EXCLUDE REGEX "gpu_none\\.cpp$")
+if(TESSERA_VULKAN)
+  if(NOT TESSERA_GPU)
+    message(FATAL_ERROR "TESSERA_VULKAN requires TESSERA_GPU")
+  endif()
+  find_package(Vulkan REQUIRED)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  find_program(TESSERA_GLSLC glslc HINTS "$ENV{VULKAN_SDK}/bin" REQUIRED)
+  set(spirv "${CMAKE_CURRENT_BINARY_DIR}/pipelines.inc")
+  add_custom_command(OUTPUT "${spirv}"
+    COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spirv.py" "${TESSERA_GLSLC}" "${spirv}"
+    DEPENDS tools/embed_spirv.py src/kernel/vulkan/probe.comp engines/hydro/transport.comp engines/render/raster.comp
+    VERBATIM)
+  list(APPEND KERNEL_SOURCES src/kernel/vulkan/backend.cpp "${spirv}")
+elseif(APPLE AND TESSERA_GPU)
+  enable_language(OBJCXX)
+  list(APPEND KERNEL_SOURCES src/kernel/gpu_metal.mm)
+  set_source_files_properties(src/kernel/gpu_metal.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+else()
+  list(APPEND KERNEL_SOURCES src/kernel/gpu_none.cpp)
+endif()
+
+add_library(tessera_kernel OBJECT ${KERNEL_SOURCES})
+target_include_directories(tessera_kernel PUBLIC include PRIVATE src/kernel)
+
+if(TESSERA_VULKAN)
+  target_include_directories(tessera_kernel PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+  target_link_libraries(tessera_kernel PRIVATE Vulkan::Vulkan)
+endif()
+
+function(tessera_link target)
+  target_include_directories(${target} PUBLIC include)
+  if(TESSERA_VULKAN)
+    target_link_libraries(${target} PRIVATE Vulkan::Vulkan)
+  elseif(APPLE AND TESSERA_GPU)
+    target_link_libraries(${target} PRIVATE "-framework Metal" "-framework Foundation")
+  endif()
+  target_link_libraries(${target} PRIVATE ${CMAKE_DL_LIBS})
+  # Object libraries are linked directly, so forward the matching static dependencies.
+  if(TESSERA_WITH_JOLT AND target MATCHES "^tessera(_physics|_cli|_web|_godot)?$")
+    target_link_libraries(${target} PRIVATE Jolt)
+  endif()
+  if(TESSERA_WITH_MANIFOLD AND target MATCHES "^tessera(_settlement|_cli|_web|_godot)?$")
+    target_link_libraries(${target} PRIVATE manifold)
+  endif()
+endfunction()
+
+foreach(engine ${TESSERA_ENGINES})
+  file(GLOB engine_sources CONFIGURE_DEPENDS engines/${engine}/*.cpp)
+  add_library(tessera_engine_${engine} OBJECT ${engine_sources})
+  target_include_directories(tessera_engine_${engine} PUBLIC include PRIVATE engines/${engine})
+  list(APPEND ENGINE_OBJECTS $<TARGET_OBJECTS:tessera_engine_${engine}>)
+endforeach()
+
+if(TESSERA_WITH_JOLT)
+  target_link_libraries(tessera_engine_physics PRIVATE Jolt)
+  target_compile_definitions(tessera_engine_physics PRIVATE TESSERA_WITH_JOLT)
+endif()
+if(TESSERA_WITH_MANIFOLD)
+  target_link_libraries(tessera_engine_settlement PRIVATE manifold)
+  target_compile_definitions(tessera_engine_settlement PRIVATE TESSERA_WITH_MANIFOLD)
+endif()
+
+if(TESSERA_WITH_JOLT AND TESSERA_WITH_MANIFOLD)
+  target_compile_definitions(tessera_engine_physics PRIVATE TESSERA_MESH_COLLISION)
+  target_compile_definitions(tessera_engine_settlement PRIVATE TESSERA_MESH_COLLISION)
+endif()
+
+if(EMSCRIPTEN)
+  add_executable(tessera_web $<TARGET_OBJECTS:tessera_kernel> ${ENGINE_OBJECTS})
+  tessera_link(tessera_web)
+  set_target_properties(tessera_web PROPERTIES OUTPUT_NAME tessera SUFFIX ".mjs")
+  target_link_options(tessera_web PRIVATE --no-entry -fexceptions
+    -sMODULARIZE=1 -sEXPORT_ES6=1 -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=2097152
+    -sEXPORTED_FUNCTIONS=_ts_open,_ts_call,_ts_free,_ts_close,_ts_tick,_ts_version,_ts_channel,_malloc,_free
+    -sEXPORTED_RUNTIME_METHODS=ccall,UTF8ToString,getValue,setValue,stringToNewUTF8)
+  configure_file(bindings/wasm/host.mjs host.mjs COPYONLY)
+  find_program(TESSERA_NODE node NO_CMAKE_FIND_ROOT_PATH)
+  if(TESSERA_NODE)
+    enable_testing()
+    add_test(NAME wasm_session COMMAND "${TESSERA_NODE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm.mjs" "${CMAKE_CURRENT_BINARY_DIR}/host.mjs")
+  endif()
+  return()
+endif()
+
+# Full middleware: world + every builtin branch.
+add_library(tessera SHARED $<TARGET_OBJECTS:tessera_kernel> ${ENGINE_OBJECTS})
+tessera_link(tessera)
+
+# Each branch engine alone is a complete middleware library as well. The
+# render engine is linked in so exports can include previews.
+foreach(engine ${TESSERA_ENGINES})
+  if(NOT engine STREQUAL "world" AND NOT engine STREQUAL "render")
+    add_library(tessera_${engine} SHARED $<TARGET_OBJECTS:tessera_kernel>
+                $<TARGET_OBJECTS:tessera_engine_${engine}> $<TARGET_OBJECTS:tessera_engine_render>)
+    tessera_link(tessera_${engine})
+  endif()
+endforeach()
+add_library(tessera_render SHARED $<TARGET_OBJECTS:tessera_kernel> $<TARGET_OBJECTS:tessera_engine_render>)
+tessera_link(tessera_render)
+
+# The CLI links the objects directly: it uses the C++ kernel API as well.
+add_executable(tessera_cli tools/tessera.cpp $<TARGET_OBJECTS:tessera_kernel> ${ENGINE_OBJECTS})
+set_target_properties(tessera_cli PROPERTIES OUTPUT_NAME tessera)
+tessera_link(tessera_cli)
+
+# Example external engine (plain C).
+add_library(tessera_example_external SHARED examples/external/stones.c)
+target_include_directories(tessera_example_external PRIVATE include)
+
+enable_testing()
+add_test(NAME suite COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/run.py --bin $<TARGET_FILE_DIR:tessera_cli>)
+
+install(TARGETS tessera tessera_cli LIBRARY DESTINATION lib RUNTIME DESTINATION bin)
+install(FILES include/tessera/tessera.h include/tessera/kernel.hpp DESTINATION include/tessera)
+install(DIRECTORY include/tessera/kernel include/tessera/body include/tessera/plant DESTINATION include/tessera)
+
+# Editor adapters use the same session and C ABI as the native smoke test.
+add_executable(tessera_session_test tests/session.cpp)
+target_include_directories(tessera_session_test PRIVATE bindings)
+target_link_libraries(tessera_session_test PRIVATE tessera)
+add_test(NAME session COMMAND tessera_session_test)
+
+if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  if(APPLE)
+    set(ue_platform Mac)
+  else()
+    set(ue_platform Linux)
+  endif()
+  set(ue_plugin "${CMAKE_CURRENT_BINARY_DIR}/unreal/Tessera")
+  set(ue_module "${ue_plugin}/Source/TesseraRuntime")
+  add_custom_target(tessera_unreal
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/bindings/unreal/Tessera" "${ue_plugin}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${ue_module}/tessera" "${ue_plugin}/Binaries/${ue_platform}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/bindings/session.hpp" "${ue_module}/"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/include/tessera/tessera.h" "${ue_module}/tessera/"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:tessera>" "${ue_plugin}/Binaries/${ue_platform}/"
+    DEPENDS tessera VERBATIM)
+
+  # The embedding project may supply its own godot-cpp target.
+  if(TARGET godot-cpp)
+    add_library(tessera_godot SHARED bindings/godot/extension.cpp $<TARGET_OBJECTS:tessera_kernel> ${ENGINE_OBJECTS})
+    tessera_link(tessera_godot)
+    target_include_directories(tessera_godot PRIVATE bindings)
+    target_link_libraries(tessera_godot PRIVATE godot-cpp)
+    set_target_properties(tessera_godot PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/godot/addons/tessera")
+    configure_file(bindings/godot/tessera.gdextension godot/addons/tessera/tessera.gdextension COPYONLY)
+  endif()
+endif()
+
+if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(unity_package "${CMAKE_CURRENT_BINARY_DIR}/unity/com.tessera.world")
+  if(APPLE)
+    set(unity_platform macOS)
+  else()
+    set(unity_platform Linux)
+  endif()
+  set(unity_native "${unity_package}/Runtime/Plugins/${unity_platform}")
+  add_custom_target(tessera_unity
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/bindings/unity" "${unity_package}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/bindings/csharp/Tessera.cs" "${unity_package}/Runtime/"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${unity_native}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:tessera>" "${unity_native}/"
+    DEPENDS tessera VERBATIM)
+endif()

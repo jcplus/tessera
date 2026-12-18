@@ -1,0 +1,33 @@
+{
+  "engine": "world",
+  "options": {"size": 193, "seed": 21, "device": "auto"},
+  "steps": [
+    {"op": "planet.anchor", "args": {"climate": "temperate", "elevation": 120}},
+    {"op": "terrain.generate", "args": {"amplitude": 12, "scale": 70, "octaves": 5}},
+    {"op": "terrain.route", "args": {"tool": "channel", "path": [[20, 15], [70, 60], [96, 110], [150, 175]], "radius": 5, "amount": -3}},
+    {"op": "terrain.region", "args": {"tool": "mesa", "circle": {"x": 140, "z": 60, "r": 18}, "amount": 0}},
+    {"op": "terrain.route", "args": {"tool": "road", "path": [[140, 60], [110, 90], [60, 140]], "radius": 2.5}},
+    {"op": "hydro.port", "args": {"x": 21, "z": 16, "kind": "source", "rate": 25}},
+    {"op": "hydro.port", "args": {"x": 149, "z": 174, "kind": "outlet", "rate": 40}},
+    {"op": "hydro.simulate", "args": {"seconds": 120}},
+    {"op": "terrain.paint", "args": {"keep": true}},
+    {"op": "flora.scatter", "args": {"circle": {"x": 55, "z": 120, "r": 35}, "style": "mixed", "seed": 3}},
+    {"op": "flora.scatter", "args": {"path": [[20, 15], [70, 60], [96, 110], [150, 175]], "radius": 9, "style": "wetland"}},
+    {"op": "flora.avenue", "args": {"path": [[140, 60], [110, 90], [60, 140]], "kind": "cherry", "spacing": 7, "double": true, "offset": 4.5}},
+    {"op": "settlement.develop", "args": {"density": "village", "seed": 31}},
+    {"op": "weather.reset", "args": {"hour": 8, "day_of_year": 140}},
+    {"op": "fauna.populate", "args": {}},
+    {"op": "people.populate", "args": {"per_home": 2}},
+    {"op": "simulate", "args": {"seconds": 30, "dt": 0.05}},
+    {"op": "navigation.path", "args": {"from": [60, 140], "to": [120, 70]}}
+  ],
+  "export": {
+    "profile": "generic",
+    "preview": {
+      "width": 1280,
+      "height": 800,
+      "yaw": 25,
+      "pitch": 40
+    }
+  }
+}

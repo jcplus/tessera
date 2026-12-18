@@ -1,0 +1,275 @@
+// Settlement engine: ops, records and presentation.
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <map>
+#include <tuple>
+
+#include "settlement.hpp"
+
+namespace tessera::settlement {
+
+Json Settlement::describe() const {
+  Json d = Json::object();
+  d["name"] = "settlement";
+  d["version"] = kVersion;
+  d["summary"] = "Roads and buildings: whole places laid out by the planet's population and climate, single buildings, castles.";
+  d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "hydro.depth", "flora.instances", "planet.state"});
+  d["writes"] = Json::list(std::vector<std::string>{"settlement.sites", "settlement.roads", "terrain.height (level roads and platforms)", "flora.instances"});
+#ifdef TESSERA_MESH_COLLISION
+  d["reads"].push("physics.bodies");
+  d["writes"].push("settlement.colliders");
+#endif
+  d["presents"] = true;
+#ifdef TESSERA_WITH_MANIFOLD
+  d["walls"] = "manifold";
+#else
+  d["walls"] = "builtin";
+#endif
+  std::vector<std::string> types, styles, classes;
+  for (const Kind& k : kKinds) types.push_back(k.id);
+  for (const auto& f : kFort) types.push_back(f.first);
+  for (const Style& s : kStyles) styles.push_back(s.id);
+  for (const RoadClass& r : kRoads) classes.push_back(r.id);
+  d["types"] = Json::list(types);
+  d["styles"] = Json::list(styles);
+  d["road_classes"] = Json::list(classes);
+  d["densities"] = Json::list(std::vector<std::string>{"rural", "village", "town", "city"});
+  Json& o = d["ops"];
+  o["reset"] = op_spec("Remove all buildings and roads.", Json());
+  o["develop"] = op_spec("Lay out a place: roads, then lots along them, then buildings that face the road.", Json::parse(R"J({
+    "density":"auto (planet.state population) | rural | village | town | city",
+    "style":"auto (planet climate) | alpine | nordic | temperate | mediterranean | desert | tropical",
+    "circle":"{x,z,r} area, default the whole map","path":"or a closed area [[x,z],...]",
+    "angle":"street grid direction in degrees (town, city)","seed":"int","clear":"remove plants in the way, default true",
+    "level":"level road beds and building platforms, default true"})J"));
+  o["road"] = op_spec("Add one road.", Json::parse(R"J({"class":"arterial|street|road|lane|alley|track|path, default street",
+    "path":"[[x,z],...]","from":"or [x,z], routed over the land","to":"[x,z]","width":"metres, default by class",
+    "level":"default true"})J"));
+  o["place"] = op_spec("Place one building, a castle or a rampart.", Json::parse(R"J({
+    "mode":"single|castle|rampart","x":"centre or start","z":"centre or start","to":"{x,z} end of a rampart",
+    "type":"building type","style":"building style","w":"width","d":"depth","floors":"1..40",
+    "yaw":"degrees; without it a single building turns its door to the nearest road","theme":"castle colours 0..2",
+    "extent":"castle radius, default 16","seed":"castle variant","clear":"remove plants in the footprint",
+    "fortify":"castle walls, default true","strict":"reject if any piece fails"})J"));
+  o["solid"] = op_spec("Manifold: export one watertight building or a local terrain boolean, without editing the map.", Json::parse(R"J({
+    "index":"zero-based settlement.sites index, default 0","operation":"building (default), union, intersection, above (building minus terrain), cut (terrain minus building)",
+    "margin":"local terrain patch margin in metres, 0..64, default 2","format":"mesh (indexed positions and triangles), obj or glb (base64)"})J"));
+  o["remove"] = op_spec("Remove a group of buildings and roads.", Json::parse(R"({"group":"group id"})"));
+  o["stats"] = op_spec("Counts per type, roads per class.", Json());
+  return d;
+}
+
+Json Settlement::call(Context& ctx, const std::string& op, const Json& a) {
+  if (op == "solid") {
+#ifdef TESSERA_WITH_MANIFOLD
+    auto it   = ctx.records.find("settlement.sites");
+    int index = a.integer("index",0);
+    if (it == ctx.records.end() || index < 0 || size_t(index) >= it->second.size())
+      throw Error("invalid building index");
+    return solid_mesh(ctx,site_from(it->second[index]),a);
+#else
+    throw Error("solid export requires a Manifold build");
+#endif
+  }
+  ctx.ensure_size();
+  auto sites = read_sites(ctx);
+  auto roads = read_roads(ctx);
+  if (op == "reset") {
+    write(ctx, {}, {});
+    return stats(ctx);
+  }
+  if (op == "stats") return stats(ctx);
+  if (op == "remove") {
+    int g = a.integer("group", 0);
+    std::vector<Site> keep;
+    std::vector<Road> keep_roads;
+    for (auto& s : sites)
+      if (s.group != g) keep.push_back(s);
+    for (auto& r : roads)
+      if (r.group != g) keep_roads.push_back(r);
+    write(ctx, keep, keep_roads);
+    Json r = stats(ctx);
+    r["removed"] = sites.size() - keep.size() + roads.size() - keep_roads.size();
+    return r;
+  }
+  int group = 1;
+  for (auto& b : sites) group = std::max(group, b.group + 1);
+  for (auto& r : roads) group = std::max(group, r.group + 1);
+  if (op == "develop") return develop(ctx, a, sites, roads, group);
+  if (op == "road") return add_road(ctx, a, sites, roads, group);
+  if (op == "place") return place(ctx, a, sites, roads, group);
+  throw Error("settlement has no op '" + op + "'");
+}
+
+#ifdef TESSERA_MESH_COLLISION
+// Build only when physics is active, once per distinct local model. Site
+// transforms stay in settlement.sites so terrain changes need no re-meshing.
+bool Settlement::tick(Context& ctx, double) {
+  auto bodies = ctx.records.find("physics.bodies");
+  auto sites  = ctx.records.find("settlement.sites");
+  if (bodies == ctx.records.end() || !bodies->second.size() ||
+      sites == ctx.records.end() || !sites->second.size() ||
+      ctx.records.count("settlement.colliders")) return false;
+  using Key = std::tuple<std::string,std::string,double,double,int,int>;
+  std::map<Key,size_t> variants;
+  Json meshes = Json::array(), refs = Json::array();
+  for (const auto& item : sites->second.items()) {
+    auto b = site_from(item);
+    auto [it,added] = variants.emplace(Key{b.type,b.style,b.w,b.d,b.floors,b.theme},meshes.size());
+    if (added) meshes.push(collision_mesh(b));
+    refs.push(it->second);
+  }
+  Json data      = Json::object();
+  data["meshes"] = std::move(meshes);
+  data["refs"]   = std::move(refs);
+  ctx.records["settlement.colliders"] = std::move(data);
+  ctx.touch("settlement.colliders");
+  return false;
+}
+#endif
+
+void Settlement::present(Context& ctx, Scene& scene) {
+  auto sites = read_sites(ctx);
+  std::map<std::string, bool> made;
+  for (const Site& b : sites) {
+    char key[200];
+    if (is_fort(b.type))
+      std::snprintf(key, sizeof key, "settlement.%s.%gx%gx%d.%d", b.type.c_str(), std::round(b.w * 100) / 100, std::round(b.d * 100) / 100, b.floors, b.theme);
+    else
+      std::snprintf(key, sizeof key, "settlement.%s.%s.%gx%gx%d", b.type.c_str(), b.style.c_str(), std::round(b.w * 100) / 100, std::round(b.d * 100) / 100, b.floors);
+    if (!made.count(key)) {
+      Mesh m = is_fort(b.type) ? fortification(b) : building(b);
+      m.name = key;
+      scene.add(std::move(m));
+      made[key] = true;
+    }
+    Instance in;
+    in.x = float(b.x), in.z = float(b.z), in.yaw = float(b.yaw);
+    in.y = float(ctx.height(b.x, b.z));
+    double tint = std::sin(b.x * 12.9898 + b.z * 78.233) * 43758.5453;
+    tint = tint - std::floor(tint);
+    in.r = float(.95 + .1 * tint), in.g = float(.96 + .08 * tint), in.b = float(.97 + .06 * (1 - tint));
+    scene.instances[key].push_back(in);
+  }
+  auto roads = read_roads(ctx);
+  if (!roads.empty()) {
+    Mesh m = road_mesh(ctx, roads);
+    m.name = "settlement.roads";
+    scene.add(std::move(m));
+  }
+}
+
+std::vector<Site> Settlement::read_sites(Context& ctx) {
+  std::vector<Site> out;
+  for (const auto& s : ctx.record("settlement.sites").items()) out.push_back(site_from(s));
+  return out;
+}
+
+std::vector<Road> Settlement::read_roads(Context& ctx) {
+  std::vector<Road> out;
+  for (const auto& r : ctx.record("settlement.roads").items()) out.push_back(road_from(r));
+  return out;
+}
+
+void Settlement::write(Context& ctx, const std::vector<Site>& sites, const std::vector<Road>& roads) {
+  Json list = Json::array(), rl = Json::array();
+  for (const auto& s : sites) list.push(to_json(s));
+  for (const auto& r : roads) rl.push(to_json(r));
+  if (ctx.records.erase("settlement.colliders")) ctx.touch("settlement.colliders");
+  ctx.records["settlement.sites"] = list;
+  ctx.records["settlement.roads"] = rl;
+  ctx.touch("settlement.sites"), ctx.touch("settlement.roads");
+}
+
+Ground Settlement::ground(Context& ctx, const std::vector<Road>& roads) {
+  Ground g;
+  g.ctx = &ctx, g.h = ctx.find("terrain.height"), g.dep = ctx.find("hydro.depth");
+  g.reserved.assign(size_t(ctx.n) * ctx.n, 0);
+  for (const Road& r : roads) reserve(g, r, 0);
+  return g;
+}
+
+// Plants under roads and buildings are removed (or, without clear,
+// buildings on plants are refused).
+int Settlement::clear_plants(Context& ctx, const std::vector<Site>& added, const std::vector<Road>& roads, size_t first_road) {
+  Json& flora = ctx.record("flora.instances");
+  if (!flora.size()) return 0;
+  std::vector<uint8_t> band(size_t(ctx.n) * ctx.n, 0);
+  for (size_t i = first_road; i < roads.size(); ++i)
+    for (const Area& a : fill_band(ctx.n, roads[i].path, roads[i].width / 2 + .6)) band[size_t(a.k)] = 1;
+  Json keep = Json::array();
+  int cut = 0;
+  for (size_t i = 0; i < flora.size(); ++i) {
+    double x = flora[i][1].number(), z = flora[i][2].number();
+    bool hit = band[size_t(ctx.index(x, z))] != 0;
+    for (const Site& b : added)
+      if (!hit && occupies(b, x, z, .4)) hit = true;
+    if (hit) ++cut;
+    else keep.push(flora[i]);
+  }
+  if (cut) ctx.records["flora.instances"] = keep, ctx.touch("flora.instances");
+  return cut;
+}
+
+bool Settlement::on_plants(Context& ctx, const Site& b) {
+  for (const auto& t : ctx.record("flora.instances").items())
+    if (occupies(b, t[1].number(), t[2].number(), .35)) return true;
+  return false;
+}
+
+// Path from the door, straight out until it meets the road; false when
+// another building or water is in the way.
+bool Settlement::door_path(const Ground& g, const Site& b, const std::vector<Site>& others, double reach, double width, Road& out) {
+  double fx = std::sin(b.yaw), fz = std::cos(b.yaw);
+  Vec2 end{b.door.x + fx * reach, b.door.z + fz * reach};
+  const Context& ctx = *g.ctx;
+  for (double t = .3; t <= reach; t += .5) {
+    double x = b.door.x + fx * t, z = b.door.z + fz * t;
+    if (x < 0 || z < 0 || x > ctx.n - 1 || z > ctx.n - 1) return false;
+    if (g.dep && g.dep->data[size_t(ctx.index(x, z))] > .04f) return false;
+    for (const Site& q : others)
+      if (occupies(q, x, z, .1)) return false;
+  }
+  out.cls = kPath, out.width = width, out.group = b.group, out.path = {b.door, end};
+  return true;
+}
+
+// Distance from the door to the nearest road edge.
+double Settlement::door_reach(const Site& b, const std::vector<Road>& roads, size_t* which) {
+  double best = 1e30;
+  for (size_t i = 0; i < roads.size(); ++i) {
+    double d = road_distance(roads[i], b.door) - roads[i].width / 2;
+    if (d < best) {
+      best = d;
+      if (which) *which = i;
+    }
+  }
+  return best;
+}
+
+// ------------------------------------------------------------ stats
+Json Settlement::stats(Context& ctx) {
+  auto sites = read_sites(ctx);
+  auto roads = read_roads(ctx);
+  Json r = Json::object();
+  r["total"] = sites.size();
+  std::map<std::string, int> types;
+  std::map<int, int> groups;
+  for (auto& s : sites) ++types[s.type], ++groups[s.group];
+  for (auto& rd : roads) ++groups[rd.group];
+  for (auto& [k, v] : types) r["types"][k] = v;
+  r["groups"] = groups.size();
+  r["roads"] = roads.size();
+  std::map<std::string, double> lengths;
+  for (auto& rd : roads) lengths[kRoads[rd.cls].id] += length(rd.path);
+  for (auto& [k, v] : lengths) r["road_length"][k] = std::round(v);
+  return r;
+}
+
+}  // namespace tessera::settlement
+
+namespace tessera {
+using settlement::Settlement;
+TESSERA_ENGINE(Settlement, "settlement")
+}  // namespace tessera

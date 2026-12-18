@@ -1,0 +1,7 @@
+{
+  "name": "com.tessera.world",
+  "version": "0.1.0",
+  "displayName": "Tessera World",
+  "description": "Runtime bindings for Tessera world simulation and export.",
+  "unity": "2022.3"
+}
