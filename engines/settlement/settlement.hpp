@@ -1,0 +1,264 @@
+// Settlement engine: roads and buildings.
+// Roads are polylines with a class (arterial, street, road, lane, alley,
+// track, path). Buildings stand on lots along roads with the front door
+// towards the road and a path from the door when the building is set back.
+// develop lays out a whole place: the planet's population and climate pick
+// the density (farms, village, town, city) and the building style.
+// Every building follows a facade plan: one row of windows per floor, the
+// door in its own bay and clear of the windows.
+// Files: settlement.cpp (ops, records, presentation), develop.cpp (whole
+// places), place.cpp (single roads and buildings, castles), roads.cpp,
+// sites.cpp (records, footprints, facade plan), buildings.cpp (geometry),
+// ground.cpp (ground checks and levelling).
+// Reads terrain.height, hydro.depth, flora.instances, planet.state. Writes
+// settlement.sites, settlement.roads, terrain.height (level road beds and
+// building platforms) and flora.instances (plants on roads and lots).
+#pragma once
+
+#include <array>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "tessera/kernel.hpp"
+
+namespace tessera::settlement {
+
+using P3 = std::array<double, 3>;
+
+// ------------------------------------------------------------------ roads
+struct RoadClass {
+  const char* id;
+  double width, carriage;  // whole width; paved part (the rest is pavement)
+  uint32_t surface;
+  int lanes;   // lane markings; 0 for none
+  bool edges;  // solid edge lines
+};
+inline const RoadClass kRoads[] = {{"arterial", 20, 13, 0x3a3c41, 4, false}, {"street", 12, 7, 0x45474c, 2, false},
+                            {"road", 7, 6.4, 0x4a4b50, 2, true},       {"lane", 5, 5, 0x9d9486, 0, false},
+                            {"alley", 4, 4, 0x5d5d61, 0, false},       {"track", 3.5, 3.5, 0x9c7b55, 0, false},
+                            {"path", 1.6, 1.6, 0xbdaf95, 0, false}};
+enum { kArterial, kStreet, kCountry, kLane, kAlley, kTrack, kPath };
+struct Road {
+  int cls = kStreet;
+  double width = 12;
+  std::vector<Vec2> path;
+  int group = 0;
+};
+// ----------------------------------------------------------------- styles
+enum Roof { kGable, kHip, kFlat };
+struct Style {
+  const char* id;
+  uint32_t wall, upper, trim, roof, base, glass, door, shutter;
+  Roof roof_kind;
+  double pitch, eave;
+  bool shutters, balcony;
+};
+inline const Style kStyles[] = {
+    {"alpine", 0xf0e4c8, 0x94643c, 0xf7f2e6, 0x5a4636, 0x8a8178, 0x2b3c4c, 0x6a4830, 0x416d47, kGable, .5, 1.1, true, true},
+    {"nordic", 0xa63a2c, 0xa63a2c, 0xf1eee6, 0x3b3e44, 0x6c6965, 0x22303c, 0x2f4d63, 0x2f4d63, kGable, .95, .45, false, false},
+    {"temperate", 0xb0634b, 0xb0634b, 0xefe9dc, 0x4b4e56, 0x76706a, 0x25333e, 0x5a3a2e, 0x2e4a3a, kGable, .65, .5, false, false},
+    {"mediterranean", 0xf3eee2, 0xf3eee2, 0xe4d9c4, 0xbd5e37, 0xcabfa9, 0x2e3e49, 0x2e5c72, 0x3d798b, kHip, .32, .4, true, false},
+    {"desert", 0xd5a067, 0xd5a067, 0xe7c38e, 0xc38f57, 0xa9774a, 0x2a2622, 0x6d4429, 0x6d4429, kFlat, .45, .1, false, false},
+    {"tropical", 0xf1d58a, 0xf1d58a, 0xfbf6ea, 0x3f7a62, 0x9a8f80, 0x2a3a40, 0x7a4b2c, 0x4f8fa0, kHip, .5, .9, true, false},
+    {"brick", 0x9c5644, 0x9c5644, 0xd9d2c4, 0x55575c, 0x6c6560, 0x26323b, 0x3a3532, 0x3a3532, kFlat, .5, 0, false, false},
+    {"concrete", 0xcdc8bd, 0xcdc8bd, 0xe8e4dc, 0x77777a, 0x8a857d, 0x2e4352, 0x3a4048, 0x3a4048, kFlat, .5, 0, false, false},
+    {"glass", 0x9aaab4, 0x9aaab4, 0xd6dde2, 0x6d7276, 0x7c7f82, 0x3f6480, 0x2c3a44, 0x2c3a44, kFlat, .5, 0, false, false}};
+// Building kinds: default size, storey heights, window bay and openings.
+struct Kind {
+  const char* id;
+  double w, d;
+  int floors;
+  double ground, storey, bay, win_w, win_h, sill, door_w, door_h;
+  bool home, work, party, flat;  // party: blank side walls (row houses)
+};
+inline const Kind kKinds[] = {
+    {"house", 9, 8, 2, 3.0, 2.9, 2.8, 1.1, 1.3, .9, 1.0, 2.2, true, false, false, false},
+    {"farmhouse", 12, 9, 2, 3.0, 2.9, 3.0, 1.1, 1.3, .9, 1.1, 2.2, true, true, false, false},
+    {"barn", 14, 10, 1, 5.5, 0, 4.0, .9, .6, 3.8, 3.6, 3.6, false, true, false, false},
+    {"terrace", 7, 11, 3, 3.0, 3.0, 2.6, 1.0, 1.5, .85, 1.0, 2.3, true, false, true, false},
+    {"shop", 9, 12, 2, 3.8, 3.0, 3.0, 1.1, 1.5, .85, 1.2, 2.5, true, true, true, false},
+    {"inn", 12, 10, 3, 3.4, 3.0, 3.0, 1.1, 1.4, .9, 1.4, 2.4, true, true, false, false},
+    {"chapel", 9, 16, 1, 7.5, 0, 3.4, 1.1, 3.4, 1.8, 1.6, 3.2, false, true, false, false},
+    {"apartment", 20, 15, 6, 3.6, 3.0, 3.0, 1.3, 1.5, .9, 1.8, 2.5, true, false, false, true},
+    {"office", 24, 20, 12, 4.5, 3.6, 3.0, 2.7, 2.3, .6, 2.2, 2.9, false, true, false, true}};
+// Fortification pieces keep their own sizes: w, d, floors.
+inline const std::map<std::string, std::array<double, 3>> kFort = {
+    {"well", {2, 2, 1}}, {"tower", {4, 4, 2}}, {"gate", {7, 3, 2}}, {"keep", {8, 7, 3}}, {"wall", {6, 1.5, 1}}};
+struct Site {
+  std::string type, style;
+  double x = 0, z = 0, yaw = 0, w = 4, d = 4;
+  int floors = 1, theme = 0, group = 1;
+  bool has_door = false;
+  Vec2 door;
+  Json facade;
+};
+// ------------------------------------------------------------ facade plan
+// Openings per face. Faces: 0 front (+Z, towards the road), 1 back,
+// 2 right (+X), 3 left (-X). Kinds: 0 window, 1 door, 2 shop or lobby glass.
+struct Opening {
+  int face, floor;
+  double u, y, w, h;
+  int kind;
+};
+struct Plan {
+  std::vector<Opening> open;
+  double height = 0, door_u = 0, door_gap = 99;
+  int rows = 0, bays = 0, door_bay = 0;
+};
+// --------------------------------------------------------------- geometry
+struct SolidParts;
+#ifdef TESSERA_WITH_MANIFOLD
+void solid_box(SolidParts& parts, P3 center, P3 size);
+void solid_panel(SolidParts& parts, std::initializer_list<P3> points);
+Json collision_mesh(const Site& site);
+Json solid_mesh(const Context& ctx, const Site& site, const Json& args);
+#endif
+
+struct Kit {
+  SolidParts* solid = nullptr;
+  MeshBuilder b;
+  void quad(const P3& p0, const P3& p1, const P3& p2, const P3& p3, uint32_t col) {
+#ifdef TESSERA_WITH_MANIFOLD
+    if (solid) return solid_panel(*solid,{p0,p1,p2,p3});
+#endif
+    double c[3];
+    MeshBuilder::rgb(col, 1, c);
+    uint32_t i = uint32_t(b.m.positions.size() / 3);
+    for (const P3* p : {&p0, &p1, &p2, &p3}) b.vertex((*p)[0], (*p)[1], (*p)[2], c);
+    b.m.indices.insert(b.m.indices.end(), {i, i + 1, i + 2, i, i + 2, i + 3});
+  }
+  void tri(const P3& p0, const P3& p1, const P3& p2, uint32_t col) {
+#ifdef TESSERA_WITH_MANIFOLD
+    if (solid) return solid_panel(*solid,{p0,p1,p2});
+#endif
+    double c[3];
+    MeshBuilder::rgb(col, 1, c);
+    uint32_t i = uint32_t(b.m.positions.size() / 3);
+    for (const P3* p : {&p0, &p1, &p2}) b.vertex((*p)[0], (*p)[1], (*p)[2], c);
+    b.m.indices.insert(b.m.indices.end(), {i, i + 1, i + 2});
+  }
+  // Box standing on y0.
+  void box(double cx, double y0, double cz, double sx, double sy, double sz, uint32_t col) {
+#ifdef TESSERA_WITH_MANIFOLD
+    if (solid) return solid_box(*solid,{cx,y0+sy/2,cz},{sx,sy,sz});
+#endif
+    b.box(cx, y0 + sy / 2, cz, sx, sy, sz, col);
+  }
+};
+struct Faces {
+  double w, d;
+  P3 at(int face, double u, double y, double out) const {
+    switch (face) {
+      case 0: return {u, y, d / 2 + out};
+      case 1: return {-u, y, -d / 2 - out};
+      case 2: return {w / 2 + out, y, -u};
+      default: return {-w / 2 - out, y, u};
+    }
+  }
+  void rect(Kit& k, int face, double u0, double u1, double y0, double y1, double out, uint32_t col) const {
+#ifdef TESSERA_WITH_MANIFOLD
+    if (k.solid) {
+      // Extend trim back into the wall instead of leaving floating strips.
+      double depth = out > 0 ? out+.025 : .05;
+      auto center  = at(face,(u0+u1)/2,(y0+y1)/2,out-depth/2);
+      double width = u1-u0;
+      return solid_box(*k.solid,center,{face < 2 ? width : depth,y1-y0,face < 2 ? depth : width});
+    }
+#endif
+    k.quad(at(face, u0, y0, out), at(face, u1, y0, out), at(face, u1, y1, out), at(face, u0, y1, out), col);
+  }
+};
+struct Ground {
+  const Context* ctx = nullptr;
+  const Channel* h = nullptr;
+  const Channel* dep = nullptr;
+  std::vector<uint8_t> reserved;  // road and path cells
+  std::vector<uint8_t> inside;    // empty: the whole map
+};
+
+// roads.cpp
+int road_class(const std::string& id);
+Json to_json(const Road& r);
+Road road_from(const Json& o);
+double length(const std::vector<Vec2>& p);
+// Points every `step` metres along the line, ends included.
+std::vector<Vec2> resample(const std::vector<Vec2>& p, double step);
+double segment_distance(Vec2 p, Vec2 a, Vec2 b);
+double road_distance(const Road& r, Vec2 p);
+// Road over the land from a to b, avoiding deep water and steep climbs.
+std::vector<Vec2> route(const Context& ctx, Vec2 a, Vec2 b, double slope_cost);
+// Even out the ground under roads (flat across, smoothed along) and
+// blend the shoulders back into the land.
+void level_roads(Context& ctx, const std::vector<Road>& roads, size_t from);
+Mesh road_mesh(const Context& ctx, const std::vector<Road>& roads);
+
+// sites.cpp
+int style_index(const std::string& id);
+const Kind* kind_of(const std::string& id);
+Vec2 local_point(const Site& b, double u, double v);
+bool occupies(const Site& b, double x, double z, double pad = 0);
+// Separating-axis test on two oriented rectangles.
+bool overlaps(const Site& a, const Site& b, double pad);
+bool is_fort(const std::string& type);
+double floor_y(const Kind& k, int f);
+Plan plan_of(const Kind& k, const Style& s, double w, double d, int floors);
+// Door point, facade summary; call after size, style and floors are set.
+void finish(Site& b);
+Json to_json(const Site& b);
+Site site_from(const Json& o);
+
+void walls(Kit& kit, const Faces& faces, const Plan& plan, double bottom, double top, uint32_t color);
+#ifdef TESSERA_WITH_MANIFOLD
+constexpr double kPanelInset = .15;
+#else
+constexpr double kPanelInset = 0;
+#endif
+
+// buildings.cpp
+Mesh building(const Site& b, SolidParts* solid = nullptr);
+Mesh fortification(const Site& b, SolidParts* solid = nullptr);
+
+// ground.cpp
+// Style of the place from the climate band and the height above the sea.
+std::string climate_style(const std::string& climate, double elevation);
+std::string footprint_issue(const Ground& g, const Site& b, double tol);
+void reserve(Ground& g, const Road& r, double pad);
+// A level platform under a building, blended into the land around it.
+void level_site(Context& ctx, const Site& b, const std::vector<uint8_t>& keep);
+
+class Settlement : public Engine {
+ public:
+  std::string name() const override { return "settlement"; }
+  Json describe() const override;
+  Json call(Context& ctx, const std::string& op, const Json& a) override;
+  void present(Context& ctx, Scene& scene) override;
+#ifdef TESSERA_MESH_COLLISION
+  bool tick(Context& ctx, double dt) override;
+  void load(Context& ctx, const Json&) override { ctx.records.erase("settlement.colliders"); }
+#endif
+
+ private:
+  // A lot on one side of a road: point on the road, along it, out from it.
+  struct Lot {
+    Vec2 p, t, n;
+    double f, cap, half, dist;
+    int cls;
+    bool main;
+  };
+  static std::vector<Site> read_sites(Context& ctx);
+  static std::vector<Road> read_roads(Context& ctx);
+  static void write(Context& ctx, const std::vector<Site>& sites, const std::vector<Road>& roads);
+  static Ground ground(Context& ctx, const std::vector<Road>& roads);
+  static int clear_plants(Context& ctx, const std::vector<Site>& added, const std::vector<Road>& roads, size_t first_road);
+  static bool on_plants(Context& ctx, const Site& b);
+  static bool door_path(const Ground& g, const Site& b, const std::vector<Site>& others, double reach, double width, Road& out);
+  static double door_reach(const Site& b, const std::vector<Road>& roads, size_t* which = nullptr);
+  Json develop(Context& ctx, const Json& a, std::vector<Site>& sites, std::vector<Road>& roads, int group);
+  Json add_road(Context& ctx, const Json& a, std::vector<Site>& sites, std::vector<Road>& roads, int group);
+  Json place(Context& ctx, const Json& a, std::vector<Site>& sites, std::vector<Road>& roads, int group);
+  static void castle(Vec2 at, double yaw, double extent, int floors, int theme, uint32_t seed, bool fortify, int group, std::vector<Site>& out, std::vector<Road>& lanes);
+  Json stats(Context& ctx);
+};
+
+}  // namespace tessera::settlement

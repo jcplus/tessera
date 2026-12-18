@@ -1,0 +1,339 @@
+#include <vulkan/vulkan.h>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include "tessera/kernel.hpp"
+
+namespace tessera::gpu {
+namespace {
+
+struct Shader {
+  const char* bundle;
+  const char* name;
+  const uint32_t* words;
+  size_t bytes;
+};
+#include "pipelines.inc"
+
+constexpr uint32_t slots = 6, maxDispatches = 1024;
+void check(VkResult result, const char* op) {
+  if (result != VK_SUCCESS) throw Error(std::string(op) + ": VkResult " + std::to_string(result));
+}
+
+struct Device {
+  VkInstance instance = {};
+  VkDevice dev        = {};
+  VkQueue queue       = {};
+  VkDescriptorSetLayout bindings = {};
+  VkPipelineLayout layout        = {};
+  VkPhysicalDeviceProperties props{};
+  VkPhysicalDeviceMemoryProperties memory{};
+  uint32_t family = 0;
+  std::mutex submit;
+
+  ~Device() {
+    if (layout) vkDestroyPipelineLayout(dev,layout,nullptr);
+    if (bindings) vkDestroyDescriptorSetLayout(dev,bindings,nullptr);
+    if (dev) vkDestroyDevice(dev,nullptr);
+    if (instance) vkDestroyInstance(instance,nullptr);
+  }
+
+  void init() {
+    VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    check(vkCreateInstance(&ci,nullptr,&instance),"create instance");
+    uint32_t count = 0;
+    check(vkEnumeratePhysicalDevices(instance,&count,nullptr),"enumerate devices");
+    std::vector<VkPhysicalDevice> devices(count);
+    check(vkEnumeratePhysicalDevices(instance,&count,devices.data()),"enumerate devices");
+    for (auto physical : devices) {
+      vkGetPhysicalDeviceProperties(physical,&props);
+      if (props.limits.maxPerStageDescriptorStorageBuffers < slots ||
+          props.limits.maxDescriptorSetStorageBuffers < slots) continue;
+      uint32_t n = 0;
+      vkGetPhysicalDeviceQueueFamilyProperties(physical,&n,nullptr);
+      std::vector<VkQueueFamilyProperties> families(n);
+      vkGetPhysicalDeviceQueueFamilyProperties(physical,&n,families.data());
+      for (family = 0; family < n; ++family)
+        if (families[family].queueFlags & VK_QUEUE_COMPUTE_BIT) break;
+      if (family == n) continue;
+      float priority = 1;
+      VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+      q.queueFamilyIndex = family;
+      q.queueCount       = 1;
+      q.pQueuePriorities = &priority;
+      VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+      dc.queueCreateInfoCount = 1;
+      dc.pQueueCreateInfos    = &q;
+      if (vkCreateDevice(physical,&dc,nullptr,&dev) != VK_SUCCESS) continue;
+      vkGetPhysicalDeviceMemoryProperties(physical,&memory);
+      vkGetDeviceQueue(dev,family,0,&queue);
+      break;
+    }
+    if (!queue) throw Error("no Vulkan compute device with six storage bindings");
+    VkDescriptorSetLayoutBinding entries[slots]{};
+    for (uint32_t i = 0; i < slots; ++i)
+      entries[i] = {i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
+    VkDescriptorSetLayoutCreateInfo ds{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    ds.bindingCount = slots;
+    ds.pBindings    = entries;
+    check(vkCreateDescriptorSetLayout(dev,&ds,nullptr,&bindings),"create binding layout");
+    VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pl.setLayoutCount = 1;
+    pl.pSetLayouts    = &bindings;
+    check(vkCreatePipelineLayout(dev,&pl,nullptr,&layout),"create pipeline layout");
+  }
+};
+
+std::shared_ptr<Device> device() {
+  static auto shared = [] {
+    auto d = std::make_shared<Device>();
+    d->init();
+    return d;
+  }();
+  return shared;
+}
+
+struct Allocation {
+  std::shared_ptr<Device> d = device();
+  VkBuffer buf              = {};
+  VkDeviceMemory mem        = {};
+  ~Allocation() {
+    if (buf) vkDestroyBuffer(d->dev,buf,nullptr);
+    if (mem) vkFreeMemory(d->dev,mem,nullptr);
+  }
+};
+
+struct Pipelines {
+  std::shared_ptr<Device> d = device();
+  std::map<std::string,VkPipeline> functions;
+  ~Pipelines() {
+    for (auto& [name,p] : functions)
+      if (p) vkDestroyPipeline(d->dev,p,nullptr);
+  }
+  void add(const Shader& shader) {
+    auto& pipeline = functions[shader.name];
+    VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    sm.codeSize = shader.bytes;
+    sm.pCode    = shader.words;
+    VkShaderModule module{};
+    check(vkCreateShaderModule(d->dev,&sm,nullptr,&module),"create shader");
+    VkComputePipelineCreateInfo pc{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    pc.layout       = d->layout;
+    pc.stage.sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    pc.stage.stage  = VK_SHADER_STAGE_COMPUTE_BIT;
+    pc.stage.module = module;
+    pc.stage.pName  = "main";
+    VkResult result = vkCreateComputePipelines(d->dev,VK_NULL_HANDLE,1,&pc,nullptr,&pipeline);
+    vkDestroyShaderModule(d->dev,module,nullptr);
+    check(result,shader.name);
+  }
+};
+
+struct Commands {
+  std::shared_ptr<Device> d = device();
+  VkCommandPool pool        = {};
+  VkDescriptorPool sets     = {};
+  VkCommandBuffer cmd       = {};
+  uint32_t recorded         = 0;
+  ~Commands() {
+    if (pool) vkDestroyCommandPool(d->dev,pool,nullptr);
+    if (sets) vkDestroyDescriptorPool(d->dev,sets,nullptr);
+  }
+
+  void init() {
+    VkCommandPoolCreateInfo cp{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    cp.queueFamilyIndex = d->family;
+    check(vkCreateCommandPool(d->dev,&cp,nullptr,&pool),"create command pool");
+    VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    ca.commandPool        = pool;
+    ca.commandBufferCount = 1;
+    ca.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    check(vkAllocateCommandBuffers(d->dev,&ca,&cmd),"allocate command buffer");
+    VkDescriptorPoolSize capacity{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,slots*maxDispatches};
+    VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dp.maxSets       = maxDispatches;
+    dp.poolSizeCount = 1;
+    dp.pPoolSizes    = &capacity;
+    check(vkCreateDescriptorPool(d->dev,&dp,nullptr,&sets),"create descriptor pool");
+  }
+
+  void barrier(VkPipelineStageFlags stage, VkAccessFlags access) {
+    VkMemoryBarrier m{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    m.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    m.dstAccessMask = access;
+    vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,stage,0,1,&m,0,nullptr,0,nullptr);
+  }
+
+  void record(VkPipeline pipeline, const std::vector<Buffer*>& buffers, size_t threads) {
+    if (buffers.empty() || buffers.size() > slots || threads > 0x7fffffffu || recorded >= maxDispatches)
+      throw Error("Vulkan dispatch exceeds batch limits");
+    if (!recorded) {
+      VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+      begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+      check(vkBeginCommandBuffer(cmd,&begin),"begin batch");
+    } else barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    VkDescriptorSetAllocateInfo a{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    a.descriptorPool     = sets;
+    a.descriptorSetCount = 1;
+    a.pSetLayouts        = &d->bindings;
+    VkDescriptorSet set{};
+    check(vkAllocateDescriptorSets(d->dev,&a,&set),"allocate descriptors");
+    VkDescriptorBufferInfo info[slots]{};
+    VkWriteDescriptorSet writes[slots]{};
+    for (uint32_t i = 0; i < buffers.size(); ++i) {
+      auto* b = buffers[i];
+      info[i] = {static_cast<Allocation*>(b->handle)->buf,0,b->bytes};
+      auto& w = writes[i];
+      w.sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      w.dstSet          = set;
+      w.dstBinding      = i;
+      w.descriptorCount = 1;
+      w.descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      w.pBufferInfo     = &info[i];
+    }
+    vkUpdateDescriptorSets(d->dev,uint32_t(buffers.size()),writes,0,nullptr);
+    vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline);
+    vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,d->layout,0,1,&set,0,nullptr);
+    uint32_t groups = uint32_t((threads+63)/64);
+    uint32_t x      = std::min(groups,d->props.limits.maxComputeWorkGroupCount[0]);
+    vkCmdDispatch(cmd,x,(groups+x-1)/x,1);
+    ++recorded;
+  }
+
+  void run() {
+    if (!recorded) return;
+    barrier(VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_READ_BIT);
+    check(vkEndCommandBuffer(cmd),"finish batch");
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers    = &cmd;
+    {
+      std::lock_guard lock(d->submit);
+      check(vkQueueSubmit(d->queue,1,&submit,VK_NULL_HANDLE),"submit batch");
+      check(vkQueueWaitIdle(d->queue),"wait for batch");
+    }
+    check(vkResetCommandPool(d->dev,pool,0),"reset commands");
+    check(vkResetDescriptorPool(d->dev,sets,0),"reset descriptors");
+    recorded = 0;
+  }
+};
+}  // namespace
+
+Info probe() {
+  Info result;
+  result.backend = "vulkan";
+  try {
+    auto d = device();
+    result.name           = d->props.deviceName;
+    result.available      = true;
+    result.unified_memory = d->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+  } catch (const std::exception& e) { result.note = e.what(); }
+  return result;
+}
+
+Buffer::~Buffer() { delete static_cast<Allocation*>(handle); }
+std::shared_ptr<Buffer> buffer(size_t bytes) {
+  auto b = std::make_shared<Buffer>();
+  auto a = std::make_unique<Allocation>();
+  auto& d = *a->d;
+  if (!bytes || bytes > d.props.limits.maxStorageBufferRange) throw Error("Vulkan storage buffer too large");
+  VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+  bc.size        = bytes;
+  bc.usage       = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+  bc.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+  check(vkCreateBuffer(d.dev,&bc,nullptr,&a->buf),"create buffer");
+  VkMemoryRequirements req{};
+  vkGetBufferMemoryRequirements(d.dev,a->buf,&req);
+  constexpr auto flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+  uint32_t i = 0;
+  for (; i < d.memory.memoryTypeCount; ++i)
+    if ((req.memoryTypeBits & (1u << i)) && (d.memory.memoryTypes[i].propertyFlags & flags) == flags) break;
+  if (i == d.memory.memoryTypeCount) throw Error("no coherent host-visible Vulkan memory");
+  VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+  ma.allocationSize  = req.size;
+  ma.memoryTypeIndex = i;
+  check(vkAllocateMemory(d.dev,&ma,nullptr,&a->mem),"allocate buffer");
+  check(vkBindBufferMemory(d.dev,a->buf,a->mem,0),"bind memory");
+  check(vkMapMemory(d.dev,a->mem,0,bytes,0,&b->data),"map memory");
+  b->bytes  = bytes;
+  b->handle = a.release();
+  return b;
+}
+
+Program::~Program() { delete static_cast<Pipelines*>(handle); }
+std::shared_ptr<Program> compile(const std::string&, std::string* error, const char* bundle) {
+  try {
+    auto p = std::make_shared<Program>();
+    auto impl = std::make_unique<Pipelines>();
+    for (const auto& s : shaders)
+      if (bundle && !std::strcmp(s.bundle,bundle)) impl->add(s);
+    if (impl->functions.empty()) throw Error("unknown Vulkan shader bundle");
+    p->handle = impl.release();
+    return p;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return nullptr;
+  }
+}
+
+Batch::Batch() {
+  auto commands = std::make_unique<Commands>();
+  commands->init();
+  impl_ = commands.release();
+}
+Batch::~Batch() { delete static_cast<Commands*>(impl_); }
+void Batch::dispatch(Program& p, const char* fn, const std::vector<Buffer*>& buffers, size_t threads) {
+  if (!threads) return;
+  auto& functions = static_cast<Pipelines*>(p.handle)->functions;
+  static_cast<Commands*>(impl_)->record(functions.at(fn),buffers,threads);
+}
+void Batch::run() { static_cast<Commands*>(impl_)->run(); }
+
+std::string selftest() {
+  try {
+    std::string error;
+    auto p = compile("",&error,"probe");
+    if (!p) return error;
+    auto b = buffer(64*sizeof(float));
+    auto v = static_cast<float*>(b->data);
+    for (int i = 0; i < 64; ++i) v[i] = float(i);
+    Batch batch;
+    batch.dispatch(*p,"twice",{b.get()},64);
+    batch.run();
+    for (int i = 0; i < 64; ++i)
+      if (v[i] != float(2*i+1)) return "Vulkan compute self-test mismatch";
+    return {};
+  } catch (const std::exception& e) { return e.what(); }
+}
+
+bool raster(Program& p, const char*, const char*, Buffer& vertices, Buffer& indices, uint32_t count,
+            Buffer& uniforms, int width, int height, const float clear[4], std::vector<uint8_t>& rgba,
+            std::string* error) {
+  try {
+    size_t pixels = size_t(width)*height;
+    auto hits     = buffer(pixels*8);
+    auto output   = buffer(pixels*4);
+    auto frame    = buffer(16);
+    std::memset(hits->data,0xff,hits->bytes);
+    uint32_t color = 0;
+    for (int i = 0; i < 4; ++i)
+      color |= uint32_t(std::lround(clamp(clear[i],0,1)*255)) << (8*i);
+    uint32_t params[] = {uint32_t(width),uint32_t(height),count/3,color};
+    std::memcpy(frame->data,params,sizeof params);
+    std::vector<Buffer*> bindings{&vertices,&indices,&uniforms,hits.get(),output.get(),frame.get()};
+    Batch batch;
+    batch.dispatch(p,"depth",bindings,count/3);
+    batch.dispatch(p,"winner",bindings,count/3);
+    batch.dispatch(p,"shade",bindings,pixels);
+    batch.run();
+    auto* data = static_cast<uint8_t*>(output->data);
+    rgba.assign(data,data+output->bytes);
+    return true;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return false;
+  }
+}
+}  // namespace tessera::gpu

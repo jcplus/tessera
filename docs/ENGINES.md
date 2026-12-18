@@ -1,0 +1,237 @@
+# 引擎参考
+
+> 本文件由 `python3 tools/gen_docs.py` 从 `tessera describe` 生成，请勿手改。
+
+## 宿主操作
+
+任何宿主（世界引擎或单独的分支引擎）都支持：
+
+| 操作 | 说明 | 参数 |
+| --- | --- | --- |
+| `describe` | Engines, operations and parameters, machine-readable. | — |
+| `devices` | Detected compute devices and the device in use. | — |
+| `export` | Write results as files: formats, editor profile, directory or zip. | `out`: directory or .zip path; omit to return files inline as base64<br>`profile`: generic\|unreal\|unity\|godot\|cocos\|gamemaker\|blender\|max\|c4d<br>`formats`: array of: package, heightmap, cover, water, glb, obj, instances, preview<br>`pack`: dir\|zip; default follows the out extension<br>`incremental`: directory only; skip identical files and return their paths in skipped, default false<br>`preview`: {width,height,yaw,pitch,distance} when preview is included |
+| `save` | Snapshot the full state as JSON (lossless, for hybrid runtime). | `path`: optional file path |
+| `channel` | Create or overwrite a grid channel, e.g. inputs for a branch engine used alone. | `name`: channel name, e.g. terrain.height<br>`comps`: components per cell, default 1<br>`values`: size*size*comps numbers<br>`path`: or a raw little-endian .f32 file<br>`fill`: or one value for every cell |
+| `clock` | Read or set the game clock shared by every engine. | `hour`: 0..24<br>`day_of_year`: 1..year<br>`time_scale`: game seconds per simulated second, 0..100000 |
+| `record` | Read a record, e.g. fauna.animals; without a name, list the records. | `name`: record name |
+| `load` | Restore a snapshot made by save. | `path`: file path<br>`data`: or the snapshot object |
+
+## world
+
+World engine: manages branch engines, recipes, simulation modes and shared state.
+
+| 操作 | 说明 | 参数 |
+| --- | --- | --- |
+| `world.reset` | New world: clears every channel and record and resets loaded engines. | `size`: samples per side, default 193<br>`seed`: world seed |
+| `world.run` | Execute a recipe of steps in order. | `steps`: [{op:'terrain.generate', args:{...}}, ...]<br>`stop_on_error`: default true |
+| `world.mode` | Simulation mode. | `value`: realtime\|bake\|hybrid |
+| `world.bake` | Run every simulating engine to rest (or a time cap) and freeze the result. | `max_seconds`: default 600 |
+| `world.simulate` | Advance realtime simulation by a fixed time. | `seconds`: default 1<br>`dt`: tick length, default 1/40 |
+| `world.load_engine` | Load a builtin by id or an external engine library by path. | `id`: builtin id<br>`path`: shared library with ts_engine_entry |
+| `world.unload_engine` | Unload an engine; its channels and records stay. | `id`: engine id |
+| `world.engines` | Loaded and available engines. | — |
+| `world.state` | Channels and records currently held. | — |
+
+## fauna
+
+Animals: herds, flocks and schools that graze, wander, rest at night and flee from people.
+
+- 读取：`terrain.height`, `hydro.depth`, `hydro.sea`, `hydro.current`, `flora.instances`, `settlement.sites`, `people.agents`, `planet.state`, `game clock`
+- 写入：`fauna.animals`
+- 自带 present（渲染数据包）：是
+
+| 操作 | 说明 | 参数 |
+| --- | --- | --- |
+| `fauna.reset` | Remove every animal. | — |
+| `fauna.populate` | Place herds where each species likes to live. | `density`: herds per hectare of suitable ground, default 0.4<br>`species`: list, default all<br>`seed`: default world seed |
+| `fauna.spawn` | Place one group near a point. | `kind`: deer\|sheep\|fox\|bird\|fish\|sea_fish<br>`count`: default herd size<br>`x`: metres<br>`z`: metres<br>`radius`: default 8 |
+| `fauna.remove` | Remove animals by species and/or area. | `kind`: species, default all<br>`circle`: {x,z,r} |
+| `fauna.ocean` | Exchange of sea fish schools with the virtual ocean through the sea edges. | `schools`: schools to keep in the map, or "auto" (sea area x density x planet.state ocean.fish)<br>`stay`: mean seconds a school stays, 10..36000, default 120<br>`exchange`: bool, default true |
+| `fauna.stats` | Counts by species and state, and the ocean exchange. | — |
+| `fauna.look` | Read or change how a species looks: a body of its archetype (quadruped on land, winged in the air, finned in water). Returns every look and the archetype catalogue. | `kind`: species to change, optional<br>`body`: preset name or {preset\|archetype, params, colors, pattern}<br>`reset`: bool: back to the default look |
+
+## flora
+
+Vegetation placement by species mix, density, clustering and site rules.
+
+- 读取：`terrain.height`, `terrain.cover`, `hydro.depth`, `settlement.sites`, `settlement.roads`, `weather.state`, `weather.snow`
+- 写入：`flora.instances`
+- 自带 present（渲染数据包）：是
+- kinds：`oak`, `cedar`, `cherry`, `bush`, `bloom`, `reed`, `birch`, `maple`, `willow`, `poplar`, `pine`, `spruce`, `fir`, `cypress`, `larch`, `palm`, `date_palm`, `juniper`, `rose`, `berry_bush`, `grass`, `fern`, `wheat`, `lavender`, `cactus`, `barrel_cactus`, `agave`
+- styles：`mixed`, `pine`, `boreal`, `blossom`, `meadow`, `wetland`, `tropical`, `desert`, `garden`, `field`
+
+| 操作 | 说明 | 参数 |
+| --- | --- | --- |
+| `flora.reset` | Remove all plants. | — |
+| `flora.plant` | Plant at given points. | `points`: [[x,z],...]<br>`kind`: species<br>`size`: metres, optional |
+| `flora.scatter` | Fill an area with a natural, clustered mix. | `path`: closed [[x,z],...]<br>`circle`: or {x,z,r}<br>`radius`: band along path instead of a closed area<br>`style`: see styles<br>`kind`: one species<br>`weights`: [number per kind] or {kind:weight}<br>`density`: 1..10<br>`cluster`: 0..10<br>`scale`: percent, default 100<br>`variation`: percent, default 22<br>`seed`: int<br>`avoid_cover`: skip painted ground, default true<br>`shore`: only near water<br>`slope`: max degrees, default 38<br>`min_height`: m<br>`max_height`: m |
+| `flora.avenue` | Rows along a line. | `path`: [[x,z],...]<br>`spacing`: metres, default 6<br>`double`: two rows<br>`offset`: row distance from the line<br>`kind`: species |
+| `flora.thin` | Remove a share of plants in an area. | `circle`: {x,z,r}<br>`path`: area<br>`percent`: default 40<br>`filter`: species only |
+| `flora.replace` | Re-draw species and size in an area, keeping positions. | `circle`: {x,z,r}<br>`path`: area<br>`style`: or kind/weights<br>`filter`: species only |
+| `flora.erase` | Remove plants in an area. | `circle`: {x,z,r}<br>`path`: area<br>`filter`: species only |
+| `flora.stats` | Counts per species. | — |
+| `flora.look` | Read or change how a species looks: any plant design (broadleaf, conifer, palm, shrub, herb, succulent). Returns every look and the archetype catalogue. | `kind`: species to change, optional<br>`plant`: preset name or {preset\|archetype, params, colors}<br>`reset`: bool: back to the default look |
+
+## hydro
+
+Shallow-water flow: pouring, sources, outlets, draining; realtime ticks or baked to rest.
+
+- 读取：`terrain.height`, `weather.state`, `planet.state`
+- 写入：`hydro.depth`, `hydro.ports`, `hydro.edges`, `hydro.sea`, `hydro.current`, `hydro.rivers`, `terrain.height (river beds)`
+- 自带 present（渲染数据包）：是
+- GPU：Metal or Vulkan compute for transport
+
+| 操作 | 说明 | 参数 |
+| --- | --- | --- |
+| `hydro.reset` | Remove all water, ports and falling drops. | — |
+| `hydro.pour` | Drop a volume from above a point; it lands and flows. | `x`: metres<br>`z`: metres<br>`amount`: cubic metres, default 4<br>`height`: metres above the surface, default 10 |
+| `hydro.rain` | Add an even depth everywhere. | `depth`: metres, default 0.05 |
+| `hydro.fill` | Fill every cell below a level that is connected to a point. | `x`: metres<br>`z`: metres<br>`level`: water surface height |
+| `hydro.port` | Place, change or remove a source or outlet (max 64). | `x`: metres<br>`z`: metres<br>`kind`: source\|outlet\|none<br>`rate`: cubic metres per second, 0.1..1000 |
+| `hydro.edge` | Open part of the map border: the sea beyond, an outflow to a virtual sea, or a virtual river coming in. Borders are walls by default. | `side`: north (z=0)\|south (z=max)\|west (x=0)\|east (x=max)\|all<br>`kind`: sea\|outflow\|inflow\|wall<br>`from`: metres along the side, default 0<br>`to`: metres along the side, default the whole side<br>`rate`: inflow, cubic metres per second, 0.1..1000<br>`level`: sea surface height; default planet.state sea_level (with tide), else 0 |
+| `hydro.river` | A river from a source: follows the land downhill to the map edge or the sea, carves its bed, fills the lakes on its way, and adds a source and an outflow. | `x`: source, metres<br>`z`: source, metres<br>`rate`: cubic metres per second, 0.1..1000, default 5<br>`width`: half width of the bed, 0.5..30, default 2<br>`depth`: bed depth, 0..10, default 1.2<br>`lakes`: fill the hollows on the way, default true |
+| `hydro.drain` | Empty the connected body of water at a point. | `x`: metres<br>`z`: metres |
+| `hydro.simulate` | Advance time; bake until the water is at rest or for a fixed time. | `seconds`: default 10<br>`until`: time\|settled; default time<br>`max_seconds`: cap for settled, default 600 |
+| `hydro.features` | Waterfalls and surface currents for effects. | `min_rate`: default 0.035 |
+| `hydro.stats` | Volume, wet area, deepest point, ports, activity. | — |
+
+## navigation
+
+Walkable grid from terrain, water and buildings; shortest paths and reachability.
+
+- 读取：`terrain.height`, `hydro.depth`, `settlement.sites`
+- 写入：`navigation.blocked`
+- 自带 present（渲染数据包）：否
+
+| 操作 | 说明 | 参数 |
+| --- | --- | --- |
+| `navigation.build` | Rebuild the walkable grid (also done by every query). | `max_step`: highest climb between cells, default 1.65<br>`max_depth`: deepest wadeable water, default 0.08<br>`diagonal`: 8-way moves, default true |
+| `navigation.path` | Shortest walkable path. | `from`: [x,z]<br>`to`: [x,z]<br>`slope_cost`: extra cost per metre climbed, default 0.5<br>`max_step`: highest climb between cells, default 1.65<br>`max_depth`: deepest wadeable water, default 0.08<br>`diagonal`: 8-way moves, default true |
+| `navigation.reach` | Which points can be reached from a start. | `from`: [x,z]<br>`points`: [[x,z],...]<br>`max_step`: highest climb between cells, default 1.65<br>`max_depth`: deepest wadeable water, default 0.08<br>`diagonal`: 8-way moves, default true |
+
+## people
+
+Villagers living in the settlement: sleep, work, evening gathering and walks on paths.
+
+- 读取：`terrain.height`, `hydro.depth`, `settlement.sites`, `game clock`
+- 写入：`people.agents`
+- 自带 present（渲染数据包）：是
+
+| 操作 | 说明 | 参数 |
+| --- | --- | --- |
+| `people.reset` | Remove everyone. | — |
+| `people.populate` | Give every home its residents. | `per_home`: people per home, default 2<br>`max`: cap, default 400<br>`seed`: default world seed |
+| `people.spawn` | Add visitors without a home who wander around a point. | `x`: metres<br>`z`: metres<br>`count`: default 1 |
+| `people.stats` | Counts by activity. | — |
+| `people.looks` | Read or replace the pool of looks people are drawn from (biped bodies). Returns the pool and the biped catalogue. | `bodies`: list of preset names or {preset\|archetype:"biped", params, colors}<br>`reset`: bool: back to the pool made from the world seed |
+| `people.schedule` | The day plan in hours. | — |
+
+## physics
+
+Rigid bodies with friction, terrain and building contacts, buoyancy and currents.
+
+- 读取：`planet.state`, `terrain.height`, `hydro.depth`, `hydro.current`, `settlement.sites`, `physics.bodies`, `physics.constraints`
+- 写入：`physics.bodies`, `physics.constraints`
+- 自带 present（渲染数据包）：是
+
+| 操作 | 说明 | 参数 |
+| --- | --- | --- |
+| `physics.add` | Create a body and return its state. | `position`: centre [x,y,z] in metres<br>`shape`: box (default) or sphere<br>`size`: full box [x,y,z], each 0.05..1000, default [1,1,1]<br>`radius`: sphere 0.025..500, default 0.5<br>`material`: wood (default), stone, metal, rubber or ice<br>`ccd`: Jolt linear cast + adaptive rotational substeps for boxes, default true; builtin uses discrete contacts<br>`velocity`: [x,y,z] m/s<br>`spin`: [x,y,z] rad/s<br>`rotation`: unit quaternion [x,y,z,w] |
+| `physics.remove` | Remove one body. | `id`: body id |
+| `physics.impulse` | Apply an impulse and wake a body. | `id`: body id<br>`impulse`: [x,y,z] N s<br>`point`: world [x,y,z], default centre |
+| `physics.blast` | Radial impulse with linear falloff. | `center`: [x,y,z]<br>`radius`: positive metres<br>`strength`: peak impulse in N s |
+| `physics.raycast` | Nearest rigid body on a ray. | `origin`: [x,y,z]<br>`direction`: nonzero [x,y,z]<br>`max_distance`: positive metres, default 10000 |
+| `physics.stats` | Count total, active and sleeping bodies. | — |
+| `physics.constrain` | Jolt: attach two bodies or pin one to the world. | `type`: fixed \| point \| hinge \| distance<br>`a`: body id<br>`b`: second body id; 0 or omitted = world<br>`anchor`: world [x,y,z], defaults to centre of a<br>`axis`: hinge world direction<br>`anchor_b`: distance only: world [x,y,z], defaults to centre of b; required for world<br>`length`: distance only: positive metres, default initial distance |
+| `physics.unconstrain` | Remove a constraint and wake its bodies. | `id`: constraint id |
+| `physics.reset` | Clear bodies and constraints. | — |
+
+## planet
+
+The planet under the map (virtual): place on the globe, sun, moon, tides, gravity, climate band, curvature.
+
+- 读取：`game clock`
+- 写入：`planet.state`, `game clock (day length, year length)`
+- 自带 present（渲染数据包）：否
+
+| 操作 | 说明 | 参数 |
+| --- | --- | --- |
+| `planet.configure` | Shape of the planet. Defaults are Earth at 1:1. | `mode`: virtual (real is not available yet)<br>`radius`: metres, 50..1e10, default 6371000<br>`gravity`: m/s2, default 9.81<br>`mass`: kg; sets gravity from radius instead<br>`day_hours`: length of a day in real hours, default 24<br>`year_days`: days per year, default 365<br>`tilt`: axial tilt in degrees, default 23.44<br>`moon`: bool, default true<br>`moon_days`: days from new moon to new moon, default 29.53<br>`tide`: spring tide amplitude in metres, default 0.6<br>`curvature`: bend the ground with the planet when presenting, default true<br>`ocean_current`: [east, north] drift of the open sea in m/s, or "auto" for the drift of the latitude band |
+| `planet.anchor` | Place the map centre on the planet, by coordinates or by climate. | `latitude`: degrees -90..90<br>`longitude`: degrees -180..180<br>`heading`: degrees the map turns clockwise from north, default 0<br>`elevation`: altitude of map height 0 above mean sea level, metres, default 0<br>`climate`: equatorial\|tropical\|desert\|subtropical\|mediterranean\|temperate\|boreal\|snowy\|subarctic\|polar; picks a latitude<br>`hemisphere`: north\|south, with climate, default north<br>`seed`: longitude seed with climate<br>`population`: 0..1 how built-up the place is, or "auto" from the place on the globe |
+| `planet.locate` | Map point to globe or globe to map point. | `x`: metres<br>`z`: metres<br>`latitude`: or degrees<br>`longitude`: degrees |
+| `planet.sky` | Sun, moon and tide at another time without changing the clock. | `hour`: 0..24<br>`day_of_year`: 1..year |
+| `planet.state` | Everything the planet publishes. | — |
+
+## render
+
+Shared renderer: draws render packets from all engines to PNG, CPU or GPU.
+
+- 读取：`render packets from every presenting engine`, `weather.state`
+- 写入：—
+- 自带 present（渲染数据包）：否
+- GPU：Metal 4x MSAA or Vulkan compute raster
+
+| 操作 | 说明 | 参数 |
+| --- | --- | --- |
+| `render.image` | Render the current world (or submitted meshes) to an image. | `width`: default 1280<br>`height`: default 800<br>`yaw`: degrees around the target, default 20<br>`pitch`: degrees above the horizon, default 38<br>`distance`: metres, default 1.2 x size<br>`target`: [x,y,z], default world centre<br>`fov`: degrees, default 37<br>`projection`: perspective\|orthographic<br>`supersample`: cpu antialiasing factor 1..4, default 2<br>`path`: write a PNG here<br>`encode`: base64 to return the PNG inline<br>`fog`: exp2 density, default 0.55/distance, scaled by weather<br>`ignore_weather`: use the fixed daylight instead of weather.state, default false |
+| `render.submit` | Add meshes or posed bodies for standalone use (no other engines needed). | `meshes`: [{name, positions[], colors[], indices[]}]<br>`bodies`: [{body: preset name or {preset\|archetype, params, colors, pattern}, x, y, z, yaw (degrees), clip, time (seconds)}]<br>`plants`: [{plant: preset name or {preset\|archetype, params, colors}, variant, x, y, z, yaw (degrees), clip: calm\|breeze\|gale (sway, not for succulents), time (seconds)}] |
+| `render.clear` | Drop submitted meshes. | — |
+
+## settlement
+
+Roads and buildings: whole places laid out by the planet's population and climate, single buildings, castles.
+
+- 读取：`terrain.height`, `hydro.depth`, `flora.instances`, `planet.state`
+- 写入：`settlement.sites`, `settlement.roads`, `terrain.height (level roads and platforms)`, `flora.instances`
+- 自带 present（渲染数据包）：是
+- styles：`alpine`, `nordic`, `temperate`, `mediterranean`, `desert`, `tropical`, `brick`, `concrete`, `glass`
+- types：`house`, `farmhouse`, `barn`, `terrace`, `shop`, `inn`, `chapel`, `apartment`, `office`, `gate`, `keep`, `tower`, `wall`, `well`
+
+| 操作 | 说明 | 参数 |
+| --- | --- | --- |
+| `settlement.reset` | Remove all buildings and roads. | — |
+| `settlement.develop` | Lay out a place: roads, then lots along them, then buildings that face the road. | `density`: auto (planet.state population) \| rural \| village \| town \| city<br>`style`: auto (planet climate) \| alpine \| nordic \| temperate \| mediterranean \| desert \| tropical<br>`circle`: {x,z,r} area, default the whole map<br>`path`: or a closed area [[x,z],...]<br>`angle`: street grid direction in degrees (town, city)<br>`seed`: int<br>`clear`: remove plants in the way, default true<br>`level`: level road beds and building platforms, default true |
+| `settlement.road` | Add one road. | `class`: arterial\|street\|road\|lane\|alley\|track\|path, default street<br>`path`: [[x,z],...]<br>`from`: or [x,z], routed over the land<br>`to`: [x,z]<br>`width`: metres, default by class<br>`level`: default true |
+| `settlement.place` | Place one building, a castle or a rampart. | `mode`: single\|castle\|rampart<br>`x`: centre or start<br>`z`: centre or start<br>`to`: {x,z} end of a rampart<br>`type`: building type<br>`style`: building style<br>`w`: width<br>`d`: depth<br>`floors`: 1..40<br>`yaw`: degrees; without it a single building turns its door to the nearest road<br>`theme`: castle colours 0..2<br>`extent`: castle radius, default 16<br>`seed`: castle variant<br>`clear`: remove plants in the footprint<br>`fortify`: castle walls, default true<br>`strict`: reject if any piece fails |
+| `settlement.solid` | Manifold: export one watertight building or a local terrain boolean, without editing the map. | `index`: zero-based settlement.sites index, default 0<br>`operation`: building (default), union, intersection, above (building minus terrain), cut (terrain minus building)<br>`margin`: local terrain patch margin in metres, 0..64, default 2<br>`format`: mesh (indexed positions and triangles), obj or glb (base64) |
+| `settlement.remove` | Remove a group of buildings and roads. | `group`: group id |
+| `settlement.stats` | Counts per type, roads per class. | — |
+
+## terrain
+
+Height field and surface cover: brushes, regions, routes, generation and import.
+
+- 读取：`weather.snow (display only)`
+- 写入：`terrain.height`, `terrain.cover`
+- 自带 present（渲染数据包）：是
+
+| 操作 | 说明 | 参数 |
+| --- | --- | --- |
+| `terrain.reset` | Flat terrain. | `size`: samples per side, 17..8193<br>`height`: metres, default 0<br>`min`: lowest height, default -28<br>`max`: highest height, default 28 |
+| `terrain.brush` | One soft dab. | `x`: metres<br>`z`: metres<br>`radius`: default 4<br>`soft`: edge softness 0.05..1, default 0.7<br>`amount`: strength, default 0.5<br>`tool`: raise\|lower\|smooth\|level\|rough\|reset\|grass\|dirt\|sand\|rock\|snow<br>`target`: height for level |
+| `terrain.stroke` | Dabs along a path, spaced by arc length. | `path`: [[x,z],...]<br>`spacing`: default radius*0.3<br>`...`: same as brush |
+| `terrain.region` | Shape a closed area once. | `tool`: area\|mesa\|hills\|terrace\|level\|reset\|smooth\|grass\|dirt\|sand\|rock\|snow<br>`path`: closed [[x,z],...]<br>`circle`: or {x,z,r}<br>`amount`: metres, positive raises, negative lowers<br>`radius`: edge falloff and relief scale, default 6<br>`soft`: default 0.7<br>`target`: height for level |
+| `terrain.route` | Shape along a line once. | `tool`: ridge\|valley\|channel\|ramp\|road<br>`path`: [[x,z],...]<br>`radius`: half width, default 4<br>`soft`: default 0.7<br>`amount`: metres |
+| `terrain.generate` | Procedural relief added to the current heights. A preset sets the defaults, then erodes and paints the surface. | `preset`: plains\|hills\|mountains\|coast; optional<br>`side`: coast: north\|south\|east\|west where the sea is, default east<br>`amplitude`: metres, default 12<br>`scale`: feature size in metres, default 64<br>`octaves`: default 5<br>`seed`: default world seed<br>`island`: fade to the rim, default false<br>`ridged`: default false<br>`erode`: droplets, default by preset<br>`paint`: paint the surface afterwards, default true with a preset |
+| `terrain.erode` | Droplet erosion: rain carves gullies and lays sediment in the valleys. | `droplets`: default size*size/2, at most 2000000<br>`strength`: 0..1, default 0.5<br>`seed`: default world seed |
+| `terrain.paint` | Surface cover from the shape of the land: rock on steep ground, sand at the shore, dirt on scree, snow above the snow line, grass elsewhere. | `snowline`: altitude in metres; default from planet.state latitude<br>`shore`: sand band height above water, default 1.2<br>`rock_slope`: rise per metre for rock, default 0.9<br>`keep`: keep existing cover where it is stronger, default false |
+| `terrain.set` | Replace heights from data or a file. | `heights`: size*size numbers<br>`path`: or a .r16 / .f32 file<br>`min`: r16 low<br>`max`: r16 high |
+| `terrain.sample` | Heights at points. | `points`: [[x,z],...] |
+| `terrain.stats` | Size, height range and covered cells. | — |
+
+## weather
+
+Day and season clock, sun light, clouds, wind, rain, snow cover and temperature.
+
+- 读取：`terrain.height`, `planet.state`, `game clock`
+- 写入：`weather.state`, `weather.temperature`, `weather.snow`
+- 自带 present（渲染数据包）：是
+
+| 操作 | 说明 | 参数 |
+| --- | --- | --- |
+| `weather.reset` | Restart the clock and the sky. | `hour`: 0..24, default 9<br>`day_of_year`: 1..365, default 120<br>`time_scale`: game seconds per simulated second, default 60<br>`seed`: front seed, default world seed |
+| `weather.set` | Pin fields; give a field the value "auto" to release it. Also sets time_scale and clouds_visible. | `hour`: 0..24<br>`day_of_year`: 1..365<br>`cloud`: 0..1<br>`rain`: precipitation 0..1<br>`temperature`: deg C at height 0<br>`wind_speed`: m/s<br>`wind_dir`: radians, direction the wind blows towards<br>`humidity`: 0..1<br>`fog`: 0..1<br>`time_scale`: game seconds per simulated second<br>`clouds_visible`: bool |
+| `weather.advance` | Advance the clock in coarse steps, also snow cover. | `hours`: game hours, default 1 |
+| `weather.forecast` | Predict the coming hours without changing the state. | `hours`: default 24<br>`step`: hours between entries, default 3 |
+| `weather.state` | Current weather. | — |

@@ -1,0 +1,100 @@
+#version 450
+layout(local_size_x=64) in;
+#if defined(PASS_SOURCES) || defined(PASS_OUTLETS)
+#define PARAMS 2
+layout(std430,binding=0) buffer Depth { float d[]; };
+layout(std430,binding=1) readonly buffer Ports { vec4 ports[]; };
+#elif defined(PASS_BOUNDARY)
+#define PARAMS 3
+layout(std430,binding=0) buffer Depth { float d[]; };
+layout(std430,binding=1) readonly buffer Terrain { float h[]; };
+layout(std430,binding=2) readonly buffer Cells { vec4 cells[]; };
+#elif defined(PASS_BUDGET)
+#define PARAMS 3
+layout(std430,binding=0) readonly buffer East { float east[]; };
+layout(std430,binding=1) readonly buffer South { float south[]; };
+layout(std430,binding=2) writeonly buffer Budget { float b[]; };
+#elif defined(PASS_APPLY)
+#define PARAMS 3
+layout(std430,binding=0) buffer Depth { float d[]; };
+layout(std430,binding=1) readonly buffer East { float east[]; };
+layout(std430,binding=2) readonly buffer South { float south[]; };
+#else
+#define PARAMS 4
+#ifdef PASS_EDGES
+layout(std430,binding=0) readonly buffer Terrain { float h[]; };
+layout(std430,binding=1) readonly buffer Depth { float d[]; };
+#else
+layout(std430,binding=0) readonly buffer Depth { float d[]; };
+layout(std430,binding=1) readonly buffer Budget { float b[]; };
+#endif
+layout(std430,binding=2) buffer East { float east[]; };
+layout(std430,binding=3) buffer South { float south[]; };
+#endif
+layout(std430,binding=PARAMS) readonly buffer Params {
+  uint n, count;
+  float dt;
+  uint portCount;
+  float g;
+  uint cellCount;
+} p;
+
+#ifdef PASS_EDGES
+float flux(uint i, uint j, float old) {
+  if (d[i] == 0.0 && d[j] == 0.0) return 0.0;
+  precise float diff = h[i] + d[i] - h[j] - d[j];
+  float head  = abs(diff);
+  float wet   = diff > 0.0 ? d[i] : d[j];
+  float speed = min(18.0, sqrt(2.0*p.g*(head + min(head*6.0,2.0))));
+  float f     = sign(diff)*min(wet*speed,24.0*head);
+  float carry = old*diff > 0.0 ? 0.38 : 0.0;
+  float q     = f*(1.0-carry) + old*carry;
+  return wet == 0.0 || abs(q) < 0.000005 ? 0.0 : q;
+}
+#endif
+
+void main() {
+  uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u;
+#if defined(PASS_SOURCES) || defined(PASS_OUTLETS)
+  if (i >= p.portCount) return;
+  vec4 port = ports[i];
+  uint k    = uint(port.x);
+#ifdef PASS_SOURCES
+  if (port.y > 0.0) d[k] += port.z*p.dt;
+#else
+  if (port.y < 0.0) d[k] -= min(d[k],port.z*p.dt);
+#endif
+#elif defined(PASS_BOUNDARY)
+  if (i >= p.cellCount) return;
+  vec4 c = cells[i];
+  uint k = uint(c.x);
+  if (c.y == 1.0) d[k] = max(0.0,c.z-h[k]);
+  else if (c.y == 2.0) d[k] -= min(d[k],d[k]*sqrt(p.g*d[k])*p.dt);
+  else if (c.y == 3.0) d[k] += c.z*p.dt;
+#else
+  if (i >= p.count) return;
+#ifdef PASS_EDGES
+  east[i]  = i%p.n != p.n-1u ? flux(i,i+1u,east[i]) : 0.0;
+  south[i] = i < p.count-p.n ? flux(i,i+p.n,south[i]) : 0.0;
+#elif defined(PASS_BUDGET)
+  float s = max(east[i],0.0) + max(south[i],0.0);
+  if (i%p.n != 0u) s += max(-east[i-1u],0.0);
+  if (i >= p.n) s += max(-south[i-p.n],0.0);
+  b[i] = s*p.dt;
+#elif defined(PASS_SCALE)
+  if (east[i] != 0.0) {
+    uint k   = east[i] > 0.0 ? i : i+1u;
+    east[i] *= min(1.0,d[k]/max(b[k],1e-12));
+  }
+  if (south[i] != 0.0) {
+    uint k    = south[i] > 0.0 ? i : i+p.n;
+    south[i] *= min(1.0,d[k]/max(b[k],1e-12));
+  }
+#elif defined(PASS_APPLY)
+  float delta = -east[i]-south[i];
+  if (i%p.n != 0u) delta += east[i-1u];
+  if (i >= p.n) delta += south[i-p.n];
+  d[i] = max(0.0,d[i]+delta*p.dt);
+#endif
+#endif
+}

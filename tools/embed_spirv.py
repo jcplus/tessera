@@ -1,0 +1,40 @@
+"""Build named compute pipelines into the kernel, without runtime shader files."""
+import pathlib
+import struct
+import subprocess
+import sys
+import tempfile
+
+root = pathlib.Path(__file__).resolve().parents[1]
+jobs = {
+    "probe":  ("src/kernel/vulkan/probe.comp", ["twice"]),
+    "hydro":  ("engines/hydro/transport.comp", ["sources", "outlets", "edges", "budget", "scale", "apply", "boundary"]),
+    "render": ("engines/render/raster.comp", ["depth", "winner", "shade"]),
+}
+
+
+def build(compiler, output):
+    lines = []
+    table = []
+    with tempfile.TemporaryDirectory() as tmp:
+        binary = pathlib.Path(tmp) / "kernel.spv"
+        for bundle, (source, kernels) in jobs.items():
+            for name in kernels:
+                subprocess.run([compiler, "-O", "-DPASS_" + name.upper(), str(root / source),
+                                "-o", str(binary)], check=True)
+                data = binary.read_bytes()
+                if data[:4] != b"\x03\x02\x23\x07" or len(data) % 4:
+                    raise ValueError("invalid SPIR-V for " + name)
+                key = "spv_" + name
+                lines.append("static constexpr uint32_t " + key + "[] = {")
+                for start in range(0, len(data), 64):
+                    words = struct.iter_unpack("<I", data[start:start+64])
+                    lines.append("  " + "".join("0x%08xu," % w for w, in words))
+                lines.append("};")
+                table.append('  {"%s", "%s", %s, sizeof(%s)},' % (bundle, name, key, key))
+    lines += ["static constexpr Shader shaders[] = {", *table, "};"]
+    pathlib.Path(output).write_text("\n".join(lines) + "\n")
+
+
+if __name__ == "__main__":
+    build(*sys.argv[1:])

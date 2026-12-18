@@ -1,0 +1,1336 @@
+"""Tessera test suite. Usage: python3 tests/run.py [--bin build]"""
+
+import argparse
+import base64
+import json
+import random
+import math
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import zipfile
+import zlib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "bindings", "python"))
+from tessera import Tessera, TesseraError, library_path  # noqa: E402
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--bin", default=os.path.join(HERE, "..", "build"))
+parser.add_argument("--gpu-check", choices=["metal", "vulkan"], help="run GPU tests only, requiring this backend")
+options = parser.parse_args()
+BIN     = os.path.abspath(options.bin)
+EXT = ".dylib" if sys.platform == "darwin" else ".dll" if sys.platform == "win32" else ".so"
+LIB = lambda name: os.path.join(BIN, "lib" + name + EXT)  # noqa: E731
+os.environ["TESSERA_LIBRARY"] = LIB("tessera")
+TMP = tempfile.mkdtemp(prefix="tessera-test-")
+results = []
+
+
+def test(fn):
+    if options.gpu_check and not fn.__name__.startswith("gpu_"):
+        return fn
+    try:
+        fn()
+        results.append((fn.__name__, None))
+    except Exception as e:  # report and continue
+        results.append((fn.__name__, "%s: %s" % (type(e).__name__, e)))
+    return fn
+
+
+def png_ok(data, *, pixels=False):
+    assert data[:8] == b"\x89PNG\r\n\x1a\n", "png signature"
+    pos, idat = 8, b""
+    while pos < len(data):
+        length, kind = struct.unpack(">I4s", data[pos:pos + 8])
+        body = data[pos + 8:pos + 8 + length]
+        assert zlib.crc32(kind + body) & 0xFFFFFFFF == struct.unpack(">I", data[pos + 8 + length:pos + 12 + length])[0], "png crc"
+        if kind == b"IHDR":
+            w, h, bits, ctype = struct.unpack(">IIBB", body[:10])
+        if kind == b"IDAT":
+            idat += body
+        pos += 12 + length
+    channels = {0: 1, 2: 3, 6: 4}[ctype]
+    raw = zlib.decompress(idat)
+    assert len(raw) == h * (w * channels * bits // 8 + 1), "png size"
+    return raw if pixels else (w, h)
+
+
+def glb_json(data):
+    magic, version, length = struct.unpack("<III", data[:12])
+    assert magic == 0x46546C67 and version == 2 and length == len(data), "glb header"
+    size = struct.unpack("<I", data[12:16])[0]
+    return json.loads(data[20:20 + size])
+
+
+@test
+def describe_is_complete():
+    with Tessera() as w:
+        d = w.describe()
+        branches = d["engine"]["branches"]
+        for name in ["terrain", "hydro", "flora", "settlement", "navigation", "physics", "render"]:
+            assert name in branches, name
+            for op, spec in branches[name]["ops"].items():
+                assert spec["summary"], name + "." + op
+        assert "export" in d["host_ops"]
+
+
+@test
+def water_volume_is_conserved():
+    with Tessera(size=97, seed=5) as w:
+        w.call("terrain.generate", amplitude=8, scale=30)
+        w.call("hydro.pour", x=48, z=48, amount=250)
+        w.call("hydro.rain", depth=0.05)
+        expected = 250 + 0.05 * 97 * 97
+        r = w.call("hydro.simulate", seconds=20)
+        assert abs(r["volume"] - expected) < 1e-3 * expected, r
+
+
+@test
+def gpu_matches_cpu():
+    with Tessera(size=129, seed=2, device="cpu") as a, Tessera(size=129, seed=2, device="auto") as b:
+        if b.call("devices")["in_use"] != "gpu":
+            return
+        for w in (a, b):
+            w.call("terrain.generate", amplitude=10, scale=40)
+            w.call("hydro.rain", depth=0.2)
+            w.call("hydro.port", x=20, z=20, kind="source", rate=30)
+            w.call("hydro.port", x=100, z=100, kind="outlet", rate=10)
+            w.call("planet.configure", gravity=5, tide=0)
+            w.call("hydro.edge", side="north", kind="sea", level=3)
+            w.call("hydro.edge", side="east", kind="outflow")
+            w.call("hydro.edge", side="west", kind="inflow", rate=15)
+        ra, rb = a.call("hydro.simulate", seconds=15), b.call("hydro.simulate", seconds=15)
+        assert rb["device"] == "gpu"
+        assert abs(ra["volume"] - rb["volume"]) < 1e-3 * ra["volume"], (ra, rb)
+        assert abs(ra["wet_cells"] - rb["wet_cells"]) <= max(3, ra["wet_cells"] // 500), (ra, rb)
+
+
+@test
+def gpu_raster_matches_cpu():
+    with Tessera(size=33, device="auto") as probe:
+        if probe.call("devices")["in_use"] != "gpu":
+            return
+    images = []
+    for device in ("cpu", "gpu"):
+        with Tessera(size=33, device=device) as w:
+            w.call("terrain.brush", x=16, z=16, radius=12, amount=3)
+            w.call("physics.add", position=[16, 6, 16], size=[8, 6, 8])
+            r = w.call("render.image", width=127, height=93, supersample=1, encode="base64")
+            assert r["device"] == device and r["triangles"] > 0
+            images.append(png_ok(base64.b64decode(r["png_base64"]), pixels=True))
+    diff = sum(abs(a-b) for a, b in zip(*images)) / len(images[0])
+    assert diff < 5, diff
+
+
+@test
+def gpu_strict_mode():
+    with Tessera(size=33, device="auto") as probe:
+        devices = probe.call("devices")
+        usable  = devices["in_use"] == "gpu"
+        if options.gpu_check:
+            assert usable and devices["gpu"]["backend"] == options.gpu_check, devices
+    if usable:
+        with Tessera(size=65, device="gpu") as w:
+            assert w.call("devices")["gpu_required"]
+            w.call("hydro.rain", depth=0.1)
+            assert w.call("hydro.simulate", seconds=1)["device"] == "gpu"
+            assert w.call("render.image", width=64, height=48)["device"] == "gpu"
+    else:
+        try:
+            Tessera(size=33, device="gpu")
+            raise AssertionError("device gpu without a usable GPU must fail")
+        except TesseraError as e:
+            assert "gpu requested but not usable" in str(e)
+
+
+@test
+def settle_and_ticks():
+    with Tessera(size=65) as w:
+        w.call("terrain.region", tool="area", circle={"x": 32, "z": 32, "r": 14}, amount=-4)
+        w.call("hydro.pour", x=32, z=32, amount=100)
+        assert w.tick(0.1)
+        r = w.call("hydro.simulate", until="settled", max_seconds=300)
+        assert r["settled"], r
+        assert not w.tick(0.1)
+
+
+@test
+def bake_freezes_and_hybrid_continues():
+    with Tessera(size=65) as w:
+        w.call("hydro.pour", x=30, z=30, amount=40)
+        w.call("world.bake", max_seconds=200)
+        w.call("hydro.pour", x=30, z=30, amount=10)
+        assert not w.tick(0.05), "bake mode must not tick"
+        w.call("world.mode", value="hybrid")
+        assert w.tick(0.05), "hybrid mode ticks"
+
+
+@test
+def standalone_branch_libraries():
+    with Tessera(engine="hydro", library=LIB("tessera_hydro"), size=49) as h:
+        # A bowl supplied by the host instead of a terrain engine.
+        bowl = [((x - 24) ** 2 + (z - 24) ** 2) * 0.01 for z in range(49) for x in range(49)]
+        h.call("channel", name="terrain.height", values=bowl)
+        h.call("pour", x=30, z=30, amount=5)
+        r = h.call("simulate", until="settled", max_seconds=120)
+        assert abs(r["volume"] - 5) < 1e-4 and r["settled"], r
+        depth, (n, _) = h.channel("hydro.depth")
+        assert depth[24 * n + 24] > depth[24 * n + 34], "water collects at the bottom of the bowl"
+        assert "branches" not in h.describe()["engine"]
+    with Tessera(engine="terrain", library=LIB("tessera_terrain"), size=33) as t:
+        t.call("brush", x=16, z=16, radius=6, amount=2, tool="raise")
+        out = os.path.join(TMP, "terrain_only")
+        t.export(out, formats=["heightmap", "glb"])
+        assert os.path.exists(os.path.join(out, "heightmap.r16"))
+        try:
+            t.call("hydro.pour")
+            raise AssertionError("branch library must not route to other engines")
+        except TesseraError:
+            pass
+
+
+def record(w, name):
+    return w.call("record", name=name)["value"]
+
+
+@test
+def facade_openings():
+    with Tessera(size=65) as w:
+        backend = w.describe()["engine"]["branches"]["settlement"]["walls"]
+        assert backend in ("builtin", "manifold")
+        w.call("settlement.place", mode="single", type="house", x=32, z=32, yaw=0, w=9, d=8, style="temperate")
+        files = w.export(formats=["obj"])["files"]
+        data  = base64.b64decode(next(f["base64"] for f in files if f["path"] == "scene.obj"))
+        vertices = [None]
+        depths   = []
+        # Intersect the facade at an interior point of the central door.
+        for line in data.decode().splitlines():
+            if line.startswith("v "):
+                vertices.append(tuple(map(float, line.split()[1:4])))
+            if not line.startswith("f "):
+                continue
+            tri = [vertices[int(t.split("/")[0])] for t in line.split()[1:]]
+            if min(z for x, y, z in tri) < 35.75:
+                continue
+            if max(z for x, y, z in tri) - min(z for x, y, z in tri) > 1e-5:
+                continue
+            sides = [(b[0]-a[0])*(1.2-a[1]) - (b[1]-a[1])*(32.17-a[0])
+                     for a, b in zip(tri, tri[1:]+tri[:1])]
+            if min(sides) >= 0 or max(sides) <= 0:
+                depths.append(tri[0][2])
+        assert depths
+        if backend == "manifold":
+            assert abs(max(depths) - 35.895) < .001, depths
+        else:
+            assert any(abs(z - 36) < .001 for z in depths), depths
+
+
+@test
+def watertight_building_and_terrain():
+    with Tessera(size=65) as w:
+        w.call("settlement.place", mode="single", type="house", x=32, z=32, yaw=24)
+        if w.describe()["engine"]["branches"]["settlement"]["walls"] != "manifold":
+            try:
+                w.call("settlement.solid")
+                raise AssertionError("expected unavailable solid backend")
+            except TesseraError as e:
+                assert "Manifold" in str(e)
+            return
+        w.call("terrain.brush", x=35, z=32, radius=7, amount=1)
+        before = w.call("save")
+        volume = {}
+        for op in ("building", "intersection", "union", "cut", "above"):
+            mesh = w.call("settlement.solid", operation=op)
+            xyz  = mesh["positions"]
+            ids  = mesh["indices"]
+            assert mesh["watertight"] and len(xyz) == mesh["vertices"]*3
+            assert len(ids) == mesh["triangles"]*3 and max(ids) < mesh["vertices"]
+            edges = set()
+            total = 0
+            for a, b, c in zip(ids[::3], ids[1::3], ids[2::3]):
+                for edge in ((a, b), (b, c), (c, a)):
+                    assert edge not in edges
+                    edges.add(edge)
+                x, y, z = xyz[a*3:a*3+3]
+                u, v, w0 = xyz[b*3:b*3+3]
+                i, j, k = xyz[c*3:c*3+3]
+                total += x*(v*k-w0*j) + y*(w0*i-u*k) + z*(u*j-v*i)
+            assert all((b, a) in edges for a, b in edges)
+            volume[op] = mesh["volume"]
+            assert abs(total/6-volume[op]) < .005
+        assert 0 < volume["intersection"] < volume["building"]
+        assert abs(volume["above"] + volume["intersection"] - volume["building"]) < .001
+        assert abs(volume["cut"] + volume["intersection"] - mesh["terrain_volume"]) < .001
+        assert abs(volume["union"] - volume["cut"] - volume["building"]) < .001
+        glb = glb_json(base64.b64decode(w.call("settlement.solid", format="glb")["base64"]))
+        assert len(glb["meshes"]) == 1
+        obj = base64.b64decode(w.call("settlement.solid", format="obj")["base64"])
+        assert b"o settlement.solid" in obj and b"\nf " in obj
+        assert w.call("save") == before
+
+
+@test
+def jolt_constraints_and_ccd():
+    with Tessera(size=33) as w:
+        w.call("physics.add", position=[16, 4, 16], size=[.1, 4, 4], material="metal")
+        if w.describe()["engine"]["branches"]["physics"]["dynamics"] != "jolt":
+            try:
+                w.call("physics.constrain", a=1, type="fixed")
+                raise AssertionError("expected unavailable constraint backend")
+            except TesseraError as e:
+                assert "Jolt" in str(e)
+            return
+        joint = w.call("physics.constrain", a=1, type="fixed")
+        for ccd in (False, True):
+            ball = w.call("physics.add", position=[8, 4, 16], shape="sphere", radius=.1,
+                          velocity=[1800, 0, 0], ccd=ccd)
+            assert w.tick(1/120)
+            wall, shot = record(w, "physics.bodies")
+            assert abs(wall["position"][1]-4) < .001
+            assert (shot["position"][0] < 16) == ccd
+            w.call("physics.remove", id=ball["id"])
+        w.call("physics.unconstrain", id=joint["id"])
+        assert not record(w, "physics.constraints")
+        w.tick(.2)
+        assert record(w, "physics.bodies")[0]["position"][1] < 3.9
+        w.call("physics.reset")
+        w.call("physics.add", position=[8, 9, 8], spin=[0, 0, 1])
+        w.call("physics.add", position=[11, 9, 8])
+        w.call("physics.add", position=[15, 9, 8], spin=[0, 1, 0])
+        w.call("physics.constrain", type="hinge", a=1, axis=[0, 0, 1])
+        w.call("physics.constrain", type="distance", a=1, b=2, length=3)
+        w.call("physics.constrain", type="point", a=3, anchor=[15, 9, 8])
+        before = record(w, "physics.constraints")
+        for bad in (dict(a=1, b=1, type="fixed"), dict(a=1, b=99, type="point"),
+                    dict(a=1, type="hinge", axis=[0, 0, 0])):
+            try:
+                w.call("physics.constrain", **bad)
+                raise AssertionError("invalid joint accepted")
+            except TesseraError:
+                assert record(w, "physics.constraints") == before
+        w.tick(.25)
+        state = w.call("save")
+    with Tessera() as w:
+        w.call("load", data=state)
+        assert w.tick(.4)
+        a, b, c = record(w, "physics.bodies")
+        assert math.dist(a["position"], [8, 9, 8]) < .01 and abs(a["rotation"][2]) > .1
+        assert abs(math.dist(a["position"], b["position"]) - 3) < .01 and b["position"][1] < 8
+        assert math.dist(c["position"], [15, 9, 8]) < .01 and abs(c["rotation"][1]) > .1
+        w.call("physics.remove", id=1)
+        assert len(record(w, "physics.constraints")) == 1
+
+
+@test
+def jolt_rotational_ccd():
+    with Tessera(size=33) as w:
+        if w.describe()["engine"]["branches"]["physics"]["dynamics"] != "jolt":
+            return
+        # The bar starts and ends clear of the pin. Its centre never moves.
+        for ccd in (False, True):
+            w.call("physics.reset")
+            w.call("physics.add", position=[16, 5, 16], size=[6, .1, .1], spin=[0, 0, 40], ccd=ccd)
+            w.call("physics.constrain", a=1, type="hinge", axis=[0, 0, 1])
+            w.call("physics.add", position=[18.5, 5.4, 16], size=[.1, .1, 1], material="metal")
+            w.call("physics.constrain", a=2, type="fixed")
+            assert w.tick(1/120)
+            bar = record(w, "physics.bodies")[0]
+            assert math.dist(bar["position"], [16, 5, 16]) < .001
+            assert (bar["spin"][2] < 0) == ccd, bar
+            assert (bar["rotation"][2] < .08) == ccd, bar
+
+
+@test
+def jolt_building_passages():
+    with Tessera(size=65) as w:
+        branches = w.describe()["engine"]["branches"]
+        enabled  = branches["physics"]["dynamics"] == "jolt" and branches["settlement"]["walls"] == "manifold"
+        assert (branches["physics"]["building_collision"] == "mesh") == enabled
+        if not enabled:
+            return
+        for x, yaw in [(16, 0), (48, 90)]:
+            w.call("settlement.place", mode="single", type="house", style="temperate", x=x, z=32, yaw=yaw)
+        # Door and window clear; solid wall and the sill below a window block.
+        for x, y in [(16, 1.3), (13, 2), (17.5, 1.4), (19, 1)]:
+            w.call("physics.add", position=[x, y, 39], shape="sphere", radius=.16, velocity=[0, 0, -20])
+        w.call("physics.add", position=[55, 1.3, 32], shape="sphere", radius=.16, velocity=[-20, 0, 0])
+        assert w.tick(.25)
+        door, window, wall, sill, rotated = record(w, "physics.bodies")
+        assert door["position"][2] < 35 and window["position"][2] < 35
+        assert wall["position"][2] > 36 and sill["position"][2] > 36
+        assert rotated["position"][0] < 51
+        assert record(w, "settlement.colliders")["refs"] == [0, 0]
+        w.call("physics.reset")
+        # Ground and upper floor, plus a body that leaves via the door.
+        for y in (2, 5):
+            w.call("physics.add", position=[14, y, 32], shape="sphere", radius=.2)
+        w.call("physics.add", position=[16, 1.4, 34], shape="sphere", radius=.2, velocity=[0, 0, 20])
+        snapshot = w.call("save")
+    with Tessera() as w:
+        w.call("load", data=snapshot)
+        assert w.tick(.2)
+        assert record(w, "physics.bodies")[2]["position"][2] > 37
+        w.call("simulate", seconds=2)
+        lower, upper, _ = record(w, "physics.bodies")
+        assert abs(lower["position"][1] - .5) < .002
+        assert abs(upper["position"][1] - 3.57) < .002
+        w.call("settlement.remove", group=1)
+        assert w.tick(.25)
+        assert record(w, "physics.bodies")[1]["position"][1] < 3.4
+        # A fast bar rotating inside the second house must hit the wall.
+        w.call("physics.reset")
+        w.call("physics.add", position=[48, 1.5, 32], size=[.1, .1, 8], spin=[0, -200, 0])
+        w.call("physics.constrain", type="hinge", a=1, axis=[0, 1, 0])
+        assert w.tick(1/120)
+        bar = record(w, "physics.bodies")[0]
+        assert bar["spin"][1] > 0 and abs(bar["rotation"][1]) < .65, bar
+
+
+@test
+def primitive_contacts():
+    with Tessera(size=33) as w:
+        assert w.describe()["engine"]["branches"]["physics"]["contacts"] in ("builtin", "jolt")
+        for z, shape in [(8, "sphere"), (16, "box")]:
+            for x, speed in [(10, 2), (12, -2)]:
+                w.call("physics.add", shape=shape, position=[x, 10, z], velocity=[speed, 0, 0])
+        w.tick(.3)
+        bodies = record(w, "physics.bodies")
+        for a, b in [(bodies[0], bodies[1]), (bodies[2], bodies[3])]:
+            assert a["velocity"][0] < 0 < b["velocity"][0], (a, b)
+            assert b["position"][0] - a["position"][0] >= .999
+
+
+@test
+def physics_rest_rays_and_impulses():
+    with Tessera(size=33) as w:
+        box = w.call("physics.add", position=[12, 3, 12], material="stone")
+        assert w.tick(.05)
+        assert not w.call("simulate", seconds=3)["active"]
+        assert w.call("physics.stats") == {"total": 1, "active": 0, "sleeping": 1}
+        # The iterative contact solver can leave sub-millimetre lateral drift.
+        assert math.dist(record(w, "physics.bodies")[0]["position"], [12, .5, 12]) < .002
+        ray = dict(origin=[12, 5, 12], direction=[0, -2, 0])
+        assert not w.call("physics.raycast", max_distance=3, **ray)["hit"]
+        assert abs(w.call("physics.raycast", **ray)["distance"] - 4) < 1e-5
+        ball = w.call("physics.add", position=[12, 3, 12], shape="sphere", material="metal")
+        assert w.call("physics.raycast", **ray)["id"] == ball["id"]
+        w.call("simulate", seconds=3)
+        assert abs(record(w, "physics.bodies")[1]["position"][1] - 1.5) < .01
+        w.call("physics.remove", id=ball["id"])
+        before = record(w, "physics.bodies")
+        for op, args in [("add", dict(position=[0, 1, 0], size=[0, 1, 1])),
+                         ("impulse", dict(id=box["id"], impulse=[1, 2])),
+                         ("blast", dict(center=[12, 0, 12], radius=-1, strength=1))]:
+            try:
+                w.call("physics." + op, **args)
+                raise AssertionError("invalid physics parameters accepted")
+            except TesseraError:
+                assert record(w, "physics.bodies") == before
+        b = w.call("physics.impulse", id=box["id"], impulse=[0, 2600, 0], point=[12.5, .5, 12])
+        assert not b["sleeping"] and b["spin"][2] > 0
+        assert w.call("physics.blast", center=[12, 0, 12], radius=2, strength=5200)["affected"] == 1
+        assert w.tick(.05)
+        assert record(w, "physics.bodies")[0]["position"][1] > .6
+
+
+@test
+def physics_water_and_buildings():
+    with Tessera(size=33, device="cpu") as w:
+        w.call("hydro.rain", depth=3)
+        w.call("physics.add", material="wood", position=[16, 4, 16])
+        w.call("simulate", seconds=5, dt=.05)
+        resting = record(w, "physics.bodies")
+        assert resting[0]["sleeping"] and abs(resting[0]["position"][1] - 2.9) < .03
+        w.tick(.01)
+        assert record(w, "physics.bodies") == resting
+        w.call("planet.configure", ocean_current=[1, 0])
+        w.call("hydro.edge", side="east", kind="sea", level=3)
+        w.call("simulate", seconds=1, dt=.05)
+        assert record(w, "physics.bodies")[0]["position"][0] > 16.3
+    with Tessera(size=65) as w:
+        w.call("settlement.place", mode="single", type="house", x=32, z=32)
+        site = record(w, "settlement.sites")[0]
+        roof = site["facade"]["height"]
+        if w.describe()["engine"]["branches"]["physics"]["building_collision"] == "mesh":
+            roof += .65 * site["d"] / 2 + .12  # pitched roof and ridge cap
+        w.call("physics.add", position=[32, roof + 3, 32])
+        w.call("simulate", seconds=3)
+        b = record(w, "physics.bodies")[0]
+        assert b["sleeping"] and abs(b["position"][1] - roof - .5) < .001
+
+
+@test
+def physics_save_and_resume():
+    with Tessera(size=33) as w:
+        w.call("planet.configure", gravity=2)
+        w.call("physics.add", position=[8, 6, 8], shape="sphere", material="rubber")
+        w.call("physics.add", position=[12, 5, 8], spin=[0, 1, 0], material="ice")
+        w.tick(.25)
+        assert abs(record(w, "physics.bodies")[0]["velocity"][1] + .5) < 1e-6
+        state = w.call("save")
+        w.tick(.25)
+        expected = record(w, "physics.bodies")
+    with Tessera() as v:
+        v.call("load", data=state)
+        assert v.tick(.25)
+        bodies = record(v, "physics.bodies")
+        assert len(bodies) == 2
+        for a, b in zip(bodies, expected):
+            for field in ("position", "velocity", "rotation"):
+                assert math.dist(a[field], b[field]) < 1e-6
+        files = v.export(formats=["obj"])["files"]
+        obj   = next(f for f in files if f["path"] == "scene.obj")
+        assert base64.b64decode(obj["base64"]).count(b"o physics") == 1
+
+
+def living_world(size=129, seed=21):
+    """A small world with water, trees, a village, weather, animals and people."""
+    w = Tessera(size=size, seed=seed)
+    c = size // 2
+    w.run([
+        {"op": "terrain.generate", "args": {"amplitude": 6, "scale": 50, "octaves": 4}},
+        {"op": "terrain.region", "args": {"tool": "area", "circle": {"x": c - 30, "z": c - 30, "r": 16}, "amount": -4}},
+        {"op": "hydro.pour", "args": {"x": c - 30, "z": c - 30, "amount": 900}},
+        {"op": "hydro.simulate", "args": {"until": "settled", "max_seconds": 200}},
+        {"op": "flora.scatter", "args": {"circle": {"x": c - 25, "z": c + 25, "r": 22}, "style": "mixed", "seed": 3}},
+        {"op": "settlement.develop", "args": {"density": "village", "circle": {"x": c + 25, "z": c + 10, "r": 30}, "seed": 31}},
+        {"op": "weather.reset", "args": {"hour": 9, "day_of_year": 150}},
+    ])
+    return w
+
+
+@test
+def weather_cycles_and_feeds_water():
+    with Tessera(engine="weather", library=LIB("tessera_weather"), size=33) as s:
+        a = s.call("reset", hour=23.5, time_scale=600)
+        s.tick(6)  # 6 s x 600 = one game hour
+        b = s.call("state")
+        assert abs(b["hour"] - 0.5) < 0.05, b["hour"]
+        assert b["light"]["sun"][1] > 0.1 and b["light"]["sun_color"][2] < 0.6, "the night is lit dimly from above"
+        f = s.call("forecast", hours=12, step=3)
+        assert len(f["entries"]) == 5 and abs(s.call("state")["hour"] - b["hour"]) < 1e-9, "forecast leaves the state alone"
+        s.call("set", temperature=-5, rain=1)
+        s.call("advance", hours=4)
+        cold = s.call("state")
+        assert cold["snowing"] and cold["snow_max"] > 0.05 and cold["rain_rate"] == 0, cold
+        s.call("set", temperature=12, rain=0)
+        s.call("advance", hours=48)
+        assert s.call("state")["snow_max"] < cold["snow_max"], "snow melts when warm"
+        s.call("set", temperature="auto", rain="auto")
+        assert s.call("state")["pinned"] == []
+        try:
+            s.call("set", cloud="lots")
+            raise AssertionError("bad values must be rejected")
+        except TesseraError:
+            pass
+    with Tessera(size=49) as w:
+        bowl = [((x - 24) ** 2 + (z - 24) ** 2) * 0.004 for z in range(49) for x in range(49)]
+        w.call("channel", name="terrain.height", values=bowl)
+        w.call("weather.reset", time_scale=3600)
+        w.call("weather.set", rain=1, temperature=20)
+        w.call("simulate", seconds=10, dt=0.05)
+        st = w.call("hydro.stats")
+        depth, (n, _) = w.channel("hydro.depth")
+        assert st["volume"] > 1 and depth[24 * n + 24] > depth[24 * n + 2], st
+
+
+def obj_heights(w):
+    import base64
+    files = {f["path"]: f for f in w.export(formats=["obj"])["files"]}
+    text = base64.b64decode(files["scene.obj"]["base64"]).decode()
+    return [float(line.split()[2]) for line in text.splitlines() if line.startswith("v ")]
+
+
+@test
+def planet_places_the_map():
+    with Tessera(size=65, seed=4) as w:
+        st = w.call("planet.state")
+        assert st["mode"] == "virtual" and st["radius"] == 6371000 and st["latitude"] == 45, st
+        assert "planet" in w.call("state")["engines"]
+        # Climate picks the latitude; snowy winters, flipped seasons in the south.
+        assert abs(w.call("planet.anchor", climate="snowy")["latitude"] - 64) < 1e-9
+        w.call("weather.reset", hour=12, day_of_year=20)
+        w.call("weather.set", rain=1)
+        w.call("weather.advance", hours=6)
+        cold = w.call("weather.state")
+        assert cold["snowing"] and cold["temperature"] < -5, cold
+        w.call("planet.anchor", latitude=-45)
+        w.call("weather.set", day_of_year=200, rain="auto")
+        assert w.call("weather.state")["season"] == "winter"
+        # Sun: overhead at an equinox noon on the equator, due south at 45 N.
+        w.call("planet.anchor", latitude=0, longitude=10, heading=0)
+        w.call("clock", hour=12, day_of_year=80)
+        assert w.call("planet.state")["sun"][1] > 0.99
+        w.call("planet.anchor", latitude=45)
+        sun = w.call("planet.state")["sun"]
+        assert sun[2] > 0.5 and abs(sun[0]) < 1e-6, sun
+        assert w.call("planet.anchor", latitude=64)["daylight_hours"] < 24
+        assert w.call("planet.sky", hour=12, day_of_year=172)["daylight_hours"] > 19
+        # Tides rise and fall over a day.
+        tides = [w.call("planet.sky", hour=h, day_of_year=100)["tide"] for h in range(0, 24, 2)]
+        assert max(tides) - min(tides) > 0.5, tides
+        # Map point -> globe -> map point.
+        g = w.call("planet.locate", x=10, z=50)
+        back = w.call("planet.locate", latitude=g["latitude"], longitude=g["longitude"])
+        assert abs(back["x"] - 10) < 0.05 and abs(back["z"] - 50) < 0.05, back  # JSON keeps 9 digits: about 1 cm
+        w.call("planet.anchor", heading=90)
+        north = w.call("planet.locate", x=32, z=0)
+        assert north["longitude"] > 10 and abs(north["latitude"] - 64) < 1e-6, "heading 90 turns the map top to the east"
+        # Planet shape.
+        assert abs(w.call("planet.configure", mass=5.972e24)["gravity"] - 9.82) < 0.02
+        for bad in ({"mode": "real"}, {"radius": 60}, {"gravity": 0}):
+            try:
+                w.call("planet.configure", **bad)
+                raise AssertionError("must reject %r" % bad)
+            except TesseraError:
+                pass
+        # A short day runs the clock faster.
+        w.call("planet.configure", gravity=9.81, day_hours=12)
+        w.call("clock", hour=0, day_of_year=10, time_scale=3600)
+        w.call("simulate", seconds=6, dt=0.1)
+        assert abs(w.call("clock")["hour"] - 12) < 0.3
+        # Curvature: a 300 m planet bends a 64 m map visibly, Earth does not.
+        w.call("clock", time_scale=60)
+        flat = obj_heights(w)
+        w.call("planet.configure", radius=300)
+        bent = obj_heights(w)
+        assert min(bent) < min(flat) - 2, (min(flat), min(bent))
+        w.call("planet.configure", radius=6371000)
+        assert abs(min(obj_heights(w)) - min(flat)) < 1e-3
+
+
+@test
+def open_borders_reach_the_virtual_world():
+    n = 49
+    with Tessera(size=n) as w:
+        # Ground sloping down to the east, below sea level at the far side.
+        w.call("channel", name="terrain.height", values=[2 - 0.06 * x for z in range(n) for x in range(n)])
+        w.call("planet.configure", tide=0)
+        w.call("planet.anchor", elevation=0)
+        w.call("hydro.edge", side="east", kind="sea")
+        w.call("hydro.simulate", seconds=20)
+        depth, _ = w.channel("hydro.depth")
+        assert depth[24 * n + n - 1] > 0.8 and depth[24 * n + 5] == 0, "the sea comes in only where the land is low"
+        sea = w.call("hydro.stats")["volume"]
+        # A river from upstream (west) runs down into the sea and keeps a steady volume.
+        w.call("hydro.edge", side="west", kind="inflow", rate=20, **{"from": 20, "to": 28})
+        w.call("hydro.simulate", seconds=60)
+        a = w.call("hydro.stats")["volume"]
+        w.call("hydro.simulate", seconds=30)
+        b = w.call("hydro.stats")["volume"]
+        assert a > sea and abs(b - a) < 0.1 * a, (sea, a, b)
+        depth, _ = w.channel("hydro.depth")
+        assert depth[24 * n + 10] > 0.005, "river water crosses the slope"
+        # The tide moves the sea edge.
+        w.call("planet.configure", tide=1.5)
+        levels = [w.call("planet.sky", hour=h)["tide"] for h in (0, 3, 6, 9)]
+        assert max(levels) - min(levels) > 1
+        # Outflow drains to the virtual sea; walls close the border again.
+        w.call("hydro.edge", side="all", kind="wall")
+        w.call("hydro.edge", side="east", kind="outflow")
+        w.call("hydro.simulate", seconds=60)
+        assert w.call("hydro.stats")["volume"] < 0.2 * b
+        assert w.call("hydro.edge", side="all", kind="wall")["edges"] == []
+        for bad in ({"side": "up"}, {"kind": "lake"}, {"kind": "inflow", "rate": 0}, {"from": 30, "to": 10}):
+            try:
+                w.call("hydro.edge", **bad)
+                raise AssertionError("must reject %r" % bad)
+            except TesseraError:
+                pass
+
+
+@test
+def virtual_ocean():
+    n = 97
+    with Tessera(size=n, seed=3) as w:
+        # The open sea beyond the map: drift by latitude band, turned with the map.
+        assert w.call("planet.anchor", climate="temperate")["ocean"]["current"] == [0.15, 0]
+        trop = w.call("planet.anchor", climate="tropical")["ocean"]
+        assert trop["current"] == [-0.25, 0]
+        polar = w.call("planet.anchor", climate="polar")["ocean"]
+        assert trop["temperature"] > polar["temperature"] + 15
+        turned = w.call("planet.anchor", climate="temperate", heading=90)["ocean"]["current"]
+        assert abs(turned[0]) < 1e-9 and abs(turned[1] + 0.15) < 1e-9, turned
+        assert turned and w.call("planet.state")["ocean"]["fish"] > trop["fish"]
+        w.call("planet.anchor", heading=0)
+        assert w.call("planet.configure", ocean_current=[0, 0.5])["ocean"]["current"] == [0, -0.5]
+        assert w.call("planet.configure", ocean_current="auto")["ocean"]["current"] == [0.15, 0]
+        for bad in ([1], [9, 0], "fast"):
+            try:
+                w.call("planet.configure", ocean_current=bad)
+                raise AssertionError("must reject %r" % (bad,))
+            except TesseraError:
+                pass
+        ocean = w.call("planet.state")["ocean"]
+        later = w.call("planet.sky", hour=w.call("clock")["hour"] + 0.1)["tide"]
+        assert (later > w.call("planet.state")["tide"]) == ocean["flood"]
+        # A fishing harbour: land in the west, a sea floor dropping to the east.
+        w.call("channel", name="terrain.height", values=[3 - 0.12 * (x - 40) if x > 40 else 3.0 for z in range(n) for x in range(n)])
+        w.call("hydro.edge", side="east", kind="sea")
+        w.call("hydro.simulate", seconds=90)
+        assert w.call("hydro.stats")["sea_cells"] > 1000
+        sea, _ = w.channel("hydro.sea")
+        cur, _ = w.channel("hydro.current")
+        assert sea[48 * n + 90] == 1 and sea[48 * n + 10] == 0
+        k = (48 * n + 90) * 2
+        assert abs(cur[k] - 0.15) < 0.05 and cur[(48 * n + 10) * 2] == 0, (cur[k], cur[k + 1])
+        # Sea fish live only on the sea and come and go through the sea edge.
+        placed = w.call("fauna.populate", species=["sea_fish"])
+        assert placed["placed"]["sea_fish"] > 0
+        w.call("fauna.ocean", schools=3, stay=20)
+        w.call("simulate", seconds=120, dt=0.1)
+        st = w.call("fauna.stats")["ocean"]
+        assert st["arrived"] > 0 and st["left"] > 0 and 1 <= st["schools"] <= 4, st
+        for kind, x, y, z, yaw, state in record(w, "fauna.animals"):
+            assert kind == "sea_fish" and sea[int(round(z)) * n + int(round(x))] == 1, (x, z)
+        # Exchange off: nobody new comes in.
+        w.call("fauna.ocean", exchange=False)
+        before = w.call("fauna.stats")["ocean"]["arrived"]
+        w.call("simulate", seconds=30, dt=0.1)
+        assert w.call("fauna.stats")["ocean"]["arrived"] == before
+        try:
+            Tessera(size=33).call("fauna.spawn", kind="sea_fish", x=16, z=16)
+            raise AssertionError("sea fish need the sea")
+        except TesseraError:
+            pass
+        for bad in ({"schools": -1}, {"stay": 5}, {"schools": "many"}):
+            try:
+                w.call("fauna.ocean", **bad)
+                raise AssertionError("must reject %r" % bad)
+            except TesseraError:
+                pass
+
+
+def exported_text(w, name, **kw):
+    import base64
+    files = {f["path"]: f for f in w.export(**kw)["files"]}
+    return base64.b64decode(files[name]["base64"]).decode()
+
+
+@test
+def terrain_presets_and_surface():
+    spans = {}
+    for preset in ("plains", "hills", "mountains"):
+        with Tessera(size=97, seed=5) as w:
+            w.call("terrain.generate", preset=preset)
+            st = w.call("terrain.stats")
+            spans[preset] = st["max"] - st["min"]
+            if preset == "mountains":
+                w.call("planet.anchor", elevation=4000)
+                cells = w.call("terrain.paint")["cells"]
+                assert cells["rock"] > 100 and cells["snow"] > 100, cells
+            if preset == "plains":
+                cells = w.call("terrain.paint")["cells"]
+                assert cells["sand"] == 0 and cells["rock"] == 0, "dry plains are grass"
+    assert spans["plains"] < spans["hills"] < spans["mountains"], spans
+    n = 97
+    with Tessera(size=n, seed=5) as w:
+        w.call("terrain.generate", preset="coast", side="west")
+        h, _ = w.channel("terrain.height")
+        west = sum(h[z * n + x] for z in range(n) for x in range(10)) / (10 * n)
+        east = sum(h[z * n + x] for z in range(n) for x in range(n - 10, n)) / (10 * n)
+        assert west < 0 < east, (west, east)
+        w.call("hydro.edge", side="west", kind="sea")
+        w.call("hydro.simulate", seconds=30)
+        assert w.call("terrain.paint")["cells"]["sand"] > 50
+    with Tessera(size=n, seed=5) as w:
+        # Erosion moves soil downhill; only what runs off the map is lost.
+        w.call("terrain.generate", preset="hills", erode=0)
+        before = list(w.channel("terrain.height")[0])
+        w.call("terrain.erode", droplets=20000, seed=3)
+        after, _ = w.channel("terrain.height")
+        moved = sum(abs(a - b) for a, b in zip(before, after))
+        assert moved > 1 and abs(sum(after) - sum(before)) < 0.5 * moved, (moved, sum(after) - sum(before))
+        for op, bad in (("generate", {"preset": "moon"}), ("generate", {"preset": "coast", "side": "up"}),
+                        ("erode", {"droplets": -1}), ("erode", {"strength": 2}), ("paint", {"shore": -1})):
+            try:
+                w.call("terrain." + op, **bad)
+                raise AssertionError("must reject %r" % bad)
+            except TesseraError:
+                pass
+
+
+@test
+def rivers_run_downhill():
+    n = 97
+    with Tessera(size=n, seed=9) as w:
+        # Land sloping down to the east with a hollow on the way.
+        ground = []
+        for z in range(n):
+            for x in range(n):
+                pit = 2.5 if (x - 50) ** 2 + (z - 48) ** 2 < 36 else 0
+                ground.append(12 - 0.12 * x + 0.02 * abs(z - 48) - pit)
+        w.call("channel", name="terrain.height", values=ground)
+        r = w.call("hydro.river", x=10, z=48, rate=6, width=2)["river"]
+        assert r["exit"] == "east" and r["length"] > 80 and r["lakes"] >= 1, r
+        assert w.call("hydro.stats")["ports"] == 1 and record(w, "hydro.edges")[0]["kind"] == "outflow"
+        depth, _ = w.channel("hydro.depth")
+        assert depth[48 * n + 50] > 0.5, "the hollow is a lake at once"
+        h, _ = w.channel("terrain.height")
+        assert h[48 * n + 30] < ground[48 * n + 30] - 1, "the bed is carved"
+        w.call("hydro.simulate", seconds=60)
+        depth, _ = w.channel("hydro.depth")
+        assert depth[48 * n + 30] > 0.05 and depth[48 * n + 80] > 0.05, "water runs the whole way"
+        for bad in ({"x": -3}, {"rate": 0}, {"width": 99}, {"x": 0, "z": 10}):
+            try:
+                w.call("hydro.river", **bad)
+                raise AssertionError("must reject %r" % bad)
+            except TesseraError:
+                pass
+
+
+@test
+def weather_is_visible():
+    with Tessera(size=49) as w:
+        w.call("terrain.generate", amplitude=3)
+        w.call("weather.reset", hour=12, day_of_year=150)
+        w.call("weather.set", rain=0.8, temperature=12)
+        assert "raindrop" in exported_text(w, "instances.json", formats=["instances"])
+        w.call("weather.set", temperature=-5)
+        text = exported_text(w, "instances.json", formats=["instances"])
+        assert "snowflake" in text and "raindrop" not in text
+        clear = w.call("weather.set", rain=0, fog=0)["light"]["fog_scale"]
+        foggy = w.call("weather.set", fog=0.8)
+        assert foggy["fog"] == 0.8 and foggy["light"]["fog_scale"] > clear + 1
+        assert "snowflake" not in exported_text(w, "instances.json", formats=["instances"])
+
+
+@test
+def fauna_keeps_to_habitats():
+    with living_world() as w:
+        r = w.call("fauna.populate")
+        for kind in ("deer", "sheep", "bird", "fish"):
+            assert r["placed"][kind] > 0, r
+        w.call("simulate", seconds=20, dt=0.05)
+        depth, (n, _) = w.channel("hydro.depth")
+        animals = w.call("state")["records"]["fauna.animals"]
+        assert animals == r["total"]
+        # Record rows: [kind, x, y, z, yaw, state]
+        rows = record(w, "fauna.animals")
+        for kind, x, y, z, yaw, state in rows:
+            d = depth[int(round(z)) * n + int(round(x))]
+            if kind == "fish":
+                assert d > 0.3, ("fish out of water", x, z, d)
+            elif kind != "bird":
+                assert d < 0.2, (kind, "in deep water", x, z, d)
+        deer = next(row for row in rows if row[0] == "deer")
+        w.call("people.spawn", x=deer[1] + 3, z=deer[3], count=1)
+        w.call("simulate", seconds=0.5, dt=0.05)
+        states = {row[5] for row in record(w, "fauna.animals") if row[0] == "deer"}
+        assert "flee" in states, states
+        w.call("weather.set", hour=23)
+        w.call("people.reset")
+        w.call("simulate", seconds=0.5, dt=0.05)
+        assert all(row[5] == "rest" for row in record(w, "fauna.animals") if row[0] in ("deer", "sheep", "fox"))
+        removed = w.call("fauna.remove", kind="bird")["removed"]
+        assert removed == r["placed"]["bird"]
+
+
+@test
+def people_follow_the_day():
+    with living_world() as w:
+        try:
+            Tessera(size=33).call("people.populate")
+            raise AssertionError("people need a settlement")
+        except TesseraError:
+            pass
+        w.call("weather.set", hour=3)
+        p = w.call("people.populate", per_home=2)
+        assert p["placed"] > 0
+        w.call("simulate", seconds=2, dt=0.05)
+        assert w.call("people.stats")["activities"] == {"home": p["placed"]}
+        w.call("weather.set", hour=10)
+        w.call("simulate", seconds=40, dt=0.05)
+        acts = w.call("people.stats")["activities"]
+        assert acts.get("work", 0) > p["placed"] // 2, acts
+        w.call("navigation.build")
+        blocked, (n, _) = w.channel("navigation.blocked")
+        for x, y, z, yaw, act, home in record(w, "people.agents"):
+            assert act == "home" or not blocked[int(round(z)) * n + int(round(x))], ("person inside a wall or water", x, z)
+        w.call("weather.set", hour=18)
+        w.call("simulate", seconds=40, dt=0.05)
+        acts = w.call("people.stats")["activities"]
+        assert acts.get("leisure", 0) + acts.get("walk", 0) > p["placed"] // 2, acts
+        # Save and load keep everyone.
+        state = w.call("save")
+        with Tessera(size=129) as v:
+            v.call("load", data=state)
+            assert v.call("people.stats")["total"] == p["placed"]
+            assert v.call("state")["engines"][:3] == ["planet", "terrain", "weather"]
+
+
+@test
+def flora_is_deterministic():
+    def plant():
+        with Tessera(size=97, seed=9) as w:
+            w.call("terrain.generate", amplitude=6)
+            w.call("flora.scatter", circle={"x": 48, "z": 48, "r": 30}, style="mixed", seed=4)
+            w.call("flora.avenue", path=[[10, 10], [80, 15]], kind="cherry", spacing=5)
+            return w.call("save")["records"]["flora.instances"]
+    a, b = plant(), plant()
+    assert a == b and len(a) > 50, len(a)
+
+
+@test
+def settlement_rules():
+    with Tessera(size=97) as w:
+        w.call("flora.scatter", circle={"x": 48, "z": 48, "r": 20}, style="pine")
+        blocked = w.call("settlement.place", mode="single", type="house", x=48, z=48)
+        assert not blocked["ok"] and blocked["rejected"]["plants"] == 1, blocked
+        placed = w.call("settlement.place", mode="single", type="house", x=48, z=48, clear=True)
+        assert placed["ok"] and placed["plants_cleared"] > 0, placed
+        castle = w.call("settlement.place", mode="castle", x=48, z=20, extent=12, clear=True)
+        assert castle["ok"] and castle["buildings"] > 6, castle
+        for bad in ({"mode": "village"}, {"type": "cottage"}, {"style": "gothic"}):
+            try:
+                w.call("settlement.place", **bad)
+                raise AssertionError("must reject %r" % bad)
+            except TesseraError:
+                pass
+        # A road added later: the next house turns its door to it and gets a path.
+        w.call("settlement.road", path=[[5, 70], [90, 70]], **{"class": "street"})
+        house = w.call("settlement.place", mode="single", type="house", x=60, z=84, clear=True)
+        assert house["ok"] and house["paths"] == 1, house
+        door = record(w, "settlement.sites")[-1]["door"]
+        assert door[1] < 84, "the door faces the road"
+        w.call("hydro.fill", x=15, z=80, level=1)  # flat ground at 0: everything floods
+        wet = w.call("settlement.place", mode="single", type="inn", x=15, z=80)
+        assert not wet["ok"], wet
+        for g in (placed["group"], castle["group"]):
+            w.call("settlement.remove", group=g)
+        assert w.call("settlement.stats")["total"] == 1
+
+
+def road_distance(road, p):
+    best = 1e9
+    pts = road["path"]
+    for (ax, az), (bx, bz) in zip(pts, pts[1:]):
+        dx, dz = bx - ax, bz - az
+        l2 = dx * dx + dz * dz
+        t = 0 if l2 == 0 else max(0, min(1, ((p[0] - ax) * dx + (p[1] - az) * dz) / l2))
+        best = min(best, math.hypot(p[0] - ax - t * dx, p[1] - az - t * dz))
+    return best
+
+
+def check_place(w):
+    """Every door reaches a road or path; no building stands on a road;
+    one row of windows per floor; no window crowds the door."""
+    sites, roads = record(w, "settlement.sites"), record(w, "settlement.roads")
+    assert sites and roads
+    for s in sites:
+        assert s["facade"]["rows"] == s["floors"], s
+        assert s["facade"].get("door_gap", 9) >= 0.3, s
+        assert min(road_distance(r, s["door"]) - r["width"] / 2 for r in roads) < 0.6, ("door off the road", s)
+        c, sn = math.cos(s["yaw"]), math.sin(s["yaw"])
+        for u in (-0.4, 0, 0.4):
+            for v in (-0.4, 0, 0.4):
+                x = s["x"] + c * u * s["w"] + sn * v * s["d"]
+                z = s["z"] - sn * u * s["w"] + c * v * s["d"]
+                for r in roads:
+                    if r["class"] != "path":
+                        assert road_distance(r, (x, z)) > r["width"] / 2 - 0.1, ("on the road", s, r["class"])
+    return sites, roads
+
+
+@test
+def places_follow_the_planet():
+    made = {}
+    for pop, climate, elevation in ((0.05, "temperate", 800), (0.3, "mediterranean", 50), (0.6, "boreal", 50), (0.95, "temperate", 20)):
+        with Tessera(size=193, seed=4) as w:
+            w.call("planet.anchor", climate=climate, elevation=elevation, population=pop)
+            w.call("terrain.generate", preset="plains")
+            r = w.call("settlement.develop")
+            sites, roads = check_place(w)
+            made[r["density"]] = (r, {x["class"] for x in roads}, sites)
+            assert r["unconnected"] == 0, r
+    rural, village, town, city = (made[k] for k in ("rural", "village", "town", "city"))
+    assert rural[0]["style"] == "alpine" and set(rural[0]["types"]) <= {"farmhouse", "barn", "house"}, rural[0]
+    assert "road" in rural[1] and "arterial" not in rural[1]
+    assert village[0]["style"] == "mediterranean" and village[0]["types"].get("chapel") == 1, village[0]
+    assert town[0]["style"] == "nordic" and town[0]["types"].get("terrace", 0) > 10, town[0]
+    assert {"arterial", "street", "alley"} <= city[1] and city[0]["types"].get("office", 0) > 0, city
+    assert city[0]["tallest"] >= 10 > village[0]["tallest"], (city[0]["tallest"], village[0]["tallest"])
+    counts = [made[k][0]["buildings"] for k in ("rural", "village", "town")]
+    assert counts == sorted(counts) and counts[0] < 15, counts
+    with Tessera(size=193, seed=4) as w:
+        w.call("planet.anchor", population="auto")
+        assert w.call("planet.state")["population"]["class"] in ("rural", "village", "town", "city")
+        for bad in ({"density": "metropolis"}, {"style": "glass"}, {"circle": {"x": 10, "z": 10, "r": 3}}):
+            try:
+                w.call("settlement.develop", **bad)
+                raise AssertionError("must reject %r" % bad)
+            except TesseraError:
+                pass
+
+
+@test
+def roads_shape_the_ground():
+    n = 97
+    with Tessera(size=n, seed=2) as w:
+        w.call("terrain.generate", preset="hills")
+        r = w.call("settlement.road", **{"from": [5, 48], "to": [90, 48], "class": "road"})
+        assert r["ok"] and r["length"] > 80
+        road = record(w, "settlement.roads")[0]
+        h, _ = w.channel("terrain.height")
+        # Flat across: both edges of the road sit level with its middle.
+        for (x, z), (x2, z2) in zip(road["path"][3:-3:4], road["path"][4:-2:4]):
+            dx, dz = x2 - x, z2 - z
+            l = math.hypot(dx, dz) or 1
+            nx, nz = -dz / l * 2.5, dx / l * 2.5
+            mid = h[int(round(z)) * n + int(round(x))]
+            for s in (-1, 1):
+                assert abs(h[int(round(z + s * nz)) * n + int(round(x + s * nx))] - mid) < 0.35
+        stats = w.call("settlement.stats")
+        assert stats["roads"] == 1 and stats["road_length"]["road"] > 80
+        for bad in ({"class": "motorway", "path": [[1, 1], [9, 9]]}, {"path": [[1, 1]]}, {"path": [[1, 1], [500, 9]]}, {}):
+            try:
+                w.call("settlement.road", **bad)
+                raise AssertionError("must reject %r" % bad)
+            except TesseraError:
+                pass
+
+
+@test
+def navigation_paths():
+    with Tessera(size=65) as w:
+        r = w.call("navigation.path", **{"from": [5, 5], "to": [60, 60]})
+        assert r["found"] and abs(r["length"] - 55 * 2 ** 0.5) < 1e-6, r["length"]
+        w.call("terrain.route", tool="valley", path=[[32, -5], [32, 48]], radius=3, amount=-6)
+        w.call("hydro.fill", x=32, z=32, level=-1)
+        r = w.call("navigation.path", **{"from": [5, 5], "to": [60, 60]})
+        # The valley reaches the north border: the way round is past its south end.
+        assert r["found"] and r["length"] > 82 and max(p[2] for p in r["points"]) > 50, r["length"]
+        depth, (n, _) = w.channel("hydro.depth")
+        assert all(depth[int(p[2]) * n + int(p[0])] <= 0.08 for p in r["points"]), "path crossed the water"
+
+
+def glb_accessor(data, doc, index):
+    """Values of one glb accessor as a flat list."""
+    size = struct.unpack("<I", data[12:16])[0]
+    binary = data[20 + size + 8:]
+    a = doc["accessors"][index]
+    v = doc["bufferViews"][a["bufferView"]]
+    comps = {"SCALAR": 1, "VEC3": 3, "VEC4": 4, "MAT4": 16}[a["type"]]
+    fmt = {5126: "f", 5123: "H", 5125: "I"}[a["componentType"]]
+    count = a["count"] * comps
+    return struct.unpack_from("<%d%s" % (count, fmt), binary, v["byteOffset"])
+
+
+@test
+def bodies_follow_archetypes():
+    r = Tessera("render")
+    looks = Tessera(size=33).call("fauna.look")
+    cat = looks["archetypes"]
+    assert set(cat) == {"biped", "quadruped", "winged", "finned"}
+    assert {"idle", "walk", "run", "work"} <= set(cat["biped"]["clips"])
+    assert {"walk", "trot", "run", "graze"} <= set(cat["quadruped"]["clips"])
+    assert {"fly", "glide"} <= set(cat["winged"]["clips"]) and "swim" in cat["finned"]["clips"]
+    presets = [p for a in cat.values() for p in a["presets"]]
+    assert {"man", "woman", "old_man", "child", "deer", "sheep", "cat", "dog", "horse", "bird", "fish"} <= set(presets)
+    # Every preset builds and poses; a pose changes the picture.
+    r.call("submit", bodies=[{"body": p, "x": i * 2.5} for i, p in enumerate(presets)])
+    still = r.call("image", width=96, height=64, target=[0, 1, 0], distance=4, encode="base64")["png_base64"]
+    r.call("clear")
+    r.call("submit", bodies=[{"body": "man", "clip": "run", "time": 0.2}])
+    run = r.call("image", width=96, height=64, target=[0, 1, 0], distance=4, encode="base64")["png_base64"]
+    r.call("clear")
+    r.call("submit", bodies=[{"body": "man"}])
+    rest = r.call("image", width=96, height=64, target=[0, 1, 0], distance=4, encode="base64")["png_base64"]
+    assert run != rest and still
+    # Parameters reshape the standard body; bad input is refused.
+    r.call("clear")
+    r.call("submit", bodies=[{"body": {"archetype": "biped", "params": {"stoop": 1, "height": 1.6}, "colors": {"shirt": "#aa3322"}}}])
+    for bad in [{"body": "unicorn"}, {"body": {"archetype": "biped", "params": {"height": 9}}},
+                {"body": {"preset": "deer", "params": {"wings": 1}}}, {"body": {"preset": "deer", "colors": {"shirt": "#ffffff"}}},
+                {"body": {"preset": "cat", "pattern": "plaid"}}, {"body": "man", "clip": "fly"}]:
+        try:
+            r.call("submit", bodies=[bad])
+            raise AssertionError("accepted " + json.dumps(bad))
+        except TesseraError:
+            pass
+    with living_world() as w:
+        # Species and people take bodies of their archetype only.
+        w.call("fauna.look", kind="deer", body={"preset": "horse", "params": {"height": 1.2}})
+        assert w.call("fauna.look")["looks"]["deer"]["params"]["height"] == 1.2
+        for op, args in [("fauna.look", {"kind": "deer", "body": "man"}), ("fauna.look", {"kind": "bird", "body": "fish"}),
+                         ("people.looks", {"bodies": ["deer"]}), ("people.looks", {"bodies": []})]:
+            try:
+                w.call(op, args)
+                raise AssertionError(op + " accepted " + json.dumps(args))
+            except TesseraError:
+                pass
+        pool = w.call("people.looks")["looks"]
+        assert len(pool) >= 8 and all(p["archetype"] == "biped" for p in pool)
+        w.call("people.looks", bodies=["old_man", "woman"])
+        assert len(w.call("people.looks")["looks"]) == 2
+        w.call("people.populate", per_home=1)
+        w.call("fauna.spawn", kind="sheep", x=40, z=90, count=4)
+        w.call("weather.set", hour=10)
+        w.call("simulate", seconds=20, dt=0.05)
+        out = os.path.join(TMP, "bodies.zip")
+        w.export(out, formats=["glb", "instances"])
+        with zipfile.ZipFile(out) as z:
+            data = z.read("scene.glb")
+            placed = json.loads(z.read("instances.json"))
+        doc = glb_json(data)
+        assert len(doc["scenes"]) == 2 and doc["scenes"][1]["name"] == "rigs"
+        assert doc["skins"] and doc["animations"]
+        names = {a["name"] for a in doc["animations"]}
+        assert any(n.endswith("_walk") for n in names) and "animal_sheep_graze" in names, names
+        skinned = [m for m in doc["meshes"] if "JOINTS_0" in m["primitives"][0]["attributes"]]
+        assert len(skinned) == len(doc["skins"])
+        for m, skin in zip(skinned, doc["skins"]):
+            attrs = m["primitives"][0]["attributes"]
+            weights = glb_accessor(data, doc, attrs["WEIGHTS_0"])
+            joints = glb_accessor(data, doc, attrs["JOINTS_0"])
+            assert max(joints) < len(skin["joints"])
+            for i in range(0, len(weights), 4):
+                assert abs(sum(weights[i:i + 4]) - 1) < 1e-3
+        clips = {p.get("clip") for p in placed if p["mesh"].startswith(("person_", "animal_"))}
+        assert clips & {"walk", "work", "idle", "graze"}, clips
+        assert len(doc["meshes"]) == len({m["name"] for m in doc["meshes"]})
+
+
+@test
+def plants_follow_archetypes():
+    with Tessera(size=97, seed=2) as w:
+        cat = w.call("flora.look")["archetypes"]
+        assert set(cat) == {"broadleaf", "conifer", "palm", "shrub", "herb", "succulent"}
+        everything = [p for a in cat.values() for p in a["presets"]]
+        assert {"oak", "birch", "willow", "pine", "spruce", "cypress", "palm", "rose", "grass", "fern", "reed", "cactus", "agave"} <= set(everything)
+        w.call("terrain.generate", amplitude=3)
+        for i, style in enumerate(["mixed", "boreal", "tropical", "desert", "garden", "meadow"]):
+            x, z = 18 + (i % 3) * 30, 25 + (i // 3) * 45
+            r = w.call("flora.scatter", circle={"x": x, "z": z, "r": 12}, style=style, seed=i)
+            assert r["changed"] > 5, (style, r)
+        w.call("flora.avenue", path=[[5, 90], [90, 90]], kind="poplar", spacing=6)
+        # A species takes any plant design; bad designs are refused.
+        w.call("flora.look", kind="oak", plant={"preset": "oak", "params": {"height": 12, "branches": 3}, "colors": {"leaves": "#a04020"}})
+        assert w.call("flora.look")["looks"]["oak"]["params"]["branches"] == 3
+        for bad in [{"kind": "oak", "plant": "triffid"}, {"kind": "oak", "plant": {"archetype": "conifer", "params": {"tiers": 99}}},
+                    {"kind": "oak", "plant": {"preset": "oak", "colors": {"petals": "#ffffff"}}}, {"kind": "kudzu", "plant": "oak"}]:
+            try:
+                w.call("flora.look", bad)
+                raise AssertionError("accepted " + json.dumps(bad))
+            except TesseraError:
+                pass
+        # Every plant is one low-poly mesh per variant, standing on its base,
+        # and sways with the wind; succulents stand still.
+        w.call("weather.set", wind_speed=14)
+        out = os.path.join(TMP, "plants.zip")
+        w.export(out, formats=["glb", "instances"])
+        with zipfile.ZipFile(out) as z:
+            data = z.read("scene.glb")
+            placed = json.loads(z.read("instances.json"))
+        doc = glb_json(data)
+        names = {a["name"] for a in doc["animations"]}
+        assert any(n.startswith("flora.") and n.endswith("_gale") for n in names), names
+        assert not any(n.startswith(("flora.cactus", "flora.agave", "flora.barrel_cactus")) for n in names)
+        swaying = [p for p in placed if p["mesh"].startswith("flora.")]
+        assert swaying and {p.get("clip") for p in swaying if not p["mesh"].startswith(("flora.cactus", "flora.agave", "flora.barrel"))} == {"gale"}
+        flora = [m for m in doc["meshes"] if m["name"].startswith("flora.")]
+        assert len(flora) >= 12, [m["name"] for m in flora]
+        for m in flora:
+            prim = m["primitives"][0]
+            tris = doc["accessors"][prim["indices"]]["count"] // 3
+            box = doc["accessors"][prim["attributes"]["POSITION"]]
+            low, high = box["min"][1], box["max"][1]
+            assert 10 <= tris <= 12000, (m["name"], tris)
+            assert -0.12 * high < low < 0.05 * high + 0.1, (m["name"], low, high)
+        # Looks survive save and load; the seasons still tint broadleaf trees.
+        state = w.call("save")
+        with Tessera(size=97) as v:
+            v.call("load", data=state)
+            assert v.call("flora.look")["looks"]["oak"]["colors"]["leaves"] == "#a04020"
+            assert v.call("flora.stats")["total"] == w.call("flora.stats")["total"]
+        r = Tessera("render")
+        r.call("submit", plants=[{"plant": p, "x": i * 3} for i, p in enumerate(everything)])
+        png_ok(base64.b64decode(r.call("image", width=96, height=64, encode="base64")["png_base64"]))
+        frames = []
+        for t in (0, 0.5):
+            r = Tessera("render")
+            r.call("submit", plants=[{"plant": "willow", "clip": "gale", "time": t}])
+            frames.append(r.call("image", width=64, height=64, target=[0, 4, 0], distance=18, encode="base64")["png_base64"])
+        assert frames[0] != frames[1]
+        for bad in [{"plant": "cactus", "clip": "gale"}, {"plant": "oak", "clip": "storm"}]:
+            try:
+                Tessera("render").call("submit", plants=[bad])
+                raise AssertionError("accepted " + json.dumps(bad))
+            except TesseraError:
+                pass
+
+
+@test
+def exports_every_profile():
+    with Tessera(size=65, seed=3) as w:
+        w.call("terrain.generate", amplitude=5)
+        w.call("flora.scatter", circle={"x": 32, "z": 32, "r": 12}, style="mixed")
+        w.call("settlement.place", mode="single", type="house", x=50, z=50, clear=True)
+        w.call("hydro.rain", depth=0.1)
+        for profile in ["generic", "unreal", "unity", "godot", "cocos", "gamemaker", "blender", "max", "c4d"]:
+            out = os.path.join(TMP, profile + ".zip")
+            r = w.export(out, profile=profile, preview={"width": 160, "height": 100})
+            with zipfile.ZipFile(out) as z:
+                assert z.testzip() is None
+                names = z.namelist()
+                manifest = json.loads(z.read("manifest.json"))
+                assert manifest["profile"] == profile
+                for f in manifest["files"]:
+                    assert f["path"] in names, (profile, f["path"])
+                for name in names:
+                    if name.endswith(".png"):
+                        png_ok(z.read(name))
+                    if name.endswith(".glb"):
+                        doc = glb_json(z.read(name))
+                        assert doc["meshes"], profile
+            assert r["pack"] == "zip"
+
+
+@test
+def compression_roundtrip():
+    n   = 193
+    out = os.path.join(TMP, "compression.zip")
+    with Tessera(size=n) as w:
+        w.call("terrain.brush", x=96, z=96, radius=12, amount=2)
+        w.export(out, formats=["heightmap"])
+        with zipfile.ZipFile(out) as z:
+            info = z.getinfo("heightmap.r16")
+            assert info.compress_type == zipfile.ZIP_DEFLATED
+            assert info.compress_size < info.file_size // 4
+            png = z.read("heightmap.png")
+            assert len(png) < info.file_size // 4
+            raw    = png_ok(png, pixels=True)
+            pixels = z.read("heightmap.r16")
+            assert raw[::2*n+1] == bytes(n)
+            be = b"".join(raw[i+1:i+2*n+1] for i in range(0, len(raw), 2*n+1))
+            assert be[::2] == pixels[1::2] and be[1::2] == pixels[::2]
+
+        # Incompressible data spans multiple stored blocks in the PNG stream.
+        heights, _ = w.channel("terrain.height")
+        noise = bytes([0, 0, 255, 255]) + random.Random(42).randbytes(n*n*2 - 4)
+        heights[:] = struct.unpack("<%dH" % (n*n), noise)
+        w.export(out, formats=["heightmap"])
+        with zipfile.ZipFile(out) as z:
+            assert z.getinfo("heightmap.r16").compress_type == zipfile.ZIP_STORED
+            assert z.read("heightmap.r16") == noise
+            assert png_ok(z.read("heightmap.png")) == (n, n)
+
+
+@test
+def incremental_directory_export():
+    out = os.path.join(TMP, "incremental")
+    with Tessera(size=33) as w:
+        w.call("terrain.brush", x=10, z=10, radius=4, amount=2)
+        options = dict(formats=["heightmap", "package"], incremental=True)
+        first   = w.export(out, **options)
+        names   = {f["path"] for f in first["files"]}
+        assert first["skipped"] == []
+        path = os.path.join(out, "heightmap.r16")
+        os.utime(path, (1000000000, 1000000000))
+        assert set(w.export(out, **options)["skipped"]) == names
+        assert os.stat(path).st_mtime == 1000000000
+        with open(path, "r+b") as f:
+            original = f.read()
+            f.seek(0)
+            f.write(bytes([original[0] ^ 1]))
+        assert set(w.export(out, **options)["skipped"]) == names - {"heightmap.r16"}
+        with open(path, "rb") as f:
+            assert f.read() == original
+        w.call("physics.add", position=[8, 4, 8])
+        skipped = w.export(out, **options)["skipped"]
+        assert "heightmap.r16" in skipped and "data/records.json" not in skipped
+        for target in (None, out + ".zip"):
+            try:
+                w.export(target, **options)
+                raise AssertionError("incremental requires directory output")
+            except TesseraError:
+                pass
+
+
+@test
+def inline_export_and_obj():
+    with Tessera(size=33) as w:
+        w.call("terrain.brush", x=16, z=16, radius=5, amount=3)
+        r = w.export(formats=["obj", "heightmap"])
+        paths = [f["path"] for f in r["files"]]
+        assert "scene.obj" in paths and "manifest.json" in paths
+        assert all("base64" in f for f in r["files"])
+
+
+@test
+def save_load_roundtrip():
+    path = os.path.join(TMP, "snap.json")
+    with Tessera(size=49, seed=11) as w:
+        w.call("terrain.generate", amplitude=6)
+        w.call("hydro.pour", x=24, z=24, amount=30)
+        w.call("hydro.simulate", seconds=2)
+        w.call("flora.scatter", circle={"x": 20, "z": 20, "r": 10})
+        w.call("save", path=path)
+        w.call("hydro.simulate", seconds=3)
+        after = w.call("hydro.stats")
+    with Tessera() as v:
+        v.call("load", path=path)
+        v.call("hydro.simulate", seconds=3)
+        again = v.call("hydro.stats")
+        assert abs(after["volume"] - again["volume"]) < 1e-4 and after["wet_cells"] == again["wet_cells"], (after, again)
+        assert v.call("flora.stats")["total"] > 0
+
+
+@test
+def channel_is_zero_copy():
+    with Tessera(size=33) as w:
+        w.call("terrain.brush", x=10, z=10, radius=4, amount=2)
+        data, (n, comps) = w.channel("terrain.height")
+        assert n == 33 and comps == 1
+        data[5 * 33 + 5] = 3.5
+        assert abs(w.call("terrain.sample", points=[[5, 5]])["heights"][0] - 3.5) < 1e-6
+
+
+@test
+def external_engine():
+    with Tessera(size=65) as w:
+        w.call("terrain.generate", amplitude=4)
+        w.call("world.load_engine", path=LIB("tessera_example_external"))
+        assert w.call("stones.scatter", count=25)["stones"] == 25
+        out = os.path.join(TMP, "ext")
+        w.export(out, formats=["glb"])
+        doc = glb_json(open(os.path.join(out, "scene.glb"), "rb").read())
+        assert any(m["name"] == "stones.boulders" for m in doc["meshes"])
+
+
+@test
+def errors_are_reported():
+    with Tessera() as w:
+        for op, args in [("terrain.nope", {}), ("terrain.brush", {"radius": "big"}), ("flora.scatter", {"style": "x", "circle": {}}),
+                         ("export", {"profile": "unknown"}), ("world.run", {"steps": [{"op": "terrain.reset"}, {"op": "bad.op"}]})]:
+            try:
+                w.call(op, args)
+                raise AssertionError(op + " should fail")
+            except TesseraError:
+                pass
+    try:
+        Tessera(size=5)
+        raise AssertionError("size 5 must fail")
+    except TesseraError:
+        pass
+
+
+@test
+def cli_recipe():
+    recipe = os.path.join(HERE, "..", "examples", "recipes", "valley.json")
+    out = os.path.join(TMP, "valley.zip")
+    p = subprocess.run([os.path.join(BIN, "tessera"), "run", recipe, "--out", out, "--profile", "godot"], capture_output=True, text=True)
+    report = json.loads(p.stdout)
+    assert p.returncode == 0 and report["ok"], p.stdout[-2000:] + p.stderr
+    with zipfile.ZipFile(out) as z:
+        assert "scene.glb" in z.namelist() and "preview.png" in z.namelist()
+
+
+failed = [r for r in results if r[1]]
+for name, err in results:
+    print(("FAIL " if err else "ok   ") + name + ("  -> " + err if err else ""))
+print("%d passed, %d failed" % (len(results) - len(failed), len(failed)))
+sys.exit(1 if failed else 0)

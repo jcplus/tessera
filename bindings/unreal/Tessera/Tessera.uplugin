@@ -1,0 +1,12 @@
+{
+  "FileVersion": 3,
+  "Version": 1,
+  "VersionName": "0.1.0",
+  "FriendlyName": "Tessera",
+  "Category": "Simulation",
+  "CanContainContent": false,
+  "SupportedTargetPlatforms": ["Mac", "Linux"],
+  "Modules": [
+    { "Name": "TesseraRuntime", "Type": "Runtime", "LoadingPhase": "Default" }
+  ]
+}

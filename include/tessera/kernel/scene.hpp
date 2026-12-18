@@ -1,0 +1,94 @@
+// Neutral render packets and the procedural mesh builder.
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "tessera/kernel/math.hpp"
+
+namespace tessera {
+
+// A skeleton with skin weights and looping motion clips. Joints are listed
+// parents first; the rest pose has no rotation, so a joint's rest transform
+// is its offset from the parent and the bind pose is a plain translation.
+struct Joint {
+  std::string name;
+  int parent = -1;
+  float offset[3] = {0, 0, 0};  // rest position relative to the parent
+};
+struct Clip {
+  std::string name;
+  float duration = 1;            // seconds per loop
+  int frames = 0;                // evenly spaced over the loop
+  std::vector<float> rotations;  // frames x joints x quaternion (x y z w)
+  std::vector<float> root;       // frames x 3: offset added to the first joint
+};
+struct Skin {
+  std::vector<Joint> joints;
+  std::vector<uint16_t> joint_ids;  // 4 per vertex
+  std::vector<float> weights;       // 4 per vertex, summing to 1
+  std::vector<Clip> clips;
+  int clip(const std::string& name) const;  // -1 when missing
+};
+
+// Neutral render packets: what a renderer needs, nothing about how.
+struct Mesh {
+  std::string name;
+  std::vector<float> positions;  // xyz, Y-up, metres
+  std::vector<float> normals;    // xyz
+  std::vector<float> colors;     // linear rgb
+  std::vector<uint32_t> indices;
+  bool double_sided = false;
+  std::shared_ptr<const Skin> skin;  // set for rigged meshes
+  void compute_normals();
+};
+
+struct Instance {
+  float x = 0, y = 0, z = 0, yaw = 0;
+  float sx = 1, sy = 1, sz = 1;
+  float r = 1, g = 1, b = 1;  // tint
+  int clip = -1;               // rigged meshes: motion clip, -1 for the rest pose
+  float time = 0;              // seconds into the clip
+};
+
+struct Scene {
+  std::vector<Mesh> meshes;
+  // Instances reference a mesh by name. A mesh with no instances is drawn once
+  // at the origin.
+  std::map<std::string, std::vector<Instance>> instances;
+  Mesh& add(Mesh m) {
+    meshes.push_back(std::move(m));
+    return meshes.back();
+  }
+  const Mesh* find(const std::string& name) const;
+};
+
+// Joint transforms of a pose: per joint the local rotation (x y z w) and the
+// world matrix (column-major 4x4) in model space.
+struct Pose {
+  std::vector<float> local;  // joints x 4
+  std::vector<float> world;  // joints x 16
+  float root[3] = {0, 0, 0};
+};
+Pose pose_of(const Skin& skin, int clip, double time);
+// Skinned positions and normals of a rigged mesh in a pose.
+void posed(const Mesh& m, const Pose& pose, std::vector<float>& positions, std::vector<float>& normals);
+
+// Procedural mesh builder shared by engines that model their own props.
+// Colours are given in sRGB hex and stored linear.
+struct MeshBuilder {
+  Mesh m;
+  void vertex(double x, double y, double z, const double c[3]);
+  static void rgb(uint32_t hex, double f, double out[3]);
+  // Lumpy ellipsoid; colour blends from low (bottom) to high (top).
+  void lobe(double cx, double cy, double cz, double rx, double ry, double rz, uint32_t low, uint32_t high, Rng& r, int seg = 9);
+  void cone(double cx, double y0, double cz, double r0, double r1, double h, uint32_t col, uint32_t tip, int seg = 9);
+  // Axis-aligned box from its centre and full sizes, flat shaded.
+  void box(double cx, double cy, double cz, double sx, double sy, double sz, uint32_t col);
+  Mesh done(const std::string& name);
+};
+
+}  // namespace tessera

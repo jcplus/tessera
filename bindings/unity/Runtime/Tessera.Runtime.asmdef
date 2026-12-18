@@ -1,0 +1,5 @@
+{
+  "name": "Tessera.Runtime",
+  "rootNamespace": "Tessera",
+  "includePlatforms": ["Editor", "OSXStandalone", "LinuxStandalone64"]
+}
