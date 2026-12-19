@@ -55,6 +55,10 @@ Kernel：Json、Channel、Record、Mesh/Instance/Scene、Skin/Clip、MeshBuilder
 - `march.inl` 一份代码同时供 CPU 与 Metal 编译；`clouds.comp` 是 Vulkan 的对应版本，未编译。结果中的 `cloud_device` 说明云实际由谁绘制。
 - 限制：云只出现在天空像素里，不会遮住伸进云中的山；镜头高于云底时，看不到下方的云；正交视图不画云，但有云影。
 
+**天空**：没有被物体盖住的像素按视线方向查 `Sky`（`include/tessera/kernel/air.hpp`）的散射表，加上日面、月面（按月相受光），再铺云。曝光随太阳高度调整，只跟随一部分亮度变化，所以黄昏仍比白天暗。阴天与雾按比例盖住晴空，地平线附近并入雾色。夜里由月光照亮空气。
+
+**闪电**：`weather.state.flash` 给出通道两端、主干折线、亮度和照到地面的光。render 在闪光亮过太阳时让它代替太阳投影，同时照亮体积云，并在主干周围画散射光晕。通道本身是 weather 产出的网格，`Mesh::glows` 表示颜色就是发出的光；导出 glTF 时用 `KHR_materials_unlit`。
+
 ## 地形与路基
 
 **河流地形**（`engines/terrain/relief.cpp`）：先在 2 倍范围的粗网格上求解，再逐级加密到 1 米。每一轮做四件事：从出口向上游排序并越过洼地（`route_flow`）；累计汇水面积；沿水流隐式求解抬升与下切；坡面蠕移并削去过陡的坡。最后按汇水面积展宽谷底，填平残留洼坑。岩性噪声决定哪里易侵蚀、哪里站得住陡坡。

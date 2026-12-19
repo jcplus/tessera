@@ -471,6 +471,67 @@ def cloud_shadows_sail_with_the_wind():
 
 
 @test
+def clear_sky_follows_the_sun():
+    with Tessera(engine="weather", library=LIB("tessera_weather"), size=17) as s:
+        def look(degrees, *rays):
+            a = math.radians(degrees)
+            return s.call("sky", sun=[math.cos(a), math.sin(a), 0], rays=[list(r) for r in rays])
+        up, to, off = (0, 1, 0), (1, .05, 0), (-1, .05, 0)
+        # Straight down through 8 km of gas, 1.2 km of haze and 15 km of ozone.
+        loss = [(.005802, .00065), (.013558, .001881), (.0331, .000085)]
+        for got, (gas, ozone) in zip(look(90)["beam"], loss):
+            assert abs(got - math.exp(-8 * gas - 1.2 * .00444 - 15 * ozone)) < .004, got
+        noon = look(60, up)["radiance"][0]
+        assert noon[2] > 2 * noon[1] > 3 * noon[0], noon
+        low = look(2, up, to, off)
+        assert low["beam"][0] > 10 * low["beam"][2] and low["radiance"][1][0] > 4 * low["radiance"][2][0], low
+        # It gets darker all the way down to night, and the twilight is red below.
+        steps = [sum(look(d, up)["radiance"][0]) for d in (60, 30, 10, 2, 0, -3, -6, -12, -18)]
+        assert all(b < .9 * a for a, b in zip(steps, steps[1:])) and steps[-1] < 1e-6 * steps[0], steps
+        dusk = look(-4, to)["radiance"][0]
+        assert dusk[0] > 2 * dusk[2], dusk
+        for bad in ({"rays": [[0, 0, 0]]}, {"rays": [[1, 2]]}, {"sun": [1]}):
+            try:
+                s.call("sky", **bad)
+            except TesseraError:
+                continue
+            raise AssertionError(bad)
+    with Tessera(size=33) as w:
+        fair_sky(w, cloud=0)
+        bright = []
+        for hour in (12, 17, 19, 19.7, 20.5, 22, 23.9):
+            light = w.call("weather.set", hour=hour)["light"]
+            bright.append(sum(light["sky"]) + sum(light["sun_color"]))
+        assert all(b <= a * 1.1 for a, b in zip(bright[:5], bright[1:5])) and bright[-1] < .3 * bright[0], bright
+        w.call("weather.set", hour=18.5)
+        sun = w.call("weather.state")["sun"]
+        yaw = math.degrees(math.atan2(-sun[0], -sun[2]))
+        view = dict(pitch=-math.degrees(math.asin(sun[1])), fov=20, target=[16, 60, 16])
+        toward, _ = sky_shot(w, yaw=yaw, **view)
+        away, _ = sky_shot(w, yaw=yaw + 180, **view)
+        assert min(toward[50][80]) > 250, "the sun stands where the clock puts it"
+        assert sum(toward[50][40]) > sum(away[50][40]) + 30, (toward[50][40], away[50][40])
+
+
+@test
+def gpu_sky_and_flash_match_cpu():
+    with Tessera(size=33, device="auto") as probe:
+        if probe.call("devices")["in_use"] != "gpu":
+            return
+    shots = []
+    for device in ("cpu", "gpu"):
+        with Tessera(size=33, seed=3, device=device) as w:
+            w.call("terrain.reset")
+            fair_sky(w, cloud=.7, rain=0)
+            w.call("weather.set", hour=20.5)
+            w.call("weather.strike", x=16, z=-600)
+            w.tick(.01)
+            shots.append(sky_shot(w, pitch=5, yaw=0, target=[16, 12, 16], distance=30, fov=60, supersample=3)[0])
+    far = sum(abs(p - q) > 14 for x, y in zip(*shots) for a, b in zip(x, y) for p, q in zip(a, b))
+    assert far < 160 * 100 * 3 * .01, far
+
+
+@test
 def light_follows_the_clock_after_a_picture():
     # A picture makes the planet publish its sky; the weather must not keep it.
     with Tessera(size=33) as w:
@@ -1712,6 +1773,58 @@ def seen_from_above(p, ix):
         a, b, c = (3 * i for i in ix[t:t + 3])
         total += abs((p[b] - p[a]) * (p[c + 2] - p[a + 2]) - (p[b + 2] - p[a + 2]) * (p[c] - p[a])) / 2
     return total
+
+
+@test
+def lightning_belongs_to_the_storm():
+    n = 65
+    with Tessera(size=n, seed=4) as w:
+        w.call("terrain.generate", preset="hills", seed=4)
+        w.call("weather.reset", hour=23.5, day_of_year=170, time_scale=1)
+        w.call("weather.set", rain=.6, cloud=1, temperature=18)
+        assert w.call("weather.strikes", seconds=600)["strikes"] == [], "steady rain brings none"
+        w.call("weather.set", lightning=8)
+        all_ = w.call("weather.strikes", seconds=600)["strikes"]
+        assert 55 < len(all_) < 105, len(all_)
+        assert .25 < sum(s["ground"] for s in all_) / len(all_) < .55
+        for s in all_:
+            assert s["distance"] < 5000 and abs(s["thunder_in"] - s["in"] - s["distance"] / 342.2) < .1, s
+        # The same flashes come, however the time is cut.
+        w.tick(1.5)
+        later = w.call("weather.strikes", seconds=60)["strikes"]
+        same = [s for s in all_ if 1.5 <= s["in"] <= 61.5]
+        assert len(later) == len(same) and all(abs(a["in"] - 1.5 - b["in"]) < 1e-4 and a["foot"] == b["foot"] for a, b in zip(same, later))
+
+        w.call("weather.set", lightning=0)
+        dark, _ = sky_shot(w, pitch=10, yaw=0, target=[32, 20, 32], distance=40, fov=60)
+        hit = w.call("weather.strike", x=32, z=-500, after=.5)
+        assert hit["ground"] and abs(hit["in"] - .5) < 1e-6, hit
+        assert "flash" not in w.call("weather.state") and "weather.lightning" not in glb_meshes(w)
+        w.tick(.45)
+        leader = w.call("weather.state")["flash"]
+        w.tick(.07)
+        flash = w.call("weather.state")["flash"]
+        assert flash["channel"] > .9 > .1 > leader["channel"] > 0 and 0 < len(leader["trunk"]) < len(flash["trunk"])
+        lit, _ = sky_shot(w, pitch=10, yaw=0, target=[32, 20, 32], distance=40, fov=60)
+        total = lambda rows: sum(sum(p) for r in rows for p in r)
+        assert total(lit) > 1.3 * total(dark) and max(min(p) for r in lit for p in r) > max(max(p) for r in dark for p in r) + 60, (max(min(p) for r in lit for p in r), max(max(p) for r in dark for p in r))
+        points, _ = glb_meshes(w)["weather.lightning"]
+        low = min(range(0, len(points), 3), key=lambda i: points[i + 1])
+        assert math.dist(points[low:low + 3], hit["foot"]) < 5, "the channel reaches the ground"
+        state = w.call("save")
+        with Tessera(size=n) as v:
+            v.call("load", data=state)
+            assert v.call("weather.state")["flash"]["foot"] == flash["foot"]
+        w.tick(2)
+        assert "flash" not in w.call("weather.state")
+        before = w.call("save")
+        for op, args in (("strike", {"strength": 3}), ("strike", {"x": 1e6}), ("strike", {"after": -1}), ("strikes", {"seconds": 1e9}), ("strikes", {"at": [1]})):
+            try:
+                w.call("weather." + op, **args)
+            except TesseraError:
+                assert w.call("save") == before
+                continue
+            raise AssertionError((op, args))
 
 
 @test

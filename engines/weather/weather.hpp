@@ -1,7 +1,8 @@
 // Weather engine, private declarations.
 // Files: climate.cpp (monthly means of each climate), days.cpp (daily weather
 // drawn from them and its course through the day), ground.cpp (what the land
-// does to wind, rain and snow), weather.cpp (ops, records, presentation).
+// does to wind, rain and snow), lightning.cpp (strikes, their light and shape),
+// weather.cpp (ops, records, presentation).
 #pragma once
 
 #include <cstdint>
@@ -89,5 +90,35 @@ class Ground {
   int n_ = 0;
   std::vector<float> land_;
 };
+
+// One flash. Times are seconds as they are shown, not of the game clock, which
+// may run an hour in a minute.
+constexpr double kLeader = .12, kFlash = 1.1;  // seconds before and after the first stroke
+struct Strike {
+  double time = 0;
+  double x = 0, y = 0, z = 0;               // foot on the ground, if it gets there
+  double top_x = 0, top = 0, top_z = 0;     // where it starts, in the cloud
+  double strength = 1;
+  bool ground = true;
+  uint32_t seed = 1;
+};
+// The strikes of a span of time follow from the seed alone.
+std::vector<Strike> strikes(uint32_t seed, double per_minute, double middle, double base, double from, double to);
+
+struct Flash {
+  bool live = false;
+  double leader = 0;   // how far down the channel has grown, 0..1
+  double channel = 0;  // light of the channel, 0..1
+  double cloud = 0;    // light of the cloud around it, 0..1
+};
+Flash flash_at(const Strike& s, double age);
+
+struct Bolt {  // a straight piece of the channel
+  V3 a, b;
+  double ta, tb;  // when the leader gets to its ends, 0..1
+  double power;   // 1 on the trunk, less on branches
+  int level;      // 0 trunk, 1 branch, 2 twig
+};
+std::vector<Bolt> bolt(const Strike& s);
 
 }  // namespace tessera::weather

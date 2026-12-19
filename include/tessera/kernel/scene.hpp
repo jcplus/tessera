@@ -43,6 +43,7 @@ struct Mesh {
   std::vector<uint32_t> indices;
   bool double_sided = false;
   bool casts_shadow = true;  // false for rain, snow and other effects
+  bool glows = false;        // colours are light it gives off, in any light
   std::shared_ptr<const Skin> skin;  // set for rigged meshes
   void compute_normals();
 };

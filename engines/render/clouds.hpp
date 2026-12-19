@@ -24,6 +24,7 @@ struct Air {
   float form[4];   // thickness in metres, extinction per metre, erosion, metres to a tile of detail
   float grid[4];   // voxels across, voxels up, samples of detail across, most steps
   float view[4];   // width and height marched, metres to a haze of 1/e
+  float flash[4];  // lightning: x, y, z and how bright
 };
 
 class Clouds {

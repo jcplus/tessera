@@ -15,6 +15,7 @@
 #include "tessera/kernel/gpu.hpp"
 #include "tessera/kernel/grid.hpp"
 #include "tessera/kernel/ground.hpp"
+#include "tessera/kernel/air.hpp"
 #include "tessera/kernel/host.hpp"
 #include "tessera/kernel/io.hpp"
 #include "tessera/kernel/json.hpp"

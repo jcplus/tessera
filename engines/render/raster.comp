@@ -126,11 +126,16 @@ void main() {
   vec3 at    = interpolateAttr(first,0u,w);
   vec3 view  = u.eye.xyz-at;
   vec3 face  = cross(attr(first+1u,0u)-attr(first,0u),attr(first+2u,0u)-attr(first,0u));
-  vec3 n     = normalize(interpolateAttr(first,3u,w));
+  vec3 n     = interpolateAttr(first,3u,w);
+  float d    = length(view)*u.fog.w;
+  if (dot(n,n) < 1e-6) {  // without a normal the colour is light given off, on top of the air before it
+    rgba[i] = packUnorm4x8(vec4(pow(clamp(interpolateAttr(first,6u,w)+u.fog.rgb*(1.0-exp(-d*d)),0.0,1.0),vec3(1.0/2.2)),1.0));
+    return;
+  }
+  n          = normalize(n);
   if (dot(n,face)*dot(face,view) < 0.0) n = -n;
   vec3 hemi  = mix(u.ground.rgb,u.sky.rgb,n.y*0.5+0.5);
   vec3 color = interpolateAttr(first,6u,w)*(hemi*0.62*skylit(at,n)+u.sunc.rgb*max(0.0,dot(n,u.sun.xyz))*0.95*sunlit(at,n)*cloudlit(at));
-  float d    = length(view)*u.fog.w;
   color      = mix(color,u.fog.rgb,1.0-exp(-d*d));
   rgba[i]    = packUnorm4x8(vec4(pow(clamp(color,0.0,1.0),vec3(1.0/2.2)),1.0));
 #else

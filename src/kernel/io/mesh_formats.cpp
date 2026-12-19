@@ -26,6 +26,12 @@ std::vector<uint8_t> glb(const Scene& scene, const Json&) {
   material["pbrMetallicRoughness"]["roughnessFactor"] = 0.92;
   doc["materials"] = Json::array();
   doc["materials"].push(material);
+  if (std::any_of(scene.meshes.begin(), scene.meshes.end(), [](const Mesh& m) { return m.glows; })) {
+    material["name"] = "tessera_light";
+    material["extensions"]["KHR_materials_unlit"] = Json::object();
+    doc["materials"].push(material);
+    doc["extensionsUsed"] = Json::list(std::vector<std::string>{"KHR_materials_unlit"});
+  }
   // Built as locals and attached at the end: references into a growing
   // object would not stay valid.
   Json accessors = Json::array(), views = Json::array();
@@ -63,7 +69,12 @@ std::vector<uint8_t> glb(const Scene& scene, const Json&) {
     Json prim = Json::object();
     prim["attributes"]["POSITION"] = vec3(m.positions, true);
     if (m.normals.size() == m.positions.size()) prim["attributes"]["NORMAL"] = vec3(m.normals, false);
-    if (m.colors.size() == m.positions.size()) prim["attributes"]["COLOR_0"] = vec3(m.colors, false);
+    if (m.colors.size() == m.positions.size()) {
+      std::vector<float> shown = m.colors;
+      if (m.glows)  // light may be brighter than a colour can be
+        for (float& v : shown) v = std::min(v, 1.f);
+      prim["attributes"]["COLOR_0"] = vec3(shown, false);
+    }
     Json ia = Json::object();
     ia["bufferView"] = view(m.indices.data(), m.indices.size() * 4, 34963);
     ia["componentType"] = 5125;
@@ -71,7 +82,7 @@ std::vector<uint8_t> glb(const Scene& scene, const Json&) {
     ia["type"] = "SCALAR";
     accessors.push(ia);
     prim["indices"] = int(accessors.size() - 1);
-    prim["material"] = 0;
+    prim["material"] = m.glows ? 1 : 0;
     Json mesh = Json::object();
     mesh["name"] = m.name;
     mesh["primitives"] = Json::array();

@@ -26,6 +26,7 @@ struct float4 {
   float4(float a, float b, float c, float d) : x(a), y(b), z(c), w(d) {}
 };
 inline float3 operator+(float3 a, float3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+inline float3 operator-(float3 a, float3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
 inline float3 operator*(float3 a, float k) { return {a.x * k, a.y * k, a.z * k}; }
 inline float4 operator+(float4 a, float4 b) { return {a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w}; }
 inline float4 operator*(float4 a, float k) { return {a.x * k, a.y * k, a.z * k, a.w * k}; }
@@ -48,7 +49,7 @@ const std::string& metal() {
   static const std::string source = std::string(R"(
 #include <metal_stdlib>
 using namespace metal;
-struct Air { float eye[4], look[4], side[4], rise[4], sun[4], sun_color[4], sky[4], ground[4], tile[4], form[4], grid[4], view[4]; };
+struct Air { float eye[4], look[4], side[4], rise[4], sun[4], sun_color[4], sky[4], ground[4], tile[4], form[4], grid[4], view[4], flash[4]; };
 )") +
 #define CLOUD_MARCH(...) #__VA_ARGS__
 #include "march.inl"
@@ -278,6 +279,9 @@ void Clouds::prepare(const Context& ctx, const float sun[3], const float sun_col
   const double level = sun[0] * sun[0] + sun[2] * sun[2] > 1e-9 ? flat : 0;
   set(air_.sun, sun[0] * level, level > 0 ? lift : 1, sun[2] * level, 0);
   set(air_.sun_color, sun_color[0], sun_color[1], sun_color[2], 0), set(air_.sky, sky[0], sky[1], sky[2], 0), set(air_.ground, ground[0], ground[1], ground[2], 0);
+  const Json &flash = ws->second.get("flash"), &top = flash.get("top");
+  if (flash.is_object() && top.size() == 3) set(air_.flash, top[0].number(), top[1].number(), top[2].number(), .8 * flash.num("cloud", 0));
+  else set(air_.flash, 0, 0, 0, 0);
   const Json& gone = c.get("offset");
   const double base = std::max(50.0, c.num("base", 1000)), thick = std::max(50.0, std::round(c.num("thickness", 500) / 50) * 50);
   set(air_.tile, gone.size() == 2 ? std::fmod(gone[0].number(), kind.tile) : 0, gone.size() == 2 ? std::fmod(gone[1].number(), kind.tile) : 0, kind.tile, base);

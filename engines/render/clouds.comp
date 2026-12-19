@@ -2,7 +2,7 @@
 // The march of march.inl, for Vulkan. Keep the two alike.
 layout(local_size_x=64) in;
 layout(std430,binding=0) readonly buffer Params {
-  vec4 eye, look, side, rise, sun, sun_color, sky, ground, tile, form, grid, view;
+  vec4 eye, look, side, rise, sun, sun_color, sky, ground, tile, form, grid, view, flash;
 } a;
 layout(std430,binding=1) readonly buffer Cells { uint cells[]; };
 layout(std430,binding=2) readonly buffer Noise { uint noise[]; };
@@ -113,6 +113,9 @@ vec4 march(uint pixel) {
       float deep = near * a.form[1] + beyond, high = clamp((p.y - a.tile[3]) / a.form[0], 0.0, 1.0);
       float direct = first * exp(-deep) + second * exp(-0.3 * deep) + 0.7 / (1 + 0.1125 * deep);
       vec3 light = a.sun_color.xyz * (0.62 * direct) + a.sky.xyz * (0.17 + 0.38 / (1 + 0.1125 * s.up)) + a.ground.xyz * (0.12 * (1 - high));
+      // A flash lights the cloud from within, less through more of it.
+      vec3 off = p - a.flash.xyz;
+      light = light + vec3(0.75, 0.85, 1.0) * (a.flash[3] / (1 + dot(off, off) / 360000.0));
       float kept = exp(-d * a.form[1] * ds);
       gained = gained + light * (left * (1 - kept));
       left *= kept;

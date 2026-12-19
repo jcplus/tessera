@@ -106,6 +106,9 @@ static inline float4 march(constant Air& a, device const uint* cells, device con
       float deep = near * a.form[1] + beyond, high = clamp((p.y - a.tile[3]) / a.form[0], 0.f, 1.f);
       float direct = first * exp(-deep) + second * exp(-.3f * deep) + .7f / (1 + .1125f * deep);
       float3 light = three(a.sun_color) * (.62f * direct) + three(a.sky) * (.17f + .38f / (1 + .1125f * s.up)) + three(a.ground) * (.12f * (1 - high));
+      // A flash lights the cloud from within, less through more of it.
+      float3 off = p - three(a.flash);
+      light = light + float3(.75f, .85f, 1.f) * (a.flash[3] / (1 + dot(off, off) / 360000.f));
       float kept = exp(-d * a.form[1] * ds);
       gained = gained + light * (left * (1 - kept));
       left *= kept;

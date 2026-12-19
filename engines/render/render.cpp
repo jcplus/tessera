@@ -140,13 +140,16 @@ static float cloudlit(constant U& u, device const float* light, float3 p) {
 }
 fragment float4 fs(V i [[stage_in]], constant U& u [[buffer(1)]], device const float* shadow [[buffer(2)]],
                    device const float* open [[buffer(3)]], device const float* clouds [[buffer(4)]]) {
-  float3 n = normalize(i.n), toEye = u.eye.xyz - i.w;
+  float3 toEye = u.eye.xyz - i.w;
+  float d = length(toEye) * u.fog.w, f = 1 - exp(-d * d);
+  // Without a normal the colour is light given off, on top of the air before it.
+  if (dot(i.n, i.n) < 1e-6) return float4(pow(clamp(i.c + u.fog.rgb * f, 0.0, 1.0), float3(1 / 2.2)), 1);
+  float3 n = normalize(i.n);
   if (dot(n, i.face) * dot(i.face, toEye) < 0) n = -n;
   float3 hemi = mix(u.ground.rgb, u.sky.rgb, n.y * .5 + .5);
   float sun = max(0.0, dot(n, u.sun.xyz)) * .95;
   if (sun > 0) sun *= sunlit(u.shadow, shadow, i.w, n) * cloudlit(u, clouds, i.w);
   float3 c = i.c * (hemi * .62 * skylit(u.open, open, i.w, n) + u.sunc.rgb * sun);
-  float d = length(toEye) * u.fog.w, f = 1 - exp(-d * d);
   c = mix(c, u.fog.rgb, f);
   c = pow(clamp(c, 0.0, 1.0), float3(1 / 2.2));
   return float4(c, 1);
@@ -331,6 +334,7 @@ class Render : public Engine {
         float x = P[idx * 3], y = P[idx * 3 + 1], z = P[idx * 3 + 2];
         float nx = has_n ? N[idx * 3] : 0, ny = has_n ? N[idx * 3 + 1] : 1, nz = has_n ? N[idx * 3 + 2] : 0;
         float r = has_c ? m.colors[idx * 3] : .7f, g = has_c ? m.colors[idx * 3 + 1] : .7f, b = has_c ? m.colors[idx * 3 + 2] : .7f;
+        if (m.glows) nx = ny = nz = 0;  // not lit, see shade()
         if (s) {
           x *= s->sx, y *= s->sy, z *= s->sz;
           nx /= s->sx, ny /= s->sy, nz /= s->sz;
@@ -493,7 +497,8 @@ class Render : public Engine {
     const float *p = a, *col = a + 6;
     float* n = a + 3;
     float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
-    if (len > 0) n[0] /= len, n[1] /= len, n[2] /= len;
+    const bool glows = len < 1e-3f;  // without a normal the colour is light given off, on top of the air before it
+    if (!glows) n[0] /= len, n[1] /= len, n[2] /= len;
     float eye[3] = {L.eye[0] - p[0], L.eye[1] - p[1], L.eye[2] - p[2]};
     // Seen from behind: judged by the flat face, not the smooth normal, which
     // may lean away from the eye along a ridge.
@@ -503,12 +508,12 @@ class Render : public Engine {
     if (dot(n, face) * dot(face, eye) < 0) n[0] = -n[0], n[1] = -n[1], n[2] = -n[2];
     float up = n[1] * .5f + .5f, sun = std::max(0.f, dot(n, L.sun)) * .95f;
     if (sun > 0) sun *= sunlit(fr.shadow, shadow, p, n) * fr.clouds.at(p);
-    float sky = .62f * skylit(fr.open, open, p, n);
+    float sky = glows ? 0 : .62f * skylit(fr.open, open, p, n);
     float d = std::sqrt(dot(eye, eye)) * L.density, f = 1 - std::exp(-d * d);
     for (int i = 0; i < 3; ++i) {
       float hemi = L.ground[i] + (L.sky[i] - L.ground[i]) * up;
-      float c = col[i] * (hemi * sky + L.sun_color[i] * sun);
-      c = c + (L.fog[i] - c) * f;
+      float c = glows ? col[i] : col[i] * (hemi * sky + L.sun_color[i] * sun);
+      c = glows ? c + L.fog[i] * f : c + (L.fog[i] - c) * f;
       out[i] = std::pow(std::clamp(c, 0.f, 1.f), 1 / 2.2f);
     }
   }
@@ -620,6 +625,97 @@ class Render : public Engine {
     return true;
   }
 
+  // What lies behind the clouds.
+  struct Heaven {
+    double sun[3] = {0, 1, 0}, moon[3] = {0, -1, 0}, moon_light = 0;
+    double open = 1;  // how much of it shows through overcast and fog
+  };
+  // The sky of every pixel not covered: air lit by the sun and, at night, by
+  // the moon, with their discs; towards the ground it passes into the fog.
+  static void heaven(const Heaven& o, const Light& L, const double look[3], const double side[3], const double rise[3], double pixel, int w, int h,
+                     const std::vector<float>& rgba, std::vector<float>& behind) {
+    const Daylight light = daylight_at(o.sun[1]);
+    const Sky day(o.sun[1]), night(std::max(0.0, o.moon[1]));
+    // Moonlight looks blue to the eye.
+    const double moon_glow = o.moon[1] > 0 ? 2.2 * o.moon_light * (1 - light.day) * clamp(o.moon[1] * 8, 0, 1) : 0;
+    auto disc = [pixel](double along, double radius) { return clamp((radius - std::acos(clamp(along, -1, 1))) / pixel + .5, 0, 1); };
+    double beam[3];
+    sunbeam(std::max(0.0, o.sun[1]), beam);
+    for (int y = 0; y < h; ++y)
+      for (int x = 0; x < w; ++x) {
+        const size_t at = size_t(y) * w + x;
+        if (rgba[at * 4 + 3] >= 1) continue;
+        const double px = (x + .5) / w * 2 - 1, py = 1 - (y + .5) / h * 2;
+        double d[3], l = 0, s = 0, m = 0;
+        for (int i = 0; i < 3; ++i) d[i] = look[i] + side[i] * px + rise[i] * py, l += d[i] * d[i];
+        l = std::sqrt(l);
+        for (int i = 0; i < 3; ++i) d[i] /= l, s += d[i] * o.sun[i], m += d[i] * o.moon[i];
+        const double up = std::max(0.0, d[1]), veil = d[1] < 0 ? 1 - .7 * std::exp(d[1] / .12) : .3 * std::exp(-up / .035);
+        double c[3] = {0, 0, 0}, pale[3] = {0, 0, 0};
+        if (o.open > 0) {
+          day.at(up, s, c);
+          if (moon_glow > 0) night.at(up, m, pale);
+        }
+        const double sun = d[1] > 0 ? disc(s, .00465) : 0, full = d[1] > 0 && moon_glow > 0 ? disc(m, .0052) : 0;
+        double lit = 0;
+        if (full > 0) {
+          // A ball lit by the sun: the side turned to it is bright.
+          double out = 0, back = std::sqrt(std::max(0.0, 1 - (1 - m * m) / (.0052 * .0052)));
+          for (int i = 0; i < 3; ++i) out += ((d[i] - o.moon[i] * m) / .0052 - o.moon[i] * back) * o.sun[i];
+          lit = full * clamp(out * 3, 0, 1);
+        }
+        for (int i = 0; i < 3; ++i) {
+          const double dark = .5 * L.sky[i] * (1 - light.day);
+          double v = 1 - std::exp(-(c[i] * light.glow + pale[i] * moon_glow * (.55 + .3 * i) + beam[i] * sun * 40 * light.glow));
+          v += dark + lit * .9 * (1 - .06 * i);
+          const double cover = L.fog[i] + (L.sky[i] / 1.1 - L.fog[i]) * eased(up * 2.5);
+          v = cover + (v - cover) * o.open;
+          behind[at * 3 + size_t(i)] = float(v + (L.fog[i] - v) * veil);
+        }
+      }
+  }
+
+  // Light of a lightning channel scattered by the air and rain about it.
+  static void halo(const Json& flash, const double eye[3], const double look[3], const double side[3], const double rise[3], int w, int h, const std::vector<float>& rgba,
+                   std::vector<float>& behind) {
+    std::vector<std::array<double, 3>> line;  // pixels, and pixels to a metre
+    double sl = 0, rl = 0;
+    for (int i = 0; i < 3; ++i) sl += side[i] * side[i], rl += rise[i] * rise[i];
+    for (const Json& p : flash.get("trunk").items()) {
+      double f = 0, r = 0, u = 0;
+      for (size_t i = 0; i < 3; ++i) {
+        const double d = p[i].number() - eye[i];
+        f += d * look[i], r += d * side[i], u += d * rise[i];
+      }
+      if (f < 1) line.push_back({0, 0, 0});  // behind the eye
+      else line.push_back({(r / sl / f + 1) * w / 2, (1 - u / rl / f) * h / 2, h / (2 * std::sqrt(rl) * f)});
+    }
+    if (line.size() < 2) return;
+    const double power = flash.num("channel", 0);
+    constexpr int kBlock = 4;
+    for (int y = 0; y < h; y += kBlock)
+      for (int x = 0; x < w; x += kBlock) {
+        double near = 1e18, scale = 1;
+        for (size_t i = 0; i + 1 < line.size(); ++i) {
+          if (line[i][2] <= 0 || line[i + 1][2] <= 0) continue;
+          const double dx = line[i + 1][0] - line[i][0], dy = line[i + 1][1] - line[i][1], ox = x + 2 - line[i][0], oy = y + 2 - line[i][1];
+          const double t = clamp((ox * dx + oy * dy) / std::max(1e-9, dx * dx + dy * dy), 0, 1), q = (ox - t * dx) * (ox - t * dx) + (oy - t * dy) * (oy - t * dy);
+          if (q < near) near = q, scale = line[i][2] + (line[i + 1][2] - line[i][2]) * t;
+        }
+        if (near >= 1e18) continue;
+        const double metres = std::sqrt(near) / scale, away = h / (2 * std::sqrt(rl) * scale);
+        // The less air lies between, the less of it shines.
+        const double glow = power * std::min(1.0, away / 700) * (.5 / (1 + metres * metres / 500) + .16 * std::exp(-metres / 160));
+        if (glow < .002) continue;
+        for (int j = y; j < std::min(h, y + kBlock); ++j)
+          for (int i = x; i < std::min(w, x + kBlock); ++i) {
+            const size_t at = size_t(j) * w + i;
+            if (rgba[at * 4 + 3] >= 1) continue;
+            behind[at * 3] += float(.55 * glow), behind[at * 3 + 1] += float(.65 * glow), behind[at * 3 + 2] += float(glow);
+          }
+      }
+  }
+
   Json image(Context& ctx, const Json& a) {
     ctx.ensure_size();
     const int n = ctx.n;
@@ -665,7 +761,9 @@ class Render : public Engine {
     srgb(0xcce3ff, 1.1f, L.sky), srgb(0xb0ae9c, 1.1f, L.ground), srgb(0xffedcf, 1.05f, L.sun_color), srgb(0xd6ebec, 1, L.fog);
     L.density = float(ortho_view ? 0 : a.num("fog", .55 / dist));
     bool cloudy = false;
-    double bg_top[3] = {.22, .63, .93}, bg_low[3] = {.89, .95, .90};
+    const Json* flash = nullptr;
+    Heaven over;
+    for (int i = 0; i < 3; ++i) over.sun[i] = L.sun[i];
     auto ws = ctx.records.find("weather.state");
     if (ws != ctx.records.end() && ws->second.is_object() && ws->second.get("light").is_object() && !a.flag("ignore_weather", false)) {
       const Json& lt = ws->second.get("light");
@@ -676,18 +774,24 @@ class Render : public Engine {
       };
       read3("sun", L.sun), read3("sun_color", L.sun_color), read3("sky", L.sky), read3("ground", L.ground), read3("fog", L.fog);
       if (!a.has("fog")) L.density = float(L.density * lt.num("fog_scale", 1));
-      for (int i = 0; i < 3; ++i) bg_top[i] = std::pow(L.sky[i] / 1.1, 1 / 2.2), bg_low[i] = std::pow(std::min(1.f, L.fog[i]), 1 / 2.2);
-      // Between the clouds the sky is blue, as bright as the light it gives.
-      const double blue[3] = {.28, .56, .92}, open = .85 * (1 - ws->second.num("fog", 0)) * (1 - eased((ws->second.num("cloud", 0) - .6) / .4));
-      const double bright = std::pow(clamp((L.sky[0] + L.sky[1] + L.sky[2]) / 3 / .85, 0, 1), 1 / 2.2);
-      for (int i = 0; i < 3; ++i) bg_top[i] += (blue[i] * bright - bg_top[i]) * open;
+      auto aim = [&](const char* key, double out[3]) {
+        const Json& v = ws->second.get(key);
+        if (v.size() == 3)
+          for (size_t i = 0; i < 3; ++i) out[i] = v[i].number();
+      };
+      aim("sun", over.sun), aim("moon", over.moon);
+      over.moon_light = ws->second.num("moon_light", 0);
+      // Overcast and fog hide the open sky.
+      over.open = (1 - ws->second.num("fog", 0)) * (1 - eased((ws->second.num("cloud", 0) - .6) / .4));
       // Where there are clouds to cast shadows, the sun between them is bright.
       float between[3] = {L.sun_color[0], L.sun_color[1], L.sun_color[2]};
       read3("sun_between_clouds", between);
       clouds_.prepare(ctx, L.sun, between, L.sky, L.ground);
       cloudy = clouds_.on();
       if (cloudy) std::copy(between, between + 3, L.sun_color);
+      flash = &ws->second.get("flash");
     }
+    const bool lightning = flash && flash->is_object();
     for (int i = 0; i < 3; ++i) L.eye[i] = float(eye[i]);
     Triangles tris(scene, fr.vp);
     if (cloudy) {
@@ -695,6 +799,16 @@ class Render : public Engine {
       for (size_t k = 0; k + 9 <= tris.seen; k += 9)
         for (int i = 0; i < 3; ++i) lo[i] = std::min<double>(lo[i], tris.data[k + i]), hi[i] = std::max<double>(hi[i], tris.data[k + i]);
       fr.clouds = clouds_.shade(lo, hi);
+    }
+    if (lightning) {
+      // The channel takes the place of the sun while it is the brighter one.
+      const Json &beam = flash->get("beam"), &way = flash->get("direction"), &spread = flash->get("spread");
+      const double middle = fr.clouds.at(L.eye);  // what the clouds leave of the sun
+      if (beam.size() == 3 && way.size() == 3 && beam[1].number() > L.sun_color[1] * middle) {
+        fr.clouds = Clouds::Shade();
+        for (size_t i = 0; i < 3; ++i) L.sun[i] = float(way[i].number()), L.sky[i] += float(L.sun_color[i] * middle * .3), L.sun_color[i] = float(beam[i].number());
+      }
+      for (size_t i = 0; i < 3 && spread.size() == 3; ++i) L.sky[i] += float(spread[i].number()), L.ground[i] += float(.5 * spread[i].number()), L.fog[i] += float(.35 * spread[i].number());
     }
     place_maps(fr, tris, shadow_size, occlusion);
     std::vector<float> rgba;
@@ -711,18 +825,16 @@ class Render : public Engine {
     if (device == "cpu") cpu(fr, tris, ss, rgba);
     // Sky behind uncovered pixels, in linear light while clouds are laid over it.
     std::vector<float> behind(size_t(fr.w) * fr.h * 3);
-    for (int y = 0; y < fr.h; ++y) {
-      const double t = eased(1 - double(y) / fr.h * 1.6), plain[3] = {.2, .22, .2};
-      float bg[3];
-      for (int i = 0; i < 3; ++i) bg[i] = float(std::pow(ortho_view ? plain[i] : bg_low[i] + (bg_top[i] - bg_low[i]) * t, 2.2));
-      for (int x = 0; x < fr.w; ++x) std::copy(bg, bg + 3, &behind[(size_t(y) * fr.w + x) * 3]);
-    }
+    const double tall = std::tan(a.num("fov", 37) * M_PI / 360);
+    double look[3], side[3], rise[3];  // the rows of the view matrix
+    for (int i = 0; i < 3; ++i) look[i] = -view[i * 4 + 2], side[i] = view[i * 4] * tall * aspect, rise[i] = view[i * 4 + 1] * tall;
+    if (ortho_view) {
+      const float plain[3] = {.029f, .036f, .029f};
+      for (size_t i = 0; i < behind.size(); ++i) behind[i] = plain[i % 3];
+    } else heaven(over, L, look, side, rise, 2 * tall / fr.h, fr.w, fr.h, rgba, behind);
     size_t rays = 0;
     bool cloud_gpu = false;
     if (cloudy && !ortho_view) {
-      const double tall = std::tan(a.num("fov", 37) * M_PI / 360);
-      double look[3], side[3], rise[3];  // the rows of the view matrix
-      for (int i = 0; i < 3; ++i) look[i] = -view[i * 4 + 2], side[i] = view[i * 4] * tall * aspect, rise[i] = view[i * 4 + 1] * tall;
       const Clouds::View from{eye, look, side, rise, fr.w, fr.h, cloud_scale};
       cloud_gpu = device == "gpu";
       if (cloud_gpu) {
@@ -736,6 +848,7 @@ class Render : public Engine {
       }
       if (!cloud_gpu) rays = clouds_.over(from, rgba, behind, false);
     }
+    if (lightning && !ortho_view) halo(*flash, eye, look, side, rise, fr.w, fr.h, rgba, behind);
     // Composited with premultiplied coverage.
     std::vector<uint8_t> px(size_t(fr.w) * fr.h * 3);
     for (size_t k = 0; k < px.size() / 3; ++k) {
