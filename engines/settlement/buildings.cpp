@@ -26,7 +26,7 @@ Mesh building(const Site& b, SolidParts* solid) {
   kit.solid = solid;
   Faces fc{w, d};
   uint32_t wall = barn ? barn_wall(s) : s.wall, upper = barn ? wall : s.upper;
-  kit.box(0, -1.5, 0, w + .24, 1.8, d + .24, s.base);  // foundation, its top 0.3 above the ground
+  kit.box(0, -1.5, 0, w + .24, 1.8, d + .24, s.base, MeshBuilder::kNoBottom);  // foundation, its top 0.3 above the ground
   double y1 = floor_y(k, 1);
   if (upper != wall && b.floors >= 2) {
     walls(kit, fc, p, .3, y1, wall);
@@ -40,14 +40,14 @@ Mesh building(const Site& b, SolidParts* solid) {
     for (int f = 1; f < b.floors; ++f) kit.box(0, floor_y(k, f) - .09, 0, w + .1, .16, d + .1, s.trim);
   if (std::string(s.id) == "nordic" || barn)
     for (int x : {-1, 1})
-      for (int z : {-1, 1}) kit.box(x * (w / 2 - .06), .3, z * (d / 2 - .06), .2, H - .3, .2, s.trim);
+      for (int z : {-1, 1}) kit.box(x * (w / 2 - .06), .3, z * (d / 2 - .06), .2, H - .3, .2, s.trim, MeshBuilder::kNoBottom);
   double shutter = s.shutters && k.home && !k.flat ? .5 : 0;
   for (const Opening& o : p.open) {
     double u0 = o.u - o.w / 2, u1 = o.u + o.w / 2;
     double len = o.face < 2 ? w : d;
     // The structural mesh keeps the cut reveals and step, not the door leaf or glass.
     if (o.kind == 1) {
-      kit.box(o.u, 0, d / 2 + .35, o.w + .7, .3, .7, s.base);
+      kit.box(o.u, 0, d / 2 + .35, o.w + .7, .3, .7, s.base, MeshBuilder::kNoBottom);
       if (collision) continue;
       fc.rect(kit, o.face, u0 - .12, u1 + .12, o.y, o.y + o.h + .12, .02 - kPanelInset, s.trim);
       fc.rect(kit, o.face, u0, u1, o.y, o.y + o.h, .045 - kPanelInset, s.door);
@@ -108,22 +108,22 @@ Mesh building(const Site& b, SolidParts* solid) {
     }
   } else {
     uint32_t parapet = std::string(s.id) == "desert" ? s.wall : s.trim;
-    kit.box(0, H - .05, 0, w, .2, d, s.roof);
+    kit.box(0, H - .05, 0, w, .2, d, s.roof, MeshBuilder::kNoBottom);
     for (int sd : {-1, 1}) {
-      kit.box(0, H, sd * (d / 2 - .12), w, .8, .24, parapet);
-      kit.box(sd * (w / 2 - .12), H, 0, .24, .8, d, parapet);
+      kit.box(0, H, sd * (d / 2 - .12), w, .8, .24, parapet, MeshBuilder::kNoBottom);
+      kit.box(sd * (w / 2 - .12), H, 0, .24, .8, d, parapet, MeshBuilder::kNoBottom);
     }
-    if (k.flat) kit.box(w * .12, H + .15, -d * .1, w * .3, office ? 2.6 : 1.8, d * .3, 0x9a9a9a);
+    if (k.flat) kit.box(w * .12, H + .15, -d * .1, w * .3, office ? 2.6 : 1.8, d * .3, 0x9a9a9a, MeshBuilder::kNoBottom);
   }
   if (roof != kFlat && k.home) {  // chimney
     P3 c = pt(L * .28, 0, -A * .18);
     double y0 = top - pitch * A * .18 - .4;
-    kit.box(c[0], y0, c[2], .6, top - y0 + .9, .6, 0x8c6c5c);
+    kit.box(c[0], y0, c[2], .6, top - y0 + .9, .6, 0x8c6c5c, MeshBuilder::kNoBottom);
   }
   if (chapel) {  // steeple over the back
     P3 c = pt(-L / 2 + 1.7, 0, 0);
     double t = top + 2.5;
-    kit.box(c[0], .3, c[2], 3.2, t - .3, 3.2, wall);
+    kit.box(c[0], .3, c[2], 3.2, t - .3, 3.2, wall, MeshBuilder::kNoBottom | MeshBuilder::kNoTop);
     P3 apex{c[0], t + 5.5, c[2]};
     P3 q[4] = {{c[0] - 1.8, t, c[2] - 1.8}, {c[0] + 1.8, t, c[2] - 1.8}, {c[0] + 1.8, t, c[2] + 1.8}, {c[0] - 1.8, t, c[2] + 1.8}};
     for (int i = 0; i < 4; ++i) kit.tri(q[i], q[(i + 1) % 4], apex, s.roof);

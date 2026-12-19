@@ -50,7 +50,7 @@ void MeshBuilder::cone(double cx, double y0, double cz, double r0, double r1, do
   }
 }
 
-void MeshBuilder::box(double cx, double cy, double cz, double sx, double sy, double sz, uint32_t col) {
+void MeshBuilder::box(double cx, double cy, double cz, double sx, double sy, double sz, uint32_t col, int open) {
   double c[3];
   rgb(col, 1, c);
   const double hx = sx / 2, hy = sy / 2, hz = sz / 2;
@@ -59,7 +59,9 @@ void MeshBuilder::box(double cx, double cy, double cz, double sx, double sy, dou
       {{1, -1, -1}, {1, 1, -1}, {1, 1, 1}, {1, -1, 1}},     {{-1, -1, 1}, {-1, 1, 1}, {-1, 1, -1}, {-1, -1, -1}},
       {{-1, 1, -1}, {-1, 1, 1}, {1, 1, 1}, {1, 1, -1}},     {{-1, -1, 1}, {-1, -1, -1}, {1, -1, -1}, {1, -1, 1}},
       {{-1, -1, 1}, {1, -1, 1}, {1, 1, 1}, {-1, 1, 1}},     {{1, -1, -1}, {-1, -1, -1}, {-1, 1, -1}, {1, 1, -1}}};
-  for (const auto& f : faces) {
+  for (int i = 0; i < 6; ++i) {
+    if ((i == 2 && (open & kNoTop)) || (i == 3 && (open & kNoBottom))) continue;
+    const auto& f = faces[i];
     uint32_t base = uint32_t(m.positions.size() / 3);
     double shade = f[0][1] == f[1][1] && f[1][1] == f[2][1] ? (f[0][1] > 0 ? 1.06 : .8) : .93;
     double cc[3] = {c[0] * shade, c[1] * shade, c[2] * shade};

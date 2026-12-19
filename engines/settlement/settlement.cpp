@@ -14,8 +14,8 @@ Json Settlement::describe() const {
   d["name"] = "settlement";
   d["version"] = kVersion;
   d["summary"] = "Roads and buildings: whole places laid out by the planet's population and climate, single buildings, castles.";
-  d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "hydro.depth", "flora.instances", "planet.state"});
-  d["writes"] = Json::list(std::vector<std::string>{"settlement.sites", "settlement.roads", "terrain.height (level roads and platforms)", "flora.instances"});
+  d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "hydro.depth", "flora.instances", "planet.state"});
+  d["writes"] = Json::list(std::vector<std::string>{"settlement.sites", "settlement.roads", "settlement.edge", "settlement.spill", "terrain.height (level roads and platforms)", "flora.instances"});
 #ifdef TESSERA_MESH_COLLISION
   d["reads"].push("physics.bodies");
   d["writes"].push("settlement.colliders");
@@ -42,10 +42,14 @@ Json Settlement::describe() const {
     "style":"auto (planet climate) | alpine | nordic | temperate | mediterranean | desert | tropical",
     "circle":"{x,z,r} area, default the whole map","path":"or a closed area [[x,z],...]",
     "angle":"street grid direction in degrees (town, city)","seed":"int","clear":"remove plants in the way, default true",
-    "level":"level road beds and building platforms, default true"})J"));
+    "level":"level road beds and building platforms, default true",
+    "age":"years since the roads were built or repaired, 0..200, default 8"})J"));
   o["road"] = op_spec("Add one road.", Json::parse(R"J({"class":"arterial|street|road|lane|alley|track|path, default street",
     "path":"[[x,z],...]","from":"or [x,z], routed over the land","to":"[x,z]","width":"metres, default by class",
-    "level":"default true"})J"));
+    "level":"default true","surface":"asphalt|concrete|stone|gravel|earth|mud, default by class",
+    "age":"years since it was built or repaired, 0..200, default 8"})J"));
+  o["wear"] = op_spec("Let roads age or repair them: they crack, fray and shed more with the years, loose surfaces soonest.", Json::parse(R"J({
+    "years":"years to add, -200..200","age":"or the age to set, 0..200; 0 is as new","group":"group id, default every road"})J"));
   o["place"] = op_spec("Place one building, a castle or a rampart.", Json::parse(R"J({
     "mode":"single|castle|rampart","x":"centre or start","z":"centre or start","to":"{x,z} end of a rampart",
     "type":"building type","style":"building style","w":"width","d":"depth","floors":"1..40",
@@ -80,6 +84,24 @@ Json Settlement::call(Context& ctx, const std::string& op, const Json& a) {
     return stats(ctx);
   }
   if (op == "stats") return stats(ctx);
+  if (op == "wear") {
+    if (a.has("years") == a.has("age")) throw Error("wear needs either years or age");
+    double years = a.num("years", 0), age = a.num("age", 0);
+    if (!(std::fabs(years) <= 200) || !(age >= 0 && age <= 200)) throw Error("years must be -200..200 and age 0..200");
+    int changed = 0;
+    for (Road& r : roads) {
+      if (a.has("group") && r.group != a.integer("group", 0)) continue;
+      r.age = a.has("age") ? age : clamp(r.age + years, 0, 200), ++changed;
+    }
+    write(ctx, sites, roads);
+    Json out = Json::object();
+    out["roads"] = changed;
+    for (const Road& r : roads) {
+      Json& w = out["wear"][surface_of(r).id];
+      w = std::max(w.is_null() ? 0.0 : w.number(), std::round(wear_of(r) * 100) / 100);
+    }
+    return out;
+  }
   if (op == "remove") {
     int g = a.integer("group", 0);
     std::vector<Site> keep;
@@ -131,6 +153,8 @@ bool Settlement::tick(Context& ctx, double) {
 
 void Settlement::present(Context& ctx, Scene& scene) {
   auto sites = read_sites(ctx);
+  auto roads = read_roads(ctx);
+  if (!ctx.find("settlement.edge")) mark_ground(ctx, roads, sites);  // records from elsewhere
   std::map<std::string, bool> made;
   for (const Site& b : sites) {
     char key[200];
@@ -152,12 +176,7 @@ void Settlement::present(Context& ctx, Scene& scene) {
     in.r = float(.95 + .1 * tint), in.g = float(.96 + .08 * tint), in.b = float(.97 + .06 * (1 - tint));
     scene.instances[key].push_back(in);
   }
-  auto roads = read_roads(ctx);
-  if (!roads.empty()) {
-    Mesh m = road_mesh(ctx, roads);
-    m.name = "settlement.roads";
-    scene.add(std::move(m));
-  }
+  present_roads(ctx, roads, sites, scene);
 }
 
 std::vector<Site> Settlement::read_sites(Context& ctx) {
@@ -179,6 +198,7 @@ void Settlement::write(Context& ctx, const std::vector<Site>& sites, const std::
   if (ctx.records.erase("settlement.colliders")) ctx.touch("settlement.colliders");
   ctx.records["settlement.sites"] = list;
   ctx.records["settlement.roads"] = rl;
+  mark_ground(ctx, read_roads(ctx), read_sites(ctx));  // as recorded: records are rounded
   ctx.touch("settlement.sites"), ctx.touch("settlement.roads");
 }
 

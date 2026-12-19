@@ -42,7 +42,7 @@ void walls(Kit& kit, const Faces& faces, const Plan& plan, double bottom, double
     kit.tri(point(tri[0]),point(tri[1]),point(tri[2]),color);
   }
 #else
-  kit.box(0,bottom,0,w,height,d,color);
+  kit.box(0,bottom,0,w,height,d,color,MeshBuilder::kNoTop|MeshBuilder::kNoBottom);  // closed by the foundation and the roof
 #endif
 }
 

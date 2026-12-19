@@ -7,12 +7,13 @@
 // Every building follows a facade plan: one row of windows per floor, the
 // door in its own bay and clear of the windows.
 // Files: settlement.cpp (ops, records, presentation), develop.cpp (whole
-// places), place.cpp (single roads and buildings, castles), roads.cpp,
-// sites.cpp (records, footprints, facade plan), buildings.cpp (geometry),
+// places), place.cpp (single roads and buildings, castles), roads.cpp
+// (routes and beds), pavement.cpp (road surfaces), sites.cpp (records, footprints, facade plan), buildings.cpp (geometry),
 // ground.cpp (ground checks and levelling).
 // Reads terrain.height, hydro.depth, flora.instances, planet.state. Writes
-// settlement.sites, settlement.roads, terrain.height (level road beds and
-// building platforms) and flora.instances (plants on roads and lots).
+// settlement.sites, settlement.roads, settlement.edge (metres inside a road),
+// settlement.spill (what roads shed on the ground), terrain.height (level road
+// beds and building platforms) and flora.instances (plants on roads and lots).
 #pragma once
 
 #include <array>
@@ -27,23 +28,47 @@ namespace tessera::settlement {
 using P3 = std::array<double, 3>;
 
 // ------------------------------------------------------------------ roads
+// What a road is made of. Hard surfaces keep their shape and shed little;
+// loose ones fray at the edges and their grains travel.
+struct Surface {
+  const char* id;
+  uint32_t color, grain;  // grain: what lies loose beside the road
+  double loose;           // 0..1, how easily grains leave it
+  double life;            // years until it is mostly worn
+  double fray, reach;     // metres the edge wanders; metres the grains scatter
+  bool stony;
+};
+inline const Surface kSurfaces[] = {{"asphalt", 0x44464b, 0x94886f, 0, 20, .15, .7, false},
+                                    {"concrete", 0xa19f98, 0x94886f, 0, 35, .08, .7, false},
+                                    {"stone", 0x83807a, 0x8f8266, .04, 60, .15, .6, false},
+                                    {"gravel", 0xa39b8d, 0xb0a899, .7, 6, .4, 1.5, true},
+                                    {"earth", 0x9c7b55, 0x98764c, .8, 3, .5, 1.1, false},
+                                    {"mud", 0x6e5540, 0x6a4f37, 1, 1, .65, 1.6, false}};
+enum { kAsphalt, kConcrete, kStone, kGravel, kEarth, kMud };
 struct RoadClass {
   const char* id;
   double width, carriage;  // whole width; paved part (the rest is pavement)
-  uint32_t surface;
+  int surface;
   int lanes;   // lane markings; 0 for none
   bool edges;  // solid edge lines
+  double grade, crossfall;  // steepest rise along and tilt across
+  double depth;             // deepest cut or highest fill before the grade gives way
 };
-inline const RoadClass kRoads[] = {{"arterial", 20, 13, 0x3a3c41, 4, false}, {"street", 12, 7, 0x45474c, 2, false},
-                            {"road", 7, 6.4, 0x4a4b50, 2, true},       {"lane", 5, 5, 0x9d9486, 0, false},
-                            {"alley", 4, 4, 0x5d5d61, 0, false},       {"track", 3.5, 3.5, 0x9c7b55, 0, false},
-                            {"path", 1.6, 1.6, 0xbdaf95, 0, false}};
+inline const RoadClass kRoads[] = {{"arterial", 20, 13, kAsphalt, 4, false, .08, .02, 5},
+                            {"street", 12, 7, kAsphalt, 2, false, .1, .02, 4},
+                            {"road", 7, 6.4, kAsphalt, 2, true, .1, .03, 7},
+                            {"lane", 5, 5, kGravel, 0, false, .15, .04, 3.5},
+                            {"alley", 4, 4, kConcrete, 0, false, .12, .02, 3},
+                            {"track", 3.5, 3.5, kEarth, 0, false, .2, .05, 2.5},
+                            {"path", 1.6, 1.6, kGravel, 0, false, .3, .06, 1.5}};
 enum { kArterial, kStreet, kCountry, kLane, kAlley, kTrack, kPath };
 struct Road {
   int cls = kStreet;
   double width = 12;
   std::vector<Vec2> path;
   int group = 0;
+  int surface = -1;  // index into kSurfaces; -1 for the usual one of the class
+  double age = 8;    // years since it was built or last repaired
 };
 // ----------------------------------------------------------------- styles
 enum Roof { kGable, kHip, kFlat };
@@ -139,11 +164,11 @@ struct Kit {
     b.m.indices.insert(b.m.indices.end(), {i, i + 1, i + 2});
   }
   // Box standing on y0.
-  void box(double cx, double y0, double cz, double sx, double sy, double sz, uint32_t col) {
+  void box(double cx, double y0, double cz, double sx, double sy, double sz, uint32_t col, int open = MeshBuilder::kClosed) {
 #ifdef TESSERA_WITH_MANIFOLD
     if (solid) return solid_box(*solid,{cx,y0+sy/2,cz},{sx,sy,sz});
 #endif
-    b.box(cx, y0 + sy / 2, cz, sx, sy, sz, col);
+    b.box(cx, y0 + sy / 2, cz, sx, sy, sz, col, open);
   }
 };
 struct Faces {
@@ -182,16 +207,28 @@ int road_class(const std::string& id);
 Json to_json(const Road& r);
 Road road_from(const Json& o);
 double length(const std::vector<Vec2>& p);
-// Points every `step` metres along the line, ends included.
-std::vector<Vec2> resample(const std::vector<Vec2>& p, double step);
 double segment_distance(Vec2 p, Vec2 a, Vec2 b);
 double road_distance(const Road& r, Vec2 p);
-// Road over the land from a to b, avoiding deep water and steep climbs.
-std::vector<Vec2> route(const Context& ctx, Vec2 a, Vec2 b, double slope_cost);
-// Even out the ground under roads (flat across, smoothed along) and
-// blend the shoulders back into the land.
-void level_roads(Context& ctx, const std::vector<Road>& roads, size_t from);
-Mesh road_mesh(const Context& ctx, const std::vector<Road>& roads);
+// Road of a class over the land from a to b: keeps to its grade, winding up
+// a hill if need be, and away from steep hillsides, sharp turns, water and
+// the beds of other roads (`taken`, a cell mask).
+std::vector<Vec2> route(const Context& ctx, Vec2 a, Vec2 b, int cls, const std::vector<uint8_t>* taken = nullptr);
+// Builds level beds under the roads from index `from` on. Earlier roads and
+// the buildings stay as they are; new roads join them at their height.
+RoadBedReport level_roads(Context& ctx, const std::vector<Road>& roads, size_t from, const std::vector<Site>& sites);
+// Cells of road beds, which building platforms leave alone.
+std::vector<uint8_t> bed_mask(int n, const std::vector<Road>& roads);
+Json to_json(const RoadBedReport& r);
+
+// pavement.cpp
+const Surface& surface_of(const Road& r);
+int surface_index(const std::string& id);  // -1 when unknown
+bool has_pavement(const Road& r);
+double wear_of(const Road& r);  // 0 new .. 1 worn out
+// Writes settlement.edge and settlement.spill: what the ground leaves out
+// under roads and buildings, and what roads shed on it.
+void mark_ground(Context& ctx, const std::vector<Road>& roads, const std::vector<Site>& sites);
+void present_roads(const Context& ctx, const std::vector<Road>& roads, const std::vector<Site>& sites, Scene& scene);
 
 // sites.cpp
 int style_index(const std::string& id);
@@ -224,8 +261,10 @@ Mesh fortification(const Site& b, SolidParts* solid = nullptr);
 std::string climate_style(const std::string& climate, double elevation);
 std::string footprint_issue(const Ground& g, const Site& b, double tol);
 void reserve(Ground& g, const Road& r, double pad);
-// A level platform under a building, blended into the land around it.
-void level_site(Context& ctx, const Site& b, const std::vector<uint8_t>& keep);
+// A level platform under a building with slopes that meet the land around
+// it. Its height follows the land, but stays within an easy walk of the road
+// `reach` metres from the door. Cells in `keep` and under `others` stay.
+void level_site(Context& ctx, const Site& b, const std::vector<uint8_t>& keep, const std::vector<Site>& others, double reach);
 
 class Settlement : public Engine {
  public:
