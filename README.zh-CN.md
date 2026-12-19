@@ -160,3 +160,44 @@ examples/          配方、外部引擎示例
 tests/             测试套件
 docs/              架构、引擎参考、适配、配方
 ```
+
+## 论文
+
+**代码中采用的方法。** 按公开方法独立实现，并按本项目需要调整。
+
+| 作者与年份 | 标题 | 发表于 | 用途 |
+| --- | --- | --- | --- |
+| Runions, Lane, Prusinkiewicz 2007 | [Modeling Trees with a Space Colonization Algorithm](https://doi.org/10.2312/NPH/NPH07/063-070) | Eurographics Workshop on Natural Phenomena | 乔木与灌木的枝干骨架（`src/plant/skeleton.cpp`） |
+| Gibson 1998 | [Constrained elastic surface nets: Generating smooth surfaces from binary segmented data](https://doi.org/10.1007/bfb0056277) | LNCS (MICCAI) | 身体的连续表面：每个被穿过的格子一个顶点（`src/kernel/shape.cpp`） |
+| Magnenat-Thalmann, Laperrière, Thalmann 1988 | [Joint-dependent local deformations for hand animation and object grasping](https://doi.org/10.20380/GI1988.04) | Graphics Interface '88 | 线性混合蒙皮（`src/kernel/skinning.cpp`） |
+| Reynolds 1987 | [Flocks, herds and schools: A distributed behavioral model](https://doi.org/10.1145/37402.37406) | Computer Graphics 21(4) | 鸟群的分离、对齐与聚合（`engines/fauna/`） |
+| Hart, Nilsson, Raphael 1968 | [A Formal Basis for the Heuristic Determination of Minimum Cost Paths](https://doi.org/10.1109/tssc.1968.300136) | IEEE Trans. Systems Science and Cybernetics 4(2) | A* 寻路（`src/kernel/paths.cpp`） |
+
+**人体关节表中的测量数据**（`src/body/joints/biped.json`）。部分数值由文献数值推导得出。该表还使用了论文以外的参考资料；没有可靠测量值的关节保持未设。
+
+| 作者与年份 | 标题 | 发表于 | 用途 |
+| --- | --- | --- | --- |
+| Ludewig et al. 2009 | [Motion of the Shoulder Complex During Multiplanar Humeral Elevation](https://doi.org/10.2106/jbjs.g.01483) | J Bone Joint Surg Am 91(2) | 肩、锁骨、肩胛的范围与联动 |
+| Mount, Whitmore, Stealey 2003 | Evaluation of Neutral Body Posture on Shuttle Mission STS-57 (SPACEHAB-1) | NASA TM-2003-104805 | 舒适角 |
+| Abdelhafiz et al. 2023 | [Biomimetic Tendon-Based Mechanism for Finger Flexion and Extension in a Soft Hand Exoskeleton](https://doi.org/10.3390/s23042272) | Sensors 23(4) | 手指末两节的联动比例 |
+| Xu et al. 2022 | [The 6 degrees-of-freedom range of motion of the L1–S1 vertebrae in young and middle-aged asymptomatic people](https://doi.org/10.3389/fsurg.2022.1002133) | Front Surg 9 | 腰椎范围 |
+| Pearcy et al. 1984 † | [Three-Dimensional X-ray Analysis of Normal Movement in the Lumbar Spine](https://doi.org/10.1097/00007632-198404000-00013) | Spine 9(3) | 腰椎屈与伸的比例 |
+| Borkowski et al. 2016 | [Challenging the Conventional Standard for Thoracic Spine Range of Motion](https://doi.org/10.2106/jbjs.rvw.o.00048) | JBJS Reviews 4(4) | 胸椎范围 |
+| Moroney et al. 1988 | [Load-displacement properties of lower cervical spine motion segments](https://doi.org/10.1016/0021-9290%2888%2990285-0) | J Biomech 21(9) | 颈椎刚度 |
+| Panjabi, Brand, White 1976 † | [Three-dimensional flexibility and stiffness properties of the human thoracic spine](https://doi.org/10.1016/0021-9290%2876%2990003-8) | J Biomech 9(4) | 胸椎刚度 |
+| Schultz et al. 1979 †; Berkson et al. 1979 † | Mechanical Properties of Human Lumbar Spine Motion Segments, [Part I](https://doi.org/10.1115/1.3426223), [Part II](https://doi.org/10.1115/1.3426225) | J Biomech Eng 101(1) | 腰椎刚度 |
+| Lin, Ju, Huang 2005 ‡ | [Gender and age effects on elbow joint stiffness in healthy subjects](https://doi.org/10.1016/j.apmr.2003.12.027) | Arch Phys Med Rehabil 86(1) | 肘刚度 |
+| Formica et al. 2012 ‡ | [The passive stiffness of the wrist and forearm](https://doi.org/10.1152/jn.01014.2011) | J Neurophysiol 108(4) | 腕刚度 |
+| Kuo, Deshpande 2010 | [Contribution of passive properties of muscle-tendon units to the metacarpophalangeal joint torque of the index finger](https://doi.org/10.1109/biorob.2010.5626918) | IEEE BioRob | 食指根部的被动力矩 |
+| Silder et al. 2007 | [Identification of passive elastic joint moment–angle relationships in the lower extremity](https://doi.org/10.1016/j.jbiomech.2006.12.017) | J Biomech 40(12) | 髋、膝、踝的被动力矩，含两处符号修正 |
+| Leite et al. 2012 | [Relationship between joint passive stiffness and hip lateral rotator concentric torque](https://www.scielo.br/j/rbfis/a/sCSqRpNntJmyhdDTsbmk8GS/?lang=en) | Rev Bras Fisioter 16(5) | 髋旋转刚度 |
+
+† 数值转引自后来的文献，未读原文。‡ 数值取自摘要或检索片段，未读全文。
+
+**动作引擎规划参考的思路。** 仅用于设计，尚未实现，见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+
+| 作者与年份 | 标题 | 发表于 | 用途 |
+| --- | --- | --- | --- |
+| Witkin, Kass 1988 | [Spacetime constraints](https://doi.org/10.1145/378456.378507) | Computer Graphics 22(4) | 以约束加省力目标求解动作 |
+| Mordatch, Todorov, Popović 2012 | [Discovery of complex behaviors through contact-invariant optimization](https://doi.org/10.1145/2185520.2185539) | ACM Trans. Graphics 31(4) | 不依赖动作数据的多接触动作 |
+| Yin, Loken, van de Panne 2007 | [SIMBICON: Simple Biped Locomotion Control](https://doi.org/10.1145/1276377.1276509) | ACM Trans. Graphics 26(3) | 以简单规则保持平衡 |

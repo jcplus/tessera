@@ -160,3 +160,44 @@ examples/          Recipes and an example external engine
 tests/             Test suite
 docs/              Architecture, engine reference, adapters, recipes
 ```
+
+## Papers
+
+**Methods in the code.** Independent implementations of published methods, adapted to this project.
+
+| Work | Title | Published in | Used for |
+| --- | --- | --- | --- |
+| Runions, Lane, Prusinkiewicz 2007 | [Modeling Trees with a Space Colonization Algorithm](https://doi.org/10.2312/NPH/NPH07/063-070) | Eurographics Workshop on Natural Phenomena | Branch skeletons of trees and shrubs (`src/plant/skeleton.cpp`) |
+| Gibson 1998 | [Constrained elastic surface nets: Generating smooth surfaces from binary segmented data](https://doi.org/10.1007/bfb0056277) | LNCS (MICCAI) | Continuous skin of bodies: one vertex per crossed cell (`src/kernel/shape.cpp`) |
+| Magnenat-Thalmann, Laperrière, Thalmann 1988 | [Joint-dependent local deformations for hand animation and object grasping](https://doi.org/10.20380/GI1988.04) | Graphics Interface '88 | Linear blend skinning (`src/kernel/skinning.cpp`) |
+| Reynolds 1987 | [Flocks, herds and schools: A distributed behavioral model](https://doi.org/10.1145/37402.37406) | Computer Graphics 21(4) | Separation, alignment and cohesion of flocks (`engines/fauna/`) |
+| Hart, Nilsson, Raphael 1968 | [A Formal Basis for the Heuristic Determination of Minimum Cost Paths](https://doi.org/10.1109/tssc.1968.300136) | IEEE Trans. Systems Science and Cybernetics 4(2) | A* path search (`src/kernel/paths.cpp`) |
+
+**Measurements in the human joint table** (`src/body/joints/biped.json`). Some entries are derived from the published numbers. The table also draws on references that are not papers, and joints without a reliable measurement stay unset.
+
+| Work | Title | Published in | Used for |
+| --- | --- | --- | --- |
+| Ludewig et al. 2009 | [Motion of the Shoulder Complex During Multiplanar Humeral Elevation](https://doi.org/10.2106/jbjs.g.01483) | J Bone Joint Surg Am 91(2) | Shoulder, clavicle and scapula: ranges and shared motion |
+| Mount, Whitmore, Stealey 2003 | Evaluation of Neutral Body Posture on Shuttle Mission STS-57 (SPACEHAB-1) | NASA TM-2003-104805 | Comfort angles |
+| Abdelhafiz et al. 2023 | [Biomimetic Tendon-Based Mechanism for Finger Flexion and Extension in a Soft Hand Exoskeleton](https://doi.org/10.3390/s23042272) | Sensors 23(4) | Coupling of the last two finger joints |
+| Xu et al. 2022 | [The 6 degrees-of-freedom range of motion of the L1–S1 vertebrae in young and middle-aged asymptomatic people](https://doi.org/10.3389/fsurg.2022.1002133) | Front Surg 9 | Lumbar ranges |
+| Pearcy et al. 1984 † | [Three-Dimensional X-ray Analysis of Normal Movement in the Lumbar Spine](https://doi.org/10.1097/00007632-198404000-00013) | Spine 9(3) | Split between lumbar flexion and extension |
+| Borkowski et al. 2016 | [Challenging the Conventional Standard for Thoracic Spine Range of Motion](https://doi.org/10.2106/jbjs.rvw.o.00048) | JBJS Reviews 4(4) | Thoracic ranges |
+| Moroney et al. 1988 | [Load-displacement properties of lower cervical spine motion segments](https://doi.org/10.1016/0021-9290%2888%2990285-0) | J Biomech 21(9) | Cervical stiffness |
+| Panjabi, Brand, White 1976 † | [Three-dimensional flexibility and stiffness properties of the human thoracic spine](https://doi.org/10.1016/0021-9290%2876%2990003-8) | J Biomech 9(4) | Thoracic stiffness |
+| Schultz et al. 1979 †; Berkson et al. 1979 † | Mechanical Properties of Human Lumbar Spine Motion Segments, [Part I](https://doi.org/10.1115/1.3426223), [Part II](https://doi.org/10.1115/1.3426225) | J Biomech Eng 101(1) | Lumbar stiffness |
+| Lin, Ju, Huang 2005 ‡ | [Gender and age effects on elbow joint stiffness in healthy subjects](https://doi.org/10.1016/j.apmr.2003.12.027) | Arch Phys Med Rehabil 86(1) | Elbow stiffness |
+| Formica et al. 2012 ‡ | [The passive stiffness of the wrist and forearm](https://doi.org/10.1152/jn.01014.2011) | J Neurophysiol 108(4) | Wrist stiffness |
+| Kuo, Deshpande 2010 | [Contribution of passive properties of muscle-tendon units to the metacarpophalangeal joint torque of the index finger](https://doi.org/10.1109/biorob.2010.5626918) | IEEE BioRob | Passive torque at the base of the index finger |
+| Silder et al. 2007 | [Identification of passive elastic joint moment–angle relationships in the lower extremity](https://doi.org/10.1016/j.jbiomech.2006.12.017) | J Biomech 40(12) | Passive torque of hip, knee and ankle, with two sign corrections |
+| Leite et al. 2012 | [Relationship between joint passive stiffness and hip lateral rotator concentric torque](https://www.scielo.br/j/rbfis/a/sCSqRpNntJmyhdDTsbmk8GS/?lang=en) | Rev Bras Fisioter 16(5) | Hip rotation stiffness |
+
+† Taken from a later work that quotes it; the original was not read. ‡ Taken from the abstract or a search excerpt; the full text was not read.
+
+**Ideas behind the planned motion engine.** Design only, not implemented yet; see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+| Work | Title | Published in | Used for |
+| --- | --- | --- | --- |
+| Witkin, Kass 1988 | [Spacetime constraints](https://doi.org/10.1145/378456.378507) | Computer Graphics 22(4) | Motion as constraints plus least effort |
+| Mordatch, Todorov, Popović 2012 | [Discovery of complex behaviors through contact-invariant optimization](https://doi.org/10.1145/2185520.2185539) | ACM Trans. Graphics 31(4) | Multi-contact motion without motion data |
+| Yin, Loken, van de Panne 2007 | [SIMBICON: Simple Biped Locomotion Control](https://doi.org/10.1145/1276377.1276509) | ACM Trans. Graphics 26(3) | Balance by simple rules |
