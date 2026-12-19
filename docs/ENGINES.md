@@ -228,20 +228,23 @@ Roads and buildings: whole places laid out by the planet's population and climat
 
 ## stone
 
-Loose stones: boulders, scree below steep faces and rounded stones in streams, each resting on the ground or on others.
+Loose stones: boulders, scree below steep faces and rounded stones in streams, each resting on the ground or on others; cliffs of bedded and jointed rock.
 
-- 读取：`terrain.height`, `terrain.drainage`, `hydro.depth`, `settlement.sites`, `settlement.roads`, `weather.snow`
-- 写入：`stone.instances`
+- 读取：`terrain.height`, `terrain.drainage`, `hydro.depth`, `settlement.sites`, `settlement.roads`, `settlement.edge`, `weather.snow`, `everything that colours the ground (display only)`
+- 写入：`stone.instances`, `stone.face`, `terrain.height (cliffs and outcrops)`
 - 自带 present（渲染数据包）：是
 
 | 操作 | 说明 | 参数 |
 | --- | --- | --- |
-| `stone.reset` | Remove all stones. | — |
+| `stone.reset` | Remove all stones and bare rock. The ground keeps its height. | — |
+| `stone.cliff` | Raise the ground on one side of a line into a rock face. It runs out towards both ends and slopes away behind. | `path`: [[x,z],...]<br>`height`: metres, 1..24, default 6<br>`side`: high side seen along the path, left\|right, default left<br>`back`: metres over which the ground behind slopes away, default 4 x height<br>`seed`: variation<br>`rock`: granite\|sandstone\|limestone, default granite<br>`relief`: metres the rock departs from the ground, 0.1..0.9, default by height |
+| `stone.outcrop` | Raise an area into a block of rock with faces all around. | `path`: closed [[x,z],...]<br>`circle`: or {x,z,r}<br>`height`: metres, 1..24, default 4<br>`seed`: variation<br>`rock`: granite\|sandstone\|limestone, default granite<br>`relief`: metres the rock departs from the ground, 0.1..0.9, default by height |
+| `stone.expose` | Lay bare the rock of ground that is already steep. | `path`: closed [[x,z],...]<br>`circle`: or {x,z,r}; default the whole map<br>`steep`: rise per metre from which rock shows, 0.5..5, default 1<br>`rock`: granite\|sandstone\|limestone, default granite<br>`relief`: metres the rock departs from the ground, 0.1..0.9, default by height |
 | `stone.place` | Lay stones at given points, one after another; later ones can lie on earlier ones. | `points`: [[x,z],...]<br>`yaw`: degrees, optional<br>`form`: boulder\|block\|slab\|shard\|pebble, default a mix<br>`rock`: granite\|sandstone\|limestone, default granite<br>`size`: metres or [least, most], 0.05..8<br>`wear`: 0..1, how far water has rounded them<br>`seed`: variation |
 | `stone.scatter` | Strew an area with stones that keep clear of each other, roads, buildings and deep water. | `path`: closed [[x,z],...]<br>`circle`: or {x,z,r}<br>`radius`: band along path instead of a closed area<br>`count`: default by area<br>`form`: boulder\|block\|slab\|shard\|pebble, default a mix<br>`rock`: granite\|sandstone\|limestone, default granite<br>`size`: metres or [least, most], 0.05..8<br>`wear`: 0..1, how far water has rounded them<br>`seed`: variation |
 | `stone.talus` | Let stones go over an area, usually a steep face. They roll down until the slope no longer carries them and pile up. | `path`: closed [[x,z],...]<br>`circle`: or {x,z,r}<br>`radius`: band along path, e.g. the foot of a cliff<br>`count`: default 120<br>`friction`: slope that just carries a stone, 0.2..1.5, default 0.65<br>`form`: boulder\|block\|slab\|shard\|pebble, default a mix<br>`rock`: granite\|sandstone\|limestone, default granite<br>`size`: metres or [least, most], 0.05..8<br>`wear`: 0..1, how far water has rounded them<br>`seed`: variation |
-| `stone.natural` | Stones where nature leaves them: scree below steep ground, rounded stones along streams sized by what the water can move, boulders in the open. | `path`: closed [[x,z],...]<br>`circle`: or {x,z,r}; default the whole map<br>`amount`: 0..5, default 1<br>`friction`: as for talus<br>`rock`: as for scatter<br>`seed`: variation |
-| `stone.erase` | Remove stones in an area. | `circle`: {x,z,r}<br>`path`: area |
+| `stone.natural` | Stones where nature leaves them: scree below steep ground, rounded stones along streams sized by what the water can move, boulders in the open, bare rock on the steepest slopes. | `path`: closed [[x,z],...]<br>`circle`: or {x,z,r}; default the whole map<br>`amount`: 0..5, default 1<br>`friction`: as for talus<br>`rock`: as for scatter<br>`seed`: variation |
+| `stone.erase` | Remove stones and bare rock in an area. The ground keeps its height. | `circle`: {x,z,r}<br>`path`: area |
 | `stone.list` | How stones lie: position, lean, top and bottom, what carries them. | `circle`: {x,z,r}, optional<br>`limit`: default 200 |
 | `stone.look` | Read or change how a form of stone is made. Returns every form and the archetype catalogue. | `form`: form to change, optional<br>`stone`: {archetype, params, colors}<br>`reset`: bool: back to the default |
 | `stone.stats` | Counts per form. | — |
@@ -250,7 +253,7 @@ Loose stones: boulders, scree below steep faces and rounded stones in streams, e
 
 Height field and surface cover: brushes, regions, routes, generation and import.
 
-- 读取：`weather.snow (display only)`, `settlement.edge (display only)`, `settlement.spill (display only)`, `sand.depth (display only)`, `sand.moisture (display only)`
+- 读取：`weather.snow (display only)`, `settlement.edge (display only)`, `settlement.spill (display only)`, `sand.depth (display only)`, `sand.moisture (display only)`, `stone.face (display only)`
 - 写入：`terrain.height`, `terrain.cover`, `terrain.drainage`, `terrain.inflow`
 - 自带 present（渲染数据包）：是
 

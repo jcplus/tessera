@@ -43,9 +43,20 @@ struct Surface {
 // `cell` is the sampling step, `blend` the smooth-union radius (metres).
 Surface surface_nets(const std::vector<Segment>& parts, double cell, double blend);
 
-// Simplifies a closed surface to at most `triangles`, spending them where it
-// bends. It stays closed and keeps its faces' directions, so it can end with
-// a few more than asked for.
-void reduce(Surface& s, size_t triangles);
+// Simplifies a surface to at most `triangles`, spending them where it bends.
+// It keeps its topology and its faces' directions, so it can end with a few
+// more than asked for. An open surface says which vertices lie on its border
+// in `border`: kPinned ones stay, kSliding ones lie on a straight line between
+// others and may go. Afterwards `border` describes the vertices left.
+enum : uint8_t { kInside = 0, kSliding = 1, kPinned = 2 };
+void reduce(Surface& s, size_t triangles, std::vector<uint8_t>* border = nullptr);
+
+// Normals that stay sharp where faces meet at more than the angle whose
+// cosine is `crease`. Vertices there are split: `source` names the original.
+struct Shaded {
+  std::vector<uint32_t> source, tris;
+  std::vector<V3> normals;
+};
+Shaded shade(const Surface& s, double crease);
 
 }  // namespace tessera

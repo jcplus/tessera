@@ -22,7 +22,7 @@ Kernel：Json、Channel、Record、Mesh/Instance/Scene、Skin/Clip、MeshBuilder
 
 ## 数据模型
 
-- **通道（channel）**：边长 `n` 的方格浮点网格，每格 1 米，行优先。命名为 `<engine>.<name>`，例如 `terrain.height`、`terrain.cover`（RGBA）、`hydro.depth`、`navigation.blocked`。宿主可用 `ts_channel` 零拷贝读写。
+- **通道（channel）**：边长 `n` 的方格浮点网格，每格 1 米，行优先。命名为 `<engine>.<name>`，例如 `terrain.height`、`terrain.cover`（RGBA）、`hydro.depth`、`stone.face`、`navigation.blocked`。宿主可用 `ts_channel` 零拷贝读写。
 - **记录（record）**：JSON 列表，例如 `flora.instances`、`settlement.sites`、`hydro.ports`。
 - **渲染数据包（Scene）**：网格（位置、法线、线性颜色、索引）加实例（位置、偏航、缩放、色调）。Y 轴向上、右手系、米。带骨骼的网格另有 `Skin`：关节（父子与静止偏移）、每顶点 4 个关节与权重、循环动作（每帧每关节一个四元数，加根偏移）；实例给出动作与时间，渲染按实例做 CPU 蒙皮，glTF 导出骨骼、蒙皮与动画。
 

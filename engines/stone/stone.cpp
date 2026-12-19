@@ -1,11 +1,14 @@
 // Stone engine: loose stones lying on the ground. Scree falls from steep
 // faces and stops where the slope no longer carries it, streams sort and
 // round what they move, boulders stand about in the open. Every stone rests
-// on the ground or on others.
+// on the ground or on others. Cliffs and other steep ground are bare rock
+// with beds, cracks and overhangs, drawn in place of the height field there.
 // Reads terrain.height, terrain.drainage, hydro.depth, settlement.sites,
 // settlement.roads and weather.snow.
 // Writes record stone.instances: [[form, x, z, size, yaw, rock, wear,
-// variant, stands], ...] in the order they were laid.
+// variant, stands], ...] in the order they were laid; channel stone.face
+// (metres the rock departs from the ground, kind of rock); terrain.height
+// where cliffs are raised.
 #include "stone.hpp"
 
 #include <algorithm>
@@ -73,24 +76,29 @@ class StoneEngine : public Engine {
     Json d = Json::object();
     d["name"] = "stone";
     d["version"] = kVersion;
-    d["summary"] = "Loose stones: boulders, scree below steep faces and rounded stones in streams, each resting on the ground or on others.";
-    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.drainage", "hydro.depth", "settlement.sites", "settlement.roads", "weather.snow"});
-    d["writes"] = Json::list(std::vector<std::string>{"stone.instances"});
+    d["summary"] = "Loose stones: boulders, scree below steep faces and rounded stones in streams, each resting on the ground or on others; cliffs of bedded and jointed rock.";
+    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.drainage", "hydro.depth", "settlement.sites", "settlement.roads", "settlement.edge", "weather.snow", "everything that colours the ground (display only)"});
+    d["writes"] = Json::list(std::vector<std::string>{"stone.instances", "stone.face", "terrain.height (cliffs and outcrops)"});
     d["presents"] = true;
     d["forms"] = Json::list(std::vector<std::string>(std::begin(kForms), std::end(kForms)));
     d["rocks"] = Json::list(std::vector<std::string>(std::begin(kRocks), std::end(kRocks)));
     const std::string common = R"("rock":"granite|sandstone|limestone, default granite","size":"metres or [least, most], 0.05..8","wear":"0..1, how far water has rounded them","seed":"variation")";
     const std::string form = R"("form":"boulder|block|slab|shard|pebble, default a mix",)";
     Json& o = d["ops"];
-    o["reset"] = op_spec("Remove all stones.", Json());
+    o["reset"] = op_spec("Remove all stones and bare rock. The ground keeps its height.", Json());
+    const std::string face = R"("rock":"granite|sandstone|limestone, default granite","relief":"metres the rock departs from the ground, 0.1..0.9, default by height")";
+    o["cliff"] = op_spec("Raise the ground on one side of a line into a rock face. It runs out towards both ends and slopes away behind.",
+                         Json::parse(R"({"path":"[[x,z],...]","height":"metres, 1..24, default 6","side":"high side seen along the path, left|right, default left","back":"metres over which the ground behind slopes away, default 4 x height","seed":"variation",)" + face + "}"));
+    o["outcrop"] = op_spec("Raise an area into a block of rock with faces all around.", Json::parse(R"({"path":"closed [[x,z],...]","circle":"or {x,z,r}","height":"metres, 1..24, default 4","seed":"variation",)" + face + "}"));
+    o["expose"] = op_spec("Lay bare the rock of ground that is already steep.", Json::parse(R"({"path":"closed [[x,z],...]","circle":"or {x,z,r}; default the whole map","steep":"rise per metre from which rock shows, 0.5..5, default 1",)" + face + "}"));
     o["place"] = op_spec("Lay stones at given points, one after another; later ones can lie on earlier ones.", Json::parse(R"({"points":"[[x,z],...]","yaw":"degrees, optional",)" + form + common + "}"));
     o["scatter"] = op_spec("Strew an area with stones that keep clear of each other, roads, buildings and deep water.",
                            Json::parse(R"({"path":"closed [[x,z],...]","circle":"or {x,z,r}","radius":"band along path instead of a closed area","count":"default by area",)" + form + common + "}"));
     o["talus"] = op_spec("Let stones go over an area, usually a steep face. They roll down until the slope no longer carries them and pile up.",
                          Json::parse(R"({"path":"closed [[x,z],...]","circle":"or {x,z,r}","radius":"band along path, e.g. the foot of a cliff","count":"default 120","friction":"slope that just carries a stone, 0.2..1.5, default 0.65",)" + form + common + "}"));
-    o["natural"] = op_spec("Stones where nature leaves them: scree below steep ground, rounded stones along streams sized by what the water can move, boulders in the open.",
+    o["natural"] = op_spec("Stones where nature leaves them: scree below steep ground, rounded stones along streams sized by what the water can move, boulders in the open, bare rock on the steepest slopes.",
                            Json::parse(R"({"path":"closed [[x,z],...]","circle":"or {x,z,r}; default the whole map","amount":"0..5, default 1","friction":"as for talus","rock":"as for scatter","seed":"variation"})"));
-    o["erase"] = op_spec("Remove stones in an area.", Json::parse(R"({"circle":"{x,z,r}","path":"area"})"));
+    o["erase"] = op_spec("Remove stones and bare rock in an area. The ground keeps its height.", Json::parse(R"({"circle":"{x,z,r}","path":"area"})"));
     o["list"] = op_spec("How stones lie: position, lean, top and bottom, what carries them.", Json::parse(R"({"circle":"{x,z,r}, optional","limit":"default 200"})"));
     o["look"] = op_spec("Read or change how a form of stone is made. Returns every form and the archetype catalogue.",
                         Json::parse(R"J({"form":"form to change, optional","stone":"{archetype, params, colors}","reset":"bool: back to the default"})J"));
@@ -102,10 +110,12 @@ class StoneEngine : public Engine {
     ctx.ensure_size();
     if (op == "reset") {
       write(ctx, {});
+      ctx.channels.erase("stone.face"), ctx.touch("stone.face");
       return stats(ctx);
     }
     if (op == "stats") return stats(ctx);
     if (op == "look") return look(a);
+    if (op == "cliff" || op == "outcrop" || op == "expose") return cliff(ctx, op, a);
     std::vector<Stone> stones = read(ctx);
     if (op == "list") return list(ctx, stones, a);
     if (op == "erase") {
@@ -114,6 +124,11 @@ class StoneEngine : public Engine {
       const size_t before = stones.size();
       stones.erase(std::remove_if(stones.begin(), stones.end(), [&](const Stone& s) { return chosen[size_t(ctx.index(s.x, s.z))] != 0; }), stones.end());
       write(ctx, stones);
+      if (Channel* face = ctx.find("stone.face")) {
+        for (size_t k = 0; k < chosen.size(); ++k)
+          if (chosen[k]) face->data[k * 2] = 0;
+        ctx.touch("stone.face");
+      }
       Json r = stats(ctx);
       r["changed"] = int(before - stones.size());
       return r;
@@ -154,6 +169,10 @@ class StoneEngine : public Engine {
   }
 
   void present(Context& ctx, Scene& scene) override {
+    if (ctx.find("stone.face") && ctx.find("terrain.height")) {
+      const Mesh& face = faces_.mesh(ctx);
+      if (!face.indices.empty()) scene.add(face);
+    }
     const std::vector<Stone> stones = read(ctx);
     if (stones.empty()) return;
     Bed bed(ctx, looks_);
@@ -202,6 +221,7 @@ class StoneEngine : public Engine {
   }
 
  private:
+  Faces faces_;
   std::vector<Design> looks_ = [] {
     std::vector<Design> v;
     for (const char* f : kForms) v.push_back(rock::preset(f));
@@ -280,6 +300,54 @@ class StoneEngine : public Engine {
     return s;
   }
 
+  Json cliff(Context& ctx, const std::string& op, const Json& a) {
+    const int n = ctx.n;
+    const int rock = a.has("rock") ? index_of(kRocks, a.text("rock", ""), "rock") : 0;
+    const double height = in_range(a, "height", op == "outcrop" ? 4 : 6, 1, 24);
+    const double relief = in_range(a, "relief", clamp(.22 + height * .06, .2, .75), .1, .9);
+    const double steep = in_range(a, "steep", 1, .5, 5);
+    const uint32_t seed = uint32_t(a.num("seed", ctx.seed));
+    std::vector<uint8_t> where(size_t(n) * n, 0);
+    double highest = 0;
+    if (op == "expose") {
+      const bool part = a.has("circle") || a.has("path");
+      if (!part) std::fill(where.begin(), where.end(), uint8_t(1));
+      else
+        for (const Area& c : read_area(n, a, 4)) where[size_t(c.k)] = 1;
+    } else {
+      std::vector<float> rise;
+      if (op == "cliff") {
+        const std::string side = a.text("side", "left");
+        if (side != "left" && side != "right") throw Error("side must be left or right");
+        const std::vector<Vec2> path = read_path(a.get("path"));
+        if (path.size() < 2) throw Error("a cliff needs a path of at least two points");
+        rise = step_up(n, path, height, in_range(a, "back", height * 4, 2, 200), side == "left", seed);
+      } else rise = step_around(n, read_area(n, a, 4), height, seed);
+      std::vector<Stone> none;
+      const Work w(ctx, looks_, none);
+      int raised = 0;
+      for (size_t k = 0; k < rise.size(); ++k)
+        if (rise[k] > .01f) {
+          ++raised;
+          if (w.taken[k]) throw Error("a road or building stands in the way");
+        }
+      if (!raised) throw Error("the area is too small or off the map");
+      std::vector<float>& h = ctx.channel("terrain.height").data;
+      for (size_t k = 0; k < rise.size(); ++k) h[k] += rise[k], highest = std::max(highest, double(rise[k]));
+      for (int z = 0; z < n; ++z)
+        for (int x = 0; x < n; ++x)
+          for (int j = -1; j <= 1; ++j)
+            for (int i = -1; i <= 1; ++i)
+              if (x + i >= 0 && z + j >= 0 && x + i < n && z + j < n && rise[size_t(z + j) * n + x + i] > .01f) where[size_t(z) * n + x] = 1;
+      ctx.touch("terrain.height");
+    }
+    const int cells = bare(ctx, where, steep, relief, rock);
+    if (!cells) ctx.notes.push_back("no ground steep enough to show rock");
+    Json r = Json::object();
+    r["rock_cells"] = cells, r["raised"] = highest;
+    return r;
+  }
+
   static void scatter(Work& w, const std::vector<Area>& cells, const Options& o) {
     if (cells.empty()) return;
     Rng r(o.seed);
@@ -313,6 +381,9 @@ class StoneEngine : public Engine {
     auto slope = [&](int x, int z) {
       return std::hypot(ctx.height(std::min(n - 1, x + 1), z) - ctx.height(std::max(0, x - 1), z), ctx.height(x, std::min(n - 1, z + 1)) - ctx.height(x, std::max(0, z - 1))) / 2;
     };
+    std::vector<uint8_t> where(size_t(n) * n, 0);
+    for (const Area& c : cells) where[size_t(c.k)] = 1;
+    if (o.amount > 0) bare(ctx, where, .85, .5, o.rock);
     // Boulders that came long ago, in loose groups.
     for (const Area& c : cells) {
       Rng r = stream(c, 1);

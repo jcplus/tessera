@@ -8,21 +8,11 @@
 #include <mutex>
 #include <vector>
 
+#include "kinds.hpp"
 #include "tessera/kernel/shape.hpp"
 
 namespace tessera::rock {
 namespace {
-
-// How a kind of rock parts and weathers.
-struct Kind {
-  const char* id;
-  uint32_t color;
-  double round;    // how readily edges turn round
-  double bedding;  // depth of the soft beds between hard ones
-  double pits;     // hollows dissolved out of the surface
-  double grain;    // speckle
-};
-const Kind kKinds[] = {{"granite", 0x8d8a84, .14, 0, 0, .10}, {"sandstone", 0xa98a68, .04, .06, 0, .05}, {"limestone", 0xb0aa99, .06, .025, .10, .04}};
 
 const Kind& kind_of(const Design& d) {
   for (const Kind& k : kKinds)
@@ -30,11 +20,6 @@ const Kind& kind_of(const Design& d) {
   return kKinds[0];
 }
 
-double fbm(V3 p, int octaves) {  // about -0.5..0.5
-  double sum = 0, gain = .6;
-  for (int i = 0; i < octaves; ++i) sum += gain * (noise3(p) - .5), p = p * 2.03 + V3{7.1, 3.7, 5.3}, gain *= .5;
-  return sum;
-}
 // Greater of two, with the corner between them rounded over k.
 double smax(double a, double b, double k) {
   double h = std::max(0.0, k - std::fabs(a - b));
@@ -212,16 +197,8 @@ Mesh build(const Design& d, double wear, uint32_t variant, int triangles, const 
   for (V3& v : s.verts) v = scaled(v);
   reduce(s, size_t(triangles));
 
-  // Faces that meet at a sharp edge keep their own normals there.
-  const double crease = std::cos((32 + 70 * wear) * M_PI / 180);
-  const size_t count = s.tris.size() / 3;
-  std::vector<V3> normal(count);
-  std::vector<std::vector<uint32_t>> around(s.verts.size());
-  for (size_t f = 0; f < count; ++f) {
-    const uint32_t* t = &s.tris[f * 3];
-    normal[f] = cross(s.verts[t[1]] - s.verts[t[0]], s.verts[t[2]] - s.verts[t[0]]);
-    for (int i = 0; i < 3; ++i) around[t[i]].push_back(uint32_t(f));
-  }
+  // Edges of fresh stones are sharp; worn ones are shaded round.
+  const Shaded look = shade(s, std::cos((32 + 70 * wear) * M_PI / 180));
   double base[3];
   MeshBuilder::rgb(cut.kind().color, 1, base);
   double tint[3];
@@ -229,23 +206,14 @@ Mesh build(const Design& d, double wear, uint32_t variant, int triangles, const 
   for (int i = 0; i < 3; ++i) base[i] *= tint[i];
   Mesh m;
   m.name = name;
-  std::map<std::array<int, 4>, uint32_t> made;
-  for (size_t f = 0; f < count; ++f)
-    for (int i = 0; i < 3; ++i) {
-      const uint32_t v = s.tris[f * 3 + size_t(i)];
-      V3 sum;
-      for (uint32_t g : around[v])
-        if (dot(normal[f], normal[g]) >= crease * len(normal[f]) * len(normal[g])) sum = sum + normal[g];
-      sum = unit(sum);
-      auto [it, fresh] = made.emplace(std::array<int, 4>{int(v), int(std::lround(sum.x * 500)), int(std::lround(sum.y * 500)), int(std::lround(sum.z * 500))}, uint32_t(m.positions.size() / 3));
-      m.indices.push_back(it->second);
-      if (!fresh) continue;
-      const V3 p = s.verts[v];
-      const double shade = cut.shade({p.x * 2 / size.x, p.y * 2 / size.y, p.z * 2 / size.z});
-      m.positions.insert(m.positions.end(), {float(p.x), float(p.y), float(p.z)});
-      m.normals.insert(m.normals.end(), {float(sum.x), float(sum.y), float(sum.z)});
-      for (double c : base) m.colors.push_back(float(std::pow(clamp(c * shade, 0, 1), 2.2)));
-    }
+  m.indices = look.tris;
+  for (size_t i = 0; i < look.source.size(); ++i) {
+    const V3 p = s.verts[look.source[i]], q = look.normals[i];
+    const double light = cut.shade({p.x * 2 / size.x, p.y * 2 / size.y, p.z * 2 / size.z});
+    m.positions.insert(m.positions.end(), {float(p.x), float(p.y), float(p.z)});
+    m.normals.insert(m.normals.end(), {float(q.x), float(q.y), float(q.z)});
+    for (double c : base) m.colors.push_back(float(std::pow(clamp(c * light, 0, 1), 2.2)));
+  }
   return m;
 }
 

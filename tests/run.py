@@ -2360,6 +2360,104 @@ def stone_looks_survive_saving():
             assert look["params"]["height"] == .4 and look["colors"]["tint"] == "#ffccaa", look
 
 
+def open_edges(meshes, n):
+    """Triangle sides inside the map that no other triangle closes."""
+    seen = {}
+    for points, tris in meshes:
+        at = [tuple(round(c, 3) + 0. for c in points[i:i + 3]) for i in range(0, len(points), 3)]
+        for i in range(0, len(tris), 3):
+            t = [at[k] for k in tris[i:i + 3]]
+            for a, b in ((0, 1), (1, 2), (2, 0)):
+                seen[t[a], t[b]] = seen.get((t[a], t[b]), 0) + 1
+    rim = lambda a, b: any(a[i] == b[i] and a[i] in (0, n - 1) for i in (0, 2))
+    return [(a, b) for (a, b), c in seen.items() if seen.get((b, a), 0) != c and not rim(a, b)]
+
+
+@test
+def rock_faces_close_with_the_ground():
+    n = 65
+    for rock in ("granite", "sandstone", "limestone"):
+        with Tessera(size=n) as w:
+            w.call("terrain.reset")
+            w.call("stone.cliff", path=[[6, 34], [26, 28], [40, 33], [58, 27]], height=8, rock=rock)
+            w.call("stone.outcrop", circle={"x": 46, "z": 50, "r": 6}, height=4, rock=rock)
+            m = glb_meshes(w)
+            face = m["stone.face"]
+            assert not open_edges([m["terrain"], face], n), rock
+            # Rock hangs over in places, which a height field cannot do.
+            over = 0
+            for i in range(0, len(face[1]), 3):
+                a, b, c = (face[0][k * 3:k * 3 + 3] for k in face[1][i:i + 3])
+                over += (b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2]) < -.005
+            assert over > 60, (rock, over)
+            assert len(face[1]) // 3 < 16000, len(face[1])
+            # Ground is not drawn a second time under the rock.
+            relief, _ = w.channel("stone.face")
+            rocky = lambda x, z: any(relief[((z + j) * n + x + i) * 2] > 0 for i in (0, 1) for j in (0, 1))
+            for i in range(0, len(m["terrain"][1]), 3):
+                t = [m["terrain"][0][k * 3:k * 3 + 3] for k in m["terrain"][1][i:i + 3]]
+                x, z = (sum(p[k] for p in t) / 3 for k in (0, 2))
+                assert not rocky(int(x), int(z)), (x, z)
+
+
+@test
+def cliffs_raise_one_side_and_bar_the_way():
+    n = 65
+    for side, high, low in (("left", 24, 40), ("right", 40, 24)):
+        with Tessera(size=n) as w:
+            w.call("terrain.reset")
+            r = w.call("stone.cliff", path=[[8, 32], [56, 32]], height=8, side=side, back=20)
+            assert 7 < r["raised"] <= 8 and r["rock_cells"] > 40, r
+            up, down = w.call("terrain.sample", points=[[32, 32 + (high - 32) / 2], [32, low]])["heights"]
+            assert up > 5 and abs(down) < 1e-6, (up, down)
+            ends = w.call("terrain.sample", points=[[7, high], [58, high]])["heights"]
+            assert max(ends) < 1.2, ends
+            path = w.call("navigation.path", **{"from": [32, low], "to": [32, 32 + (high - 32) // 3]})
+            assert not path["found"] or path["length"] > 30, path["length"]
+            state = w.call("save")
+            before = glb_meshes(w)["stone.face"]
+            with Tessera(size=n) as v:
+                v.call("load", data=state)
+                after = glb_meshes(v)["stone.face"]
+                assert after == before
+            w.call("stone.erase", circle={"x": 32, "z": 32, "r": 60})
+            m = glb_meshes(w)
+            assert "stone.face" not in m and not open_edges([m["terrain"]], n)
+    with Tessera(size=n) as w:
+        w.call("terrain.reset")
+        w.call("settlement.road", path=[[4, 20], [60, 20]], width=6)
+        w.call("stone.stats")  # loads the engine
+        before = w.call("save")
+        for op, args in [("cliff", {"path": [[30, 4], [30, 60]]}), ("cliff", {"path": [[3, 3]]}), ("cliff", {"path": [[3, 50], [60, 50]], "side": "up"}),
+                         ("cliff", {"path": [[3, 50], [60, 50]], "height": 90}), ("outcrop", {"circle": {"x": 30, "z": 50, "r": 6}, "rock": "mud"}),
+                         ("expose", {"steep": 0})]:
+            try:
+                w.call("stone." + op, **args)
+                assert False, (op, args)
+            except TesseraError:
+                assert w.call("save") == before, op
+
+
+@test
+def natural_rock_shows_on_steep_slopes():
+    with Tessera(size=129) as w:
+        w.call("terrain.generate", preset="mountains", seed=5)
+        w.call("stone.natural")
+        h, _ = w.channel("terrain.height")
+        relief, _ = w.channel("stone.face")
+        n, bare = 129, 0
+        for z in range(1, n - 1):
+            for x in range(1, n - 1):
+                k = z * n + x
+                slope = math.hypot(h[k + 1] - h[k - 1], h[k + n] - h[k - n]) / 2
+                if relief[k * 2] > 0:
+                    assert slope > .85, slope
+                    bare += 1
+        assert bare > 100, bare
+        m = glb_meshes(w)
+        assert not open_edges([m["terrain"], m["stone.face"]], n)
+
+
 @test
 def external_engine():
     with Tessera(size=65) as w:

@@ -1,7 +1,8 @@
-// Loose stones on the ground.
+// Loose stones on the ground and bare rock in it.
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -73,5 +74,26 @@ struct Roll {
   double x, z, path, yaw;  // path: metres travelled; yaw: last heading
 };
 Roll roll(const Context& ctx, double x, double z, double size, double friction, Rng& random);
+
+// Metres to raise the ground by: up to `height` along one side of a line, with
+// a face 1.5 metres wide, running out over `back` metres behind it.
+std::vector<float> step_up(int n, const std::vector<Vec2>& path, double height, double back, bool left, uint32_t seed);
+// The same for a whole area, with a face all around.
+std::vector<float> step_around(int n, const std::vector<Area>& cells, double height, uint32_t seed);
+// Marks ground steeper than `steep` (rise per metre) as bare rock in
+// stone.face; returns the grid points marked.
+int bare(Context& ctx, const std::vector<uint8_t>& where, double steep, double relief, int rock);
+
+// The mesh of all rock faces, kept until the ground or the rock changes.
+class Faces {
+ public:
+  const Mesh& mesh(const Context& ctx);
+
+ private:
+  uint64_t key_ = 0;
+  Surface surface_;
+  Shaded shaded_;
+  Mesh mesh_;
+};
 
 }  // namespace tessera::stone
