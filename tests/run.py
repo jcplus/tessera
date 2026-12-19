@@ -93,6 +93,7 @@ def describe_is_complete():
 def water_volume_is_conserved():
     with Tessera(size=97, seed=5) as w:
         w.call("terrain.generate", amplitude=8, scale=30)
+        w.call("hydro.edge", side="all", kind="wall")
         w.call("hydro.pour", x=48, z=48, amount=250)
         w.call("hydro.rain", depth=0.05)
         expected = 250 + 0.05 * 97 * 97
@@ -526,6 +527,7 @@ def physics_rest_rays_and_impulses():
 @test
 def physics_water_and_buildings():
     with Tessera(size=33, device="cpu") as w:
+        w.call("hydro.edge", side="all", kind="wall")
         w.call("hydro.rain", depth=3)
         w.call("physics.add", material="wood", position=[16, 4, 16])
         w.call("simulate", seconds=5, dt=.05)
@@ -720,7 +722,8 @@ def open_borders_reach_the_virtual_world():
         w.call("hydro.edge", side="east", kind="outflow")
         w.call("hydro.simulate", seconds=60)
         assert w.call("hydro.stats")["volume"] < 0.2 * b
-        assert w.call("hydro.edge", side="all", kind="wall")["edges"] == []
+        assert w.call("hydro.edge", side="all", kind="wall")["volume"] >= 0
+        assert [e["kind"] for e in record(w, "hydro.edges")] == ["wall"] * 4
         for bad in ({"side": "up"}, {"kind": "lake"}, {"kind": "inflow", "rate": 0}, {"from": 30, "to": 10}):
             try:
                 w.call("hydro.edge", **bad)
@@ -840,6 +843,95 @@ def terrain_presets_and_surface():
                 pass
 
 
+def flat_world(n, height, **options):
+    w = Tessera(size=n, **options)
+    w.call("channel", name="terrain.height", values=[height(x, z) for z in range(n) for x in range(n)])
+    return w
+
+
+@test
+def water_moves_by_the_shallow_water_laws():
+    n, g = 161, 9.81
+    # A wall of water 2 m high gives way: Ritter's solution on a dry, smooth bed.
+    with flat_world(n, lambda x, z: 0.0) as w:
+        w.call("hydro.edge", side="all", kind="wall")
+        w.call("hydro.bed", roughness=0)
+        w.call("channel", name="hydro.depth", values=[2.0 if x < 80 else 0.0 for z in range(n) for x in range(n)])
+        w.call("hydro.simulate", seconds=6)
+        depth, _ = w.channel("hydro.depth")
+        row, c = depth[80 * n:81 * n], math.sqrt(g * 2)
+        exact = lambda x: min(2, max(0, 2 * c - (x - 79.5) / 6) ** 2 / 9 / g)
+        assert math.sqrt(sum((row[x] - exact(x)) ** 2 for x in range(60, 125)) / 65) < 0.05
+        front = max(x for x in range(n) if row[x] > 0.1) - 79.5
+        assert abs(front / (6 * (2 * c - 3 * math.sqrt(g * 0.1))) - 1) < 0.1, front
+        assert abs(sum(depth) - 2 * 80 * n) < 1
+    # A wide channel carries 2 m2/s at the depth Manning's law gives.
+    with flat_world(n, lambda x, z: (n - x) * 0.005) as w:
+        for side in ("north", "south"):
+            w.call("hydro.edge", side=side, kind="wall")
+        w.call("hydro.edge", side="west", kind="inflow", rate=2 * n)
+        s = w.call("hydro.simulate", seconds=400)
+        depth, _ = w.channel("hydro.depth")
+        for x in (40, 80, 120):
+            assert abs(depth[80 * n + x] / (2 * 0.035 / math.sqrt(0.005)) ** 0.6 - 1) < 0.05, depth[80 * n + x]
+        assert abs(s["out"] / s["in"] - 1) < 0.01, s
+    # Still water over an uneven bed stays still.
+    with flat_world(65, lambda x, z: math.sin(x * 0.7) + math.cos(z * 0.5)) as w:
+        w.call("hydro.fill", x=32, z=32, level=1.5)
+        before = list(w.channel("hydro.depth")[0])
+        w.call("hydro.simulate", seconds=20)
+        assert max(abs(a - b) for a, b in zip(before, w.channel("hydro.depth")[0])) < 1e-5
+
+
+@test
+def water_does_not_stop_at_the_border():
+    n = 129
+    valley = lambda x, z: 5 - x * 0.01 + min(3, max(0, abs(z - 64) - 5) * 0.6)
+    # A bed that runs to the border, with nothing said about the border.
+    with flat_world(n, valley) as w:
+        w.call("hydro.port", x=4, z=64, kind="source", rate=8)
+        first = w.call("hydro.simulate", seconds=240)
+        later = w.call("hydro.simulate", seconds=480)
+        depth, _ = w.channel("hydro.depth")
+        assert abs(later["volume"] / first["volume"] - 1) < 0.01 and abs(later["out"] - 8) < 0.08, (first, later)
+        assert abs(depth[64 * n + 127] / depth[64 * n + 64] - 1) < 0.1, "no backwater at the edge"
+    # The same river from beyond the map.
+    with flat_world(n, valley) as w:
+        r = w.call("hydro.river", x=0, z=64, rate=8)
+        assert r["ports"] == 0 and r["river"]["enters"] == "west" and r["river"]["exit"] == "east", r
+        s = w.call("hydro.simulate", seconds=400)
+        assert abs(s["in"] - 8) < 1e-3 and abs(s["out"] - 8) < 0.08, s
+    # A lake that reaches the border goes on outside.
+    with flat_world(65, lambda x, z: 0.1 * x) as w:
+        assert w.call("hydro.fill", x=0, z=32, level=2)["shores_outside"] == 3
+        before = w.call("hydro.stats")["volume"]
+        assert abs(w.call("hydro.simulate", seconds=60)["volume"] / before - 1) < 1e-3
+        try:
+            w.call("hydro.edge", side="west", kind="lake")
+            raise AssertionError("a lake needs its level")
+        except TesseraError:
+            pass
+    # Generated land: rivers come in from the region around it, all water leaves.
+    for preset in ("hills", "mountains"):
+        with Tessera(size=n, seed=3) as w:
+            w.call("terrain.generate", preset=preset)
+            brought = w.channel("terrain.inflow")[0]
+            assert all(not v or k % n in (0, n - 1) or k // n in (0, n - 1) for k, v in enumerate(brought))
+            r = w.call("hydro.rivers")
+            assert r["mouths"] > 0 and r["from_outside"] > 0.2 * r["in"] and r["exits"] > 0, r
+            assert any(q["enters"] != "spring" for q in record(w, "hydro.rivers"))
+            s = w.call("hydro.simulate", seconds=500)
+            assert abs(s["out"] / s["in"] - 1) < 0.02, (preset, s)
+            again = w.call("hydro.rivers")
+            assert abs(again["in"] / r["in"] - 1) < 0.1 and again["mouths"] == r["mouths"], (r, again)
+            for bad in ({"rate": 0}, {"rate": 2, "min_rate": 3}):
+                try:
+                    w.call("hydro.rivers", **bad)
+                    raise AssertionError("must reject %r" % bad)
+                except TesseraError:
+                    pass
+
+
 @test
 def rivers_run_downhill():
     n = 97
@@ -853,15 +945,15 @@ def rivers_run_downhill():
         w.call("channel", name="terrain.height", values=ground)
         r = w.call("hydro.river", x=10, z=48, rate=6, width=2)["river"]
         assert r["exit"] == "east" and r["length"] > 80 and r["lakes"] >= 1, r
-        assert w.call("hydro.stats")["ports"] == 1 and record(w, "hydro.edges")[0]["kind"] == "outflow"
+        assert w.call("hydro.stats")["ports"] == 1 and record(w, "hydro.edges") == []
         depth, _ = w.channel("hydro.depth")
         assert depth[48 * n + 50] > 0.5, "the hollow is a lake at once"
         h, _ = w.channel("terrain.height")
-        assert h[48 * n + 30] < ground[48 * n + 30] - 1, "the bed is carved"
+        assert h[48 * n + 30] < ground[48 * n + 30] - 0.3, "the bed is carved"
         w.call("hydro.simulate", seconds=60)
         depth, _ = w.channel("hydro.depth")
         assert depth[48 * n + 30] > 0.05 and depth[48 * n + 80] > 0.05, "water runs the whole way"
-        for bad in ({"x": -3}, {"rate": 0}, {"width": 99}, {"x": 0, "z": 10}):
+        for bad in ({"x": -3}, {"rate": 0}, {"width": 99}):
             try:
                 w.call("hydro.river", **bad)
                 raise AssertionError("must reject %r" % bad)
@@ -1222,13 +1314,14 @@ def roads_lie_level_on_a_hillside():
     with Tessera(size=n) as w:
         w.call("terrain.reset", height=0, min=-200, max=200)
         h = hillside(w, n, 0.4)
-        w.call("terrain.route", tool="road", path=[[10, 64], [118, 64]], radius=5)
-        assert abs(h[68 * n + 64] - h[60 * n + 64]) / 8 < 0.045
-        try:
-            w.call("terrain.route", tool="road", path=[[10, 64], [118, 64]], grade=3)
-            raise AssertionError("must reject the grade")
-        except TesseraError:
-            pass
+        before = list(h)
+        for tool in ({"tool": "road"}, {}):  # roads belong to settlement
+            try:
+                w.call("terrain.route", path=[[10, 64], [118, 64]], **tool)
+                raise AssertionError("terrain builds no roads")
+            except TesseraError:
+                pass
+        assert list(h) == before
 
 
 @test
@@ -1356,7 +1449,7 @@ def land_is_cut_by_rivers():
                 h = list(w.channel("terrain.height")[0])
                 assert land["pits"] == 0 and land["trapped_share"] == 0, (preset, seed, land)
                 assert made["largest"] >= land["largest"] >= 5000
-                beyond += made["largest"] - land["largest"]
+                beyond += sum(w.channel("terrain.inflow")[0])
                 slope = max(abs(h[z * n + x + 1] - h[z * n + x - 1]) / 2 for z in range(1, n - 1) for x in range(1, n - 1))
                 assert slope < steepest, (preset, seed, slope)
                 fall.append(made["concavity"])

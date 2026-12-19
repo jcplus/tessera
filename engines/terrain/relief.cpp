@@ -144,10 +144,11 @@ const Landform* landform(const std::string& name) {
   return nullptr;
 }
 
-std::vector<uint8_t> rim(int n) {
-  std::vector<uint8_t> m(size_t(n) * n, 0);
-  for (int i = 0; i < n; ++i) m[size_t(i)] = m[size_t(n - 1) * n + i] = m[size_t(i) * n] = m[size_t(i) * n + n - 1] = 1;
-  return m;
+std::vector<uint8_t> rim(int n, const std::vector<float>* inflow) {
+  std::vector<uint8_t> out(size_t(n) * n, 0);
+  auto open = [&](size_t k) { out[k] = !inflow || (*inflow)[k] <= 0; };
+  for (int i = 0; i < n; ++i) open(size_t(i)), open(size_t(n - 1) * n + i), open(size_t(i) * n), open(size_t(i) * n + n - 1);
+  return out;
 }
 
 Flow route_flow(int n, double cell, const std::vector<float>& h, const std::vector<uint8_t>& outlet, const std::vector<float>* inflow) {
@@ -303,11 +304,29 @@ std::vector<float> river_relief(int n, const Landform& form, const ReliefOptions
     m.h[size_t(k)] = float(y);
     if (o.sea && shore(x, z) <= 0) edge[size_t(k)] = 1, m.h[size_t(k)] = 0;
   }
-  auto inside = [&](int k) { return g.x(k) >= 1 && g.z(k) >= 1 && g.x(k) <= side - 1 && g.z(k) <= side - 1; };
+  auto inside = [&](int k) { return g.x(k) >= 0 && g.z(k) >= 0 && g.x(k) <= side && g.z(k) <= side; };
+  // Does water from here cross the map, or only clip its border?
+  auto stays = [&](int k) {
+    for (int i = 0; i < int(std::ceil(20 / g.cell)); ++i) {
+      if (!inside(k)) return false;
+      int r = region.receiver[size_t(k)];
+      if (r == k) break;
+      k = r;
+    }
+    return inside(k);
+  };
+  for (int k = 0; k < n * n; ++k) {
+    if (!edge[size_t(k)] || (o.sea && m.h[size_t(k)] <= 0)) continue;
+    int i = int(std::lround((k % n - g.origin) / g.cell)), j = int(std::lround((k / n - g.origin) / g.cell));
+    if (stays(j * g.n + i)) edge[size_t(k)] = 0, inflow[size_t(k)] = 1;
+  }
   for (int k = 0; k < int(g.h.size()); ++k) {
     int r = region.receiver[size_t(k)];
-    if (r == k || inside(k) || !inside(r)) continue;
-    inflow[size_t(std::lround(g.z(r))) * n + size_t(std::lround(g.x(r)))] += region.area[size_t(k)];
+    if (r == k || inside(k) || !inside(r) || !stays(r)) continue;
+    int x = int(std::lround(g.x(r))), z = int(std::lround(g.z(r))), gap = std::min({x, z, n - 1 - x, n - 1 - z});
+    int at = gap == x ? z * n : gap == n - 1 - x ? z * n + n - 1 : gap == z ? x : (n - 1) * n + x;
+    if (o.sea && m.h[size_t(at)] <= 0) continue;
+    edge[size_t(at)] = 0, inflow[size_t(at)] += region.area[size_t(k)];
   }
   const Field f = fields(m);
   if (n <= 2600)
@@ -328,7 +347,7 @@ std::vector<float> river_relief(int n, const Landform& form, const ReliefOptions
       else m.h[size_t(k)] = float(m.h[size_t(k)] * eased(s * side / 12 + .1));  // a beach before the hills
     }
   }
-  fill_hollows(m.h, route_flow(n, 1, m.h, rim(n)), n, 1);
+  fill_hollows(m.h, route_flow(n, 1, m.h, rim(n, &inflow)), n, 1);
   return m.h;
 }
 

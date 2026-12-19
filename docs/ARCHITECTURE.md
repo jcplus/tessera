@@ -51,7 +51,7 @@ Kernel：Json、Channel、Record、Mesh/Instance/Scene、Skin/Clip、MeshBuilder
 
 **河流地形**（`engines/terrain/relief.cpp`）：先在 2 倍范围的粗网格上求解，再逐级加密到 1 米。每一轮做四件事：从出口向上游排序并越过洼地（`route_flow`）；累计汇水面积；沿水流隐式求解抬升与下切；坡面蠕移并削去过陡的坡。最后按汇水面积展宽谷底，填平残留洼坑。岩性噪声决定哪里易侵蚀、哪里站得住陡坡。
 
-**路基**（内核 `roadbed.hpp`，settlement 的全部道路与 `terrain.route` 的 `road` 共用）：
+**路基**（`engines/settlement/roadbed.cpp`；道路只由 settlement 建造，terrain 不提供修路工具）：
 
 - **横向**：先量出地面横坡。不超过该等级上限时保留原坡，超过时压到上限（干道与街道 2%，公路 3%，巷道 4%，土路 5%，小路 6%）。
 - **挖与填**：横坡小于 45% 时半挖半填；大于 55% 时填土站不住，整幅路面挖进山体；两者之间平滑过渡。挖方边坡 1:1，填方 1:1.5，接不上山坡时自动变陡，相当于挡墙。
@@ -87,7 +87,7 @@ Kernel：Json、Channel、Record、Mesh/Instance/Scene、Skin/Clip、MeshBuilder
 
 当前 GPU 覆盖：
 
-- `hydro.simulate` / tick：输运分为 sources、edges、budget、scale、apply、outlets、boundary 七个计算核。测试 `gpu_matches_cpu` 对比水量和湿格数。
+- `hydro.simulate` / tick：输运分为 sources、momentum、flow、apply、outlets、boundary 六个计算核。测试 `gpu_matches_cpu` 对比水量和湿格数。
 - `render.image`：Metal 或 Vulkan。测试 `gpu_raster_matches_cpu` 对比解压后的图像与 CPU 输出。
 
 ## 语言与框架
@@ -214,7 +214,7 @@ Kernel：Json、Channel、Record、Mesh/Instance/Scene、Skin/Clip、MeshBuilder
 
 1. **已完成**：内核、C ABI、world 与六个分支引擎、Metal GPU（水体、渲染）、九种导出配置、Python/C# 绑定、命令行、外部引擎接口、测试。
 1.5 **v1 已完成**：世界核心引擎补齐为地形、水、建筑、植被、天气、动物、人。world 顺序为 terrain → weather → hydro → flora → settlement → navigation → fauna → people → physics → render。耦合只经由通道与记录：`weather.state` 驱动水体降雨、风浪、渲染光照、动物与居民的作息；`weather.snow` 让地形变白；`people.agents` 让动物逃跑。效果为可用级别，未做精调（云是网格团块；动物与人后来改为身体大类，见下文）。
-1.6 **星球虚拟模式已完成**：`planet` 引擎随 world 自动加载，默认 1:1 地球，地图中心锚定在某个经纬度（可按气候带自动选纬度）。星球不产生网格，只发布 `planet.state`：日月方向、昼长、潮汐与海平面、重力、气候带、弧度。游戏时钟上移到内核（`Context::clock`，宿主操作 `clock`），天文计算上移到内核（`sky_at`），天气只读取它们。水体的地图边界可开放为海、出口或上游入口（`hydro.edge`），海面随潮汐升降，重力来自星球。world 在 present 末尾按星球半径统一弯曲地面与实例。真实模式（星球或星系做成几何）尚未实现，`mode:"real"` 会报错。虚拟海洋：`planet.state.ocean` 给出外海漂流（按纬度带，可覆盖）、涨落潮、海温和鱼群丰度；水体输出 `hydro.sea`（与外海连通的水域）和 `hydro.current`（流速场，外海漂流叠加在海域上）；海鱼（`sea_fish`）只在海域里活动，成群从海边界游入、随洋流漂移、停留一段时间后游出（`fauna.ocean` 控制数量与停留时间）。地形工具与区域填充现在覆盖地图最外圈，海岸和河谷可以挖到边界。
+1.6 **星球虚拟模式已完成**：`planet` 引擎随 world 自动加载，默认 1:1 地球，地图中心锚定在某个经纬度（可按气候带自动选纬度）。星球不产生网格，只发布 `planet.state`：日月方向、昼长、潮汐与海平面、重力、气候带、弧度。游戏时钟上移到内核（`Context::clock`，宿主操作 `clock`），天文计算上移到内核（`sky_at`），天气只读取它们。水体的地图边界默认开放，水会流出图外；也可设为海、湖、上游入口或墙（`hydro.edge`），海面随潮汐升降，重力来自星球。world 在 present 末尾按星球半径统一弯曲地面与实例。真实模式（星球或星系做成几何）尚未实现，`mode:"real"` 会报错。虚拟海洋：`planet.state.ocean` 给出外海漂流（按纬度带，可覆盖）、涨落潮、海温和鱼群丰度；水体输出 `hydro.sea`（与外海连通的水域）和 `hydro.current`（流速场，外海漂流叠加在海域上）；海鱼（`sea_fish`）只在海域里活动，成群从海边界游入、随洋流漂移、停留一段时间后游出（`fauna.ocean` 控制数量与停留时间）。地形工具与区域填充现在覆盖地图最外圈，海岸和河谷可以挖到边界。
 2. **下一步：核心引擎初步细化**。星球、海洋等辅助系统停在粗糙可用的程度。每个核心引擎做一轮初步细化，可用即转下一个：
    - 地形（已完成初步）：`generate` 预设 plains / hills / mountains / coast 由河流下切生成（见"地形与路基"），液滴侵蚀 `erode` 供细节使用，`paint` 按坡度、水边、雪线自动铺岩石、碎土、沙、雪。
    - 水（已完成初步）：`river` 用优先洪泛找到下坡路线，挖河床、填沿途湖泊、加水源与出口。

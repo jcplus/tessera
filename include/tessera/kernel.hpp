@@ -18,7 +18,6 @@
 #include "tessera/kernel/io.hpp"
 #include "tessera/kernel/json.hpp"
 #include "tessera/kernel/math.hpp"
-#include "tessera/kernel/roadbed.hpp"
 #include "tessera/kernel/scene.hpp"
 #include "tessera/kernel/shape.hpp"
 #include "tessera/kernel/sky.hpp"
