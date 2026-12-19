@@ -65,29 +65,6 @@ kernel void march_clouds(uint id [[thread_position_in_grid]], constant Air& a [[
 
 constexpr int kAcross = 192, kUp = 40, kNoise = 64, kReach = 12;
 
-uint32_t mixed(uint32_t a, uint32_t b, uint32_t c, uint32_t seed) {
-  uint32_t h = a * 374761393u + b * 668265263u + c * 2147483647u + seed * 2246822519u;
-  h = (h ^ (h >> 13)) * 1274126177u, h = (h ^ (h >> 16)) * 2654435761u;
-  return h ^ (h >> 15);
-}
-double unit(uint32_t a, uint32_t b, uint32_t c, uint32_t seed) { return mixed(a, b, c, seed) / 4294967296.0; }
-
-// 1 at scattered points, falling to 0 half way between them; repeats after
-// `cells` in each direction.
-double billow(double x, double y, double z, int cells, uint32_t seed) {
-  const int i = int(std::floor(x)), j = int(std::floor(y)), k = int(std::floor(z));
-  double best = 1;
-  auto around = [cells](int v) { return uint32_t(((v % cells) + cells) % cells); };
-  for (int c = -1; c <= 1; ++c)
-    for (int b = -1; b <= 1; ++b)
-      for (int a = -1; a <= 1; ++a) {
-        const uint32_t h = mixed(around(i + a), around(j + b), around(k + c), seed);
-        const double dx = i + a + (h & 1023) / 1023.0 - x, dy = j + b + (h >> 10 & 1023) / 1023.0 - y, dz = k + c + (h >> 20 & 1023) / 1023.0 - z;
-        best = std::min(best, dx * dx + dy * dy + dz * dz);
-      }
-  return 1 - std::sqrt(best);
-}
-
 // Rounded lumps in three sizes, repeating in all directions, as bytes.
 const std::vector<uint32_t>& lump_noise() {
   static const std::vector<uint32_t> noise = [] {
@@ -112,61 +89,12 @@ const std::vector<uint32_t>& lump_noise() {
   return noise;
 }
 
-// Smooth noise over the tile, 0..1 about .5.
-double swell(double x, double z, int cells_x, int cells_z, uint32_t seed) {
-  const double i = std::floor(x), j = std::floor(z), u = eased(x - i), v = eased(z - j);
-  auto g = [&](int a, int b) { return unit(uint32_t(((int(i) + a) % cells_x + cells_x) % cells_x), uint32_t(((int(j) + b) % cells_z + cells_z) % cells_z), 7, seed); };
-  return (g(0, 0) * (1 - u) + g(1, 0) * u) * (1 - v) + (g(0, 1) * (1 - u) + g(1, 1) * u) * v;
-}
-
-struct Kind {
-  const char* name;
-  double tile;        // metres before the sky repeats
-  int swells_x, swells_z;  // clouds across a tile
-  double cells;       // 0 drifts of cloud .. 1 separate round ones
-  double rim;         // share of the range of noise over which a cloud rises to full height
-  bool heaped;        // flat base and domed top, or a sheet
-  double extinction;  // per metre
-  double erosion;
-  double detail;      // metres to a tile of the rim's lumps
-};
-const Kind kKinds[] = {
-    {"stratus", 9000, 5, 5, 0, .5, false, .03, .25, 900},         {"nimbostratus", 16000, 6, 6, 0, .5, false, .02, .25, 1600},
-    {"stratocumulus", 12000, 12, 12, .75, .35, false, .035, .6, 600}, {"altocumulus", 14000, 26, 26, .9, .35, false, .02, .5, 700},
-    {"cumulus", 12000, 12, 12, .5, .75, true, .04, .7, 520},       {"cumulonimbus", 36000, 9, 9, .4, .7, true, .025, .7, 1600},
-    {"cirrus", 40000, 4, 18, 0, .9, false, .0022, .7, 5000},
-};
-const Kind& kind_of(const std::string& type) {
-  for (const Kind& k : kKinds)
-    if (type == k.name) return k;
-  return kKinds[2];
-}
-
 }  // namespace
 
 void Clouds::build(const std::string& type, double cover, uint32_t seed) {
-  const Kind& kind = kind_of(type);
+  const CloudKind& kind = cloud_kind(type);
   const int n = kAcross;
-  // Strength of the cloud over each column, cut where the wanted share of the
-  // sky stays clear.
-  std::vector<float> field(size_t(n) * n);
-  for (int z = 0, at = 0; z < n; ++z)
-    for (int x = 0; x < n; ++x, ++at) {
-      const double u = (x + .5) / n, v = (z + .5) / n;
-      double drift = 0, sum = 0, part = 1;
-      for (int o = 0, a = kind.swells_x, b = kind.swells_z; o < 4; ++o, a *= 2, b *= 2, part *= .5)
-        drift += part * swell(u * a, v * b, a, b, seed + uint32_t(o) * 31), sum += part;
-      drift /= sum;
-      // Round cells, pulled out of line by the drift.
-      const double w = .6 * (drift - .5), round = kind.cells > 0 ? billow(u * kind.swells_x + w, 3.5, v * kind.swells_z - w, kind.swells_x, seed + 99) : 0;
-      const double broad = swell(u * 3, v * 3, 3, 3, seed + 5);
-      field[size_t(at)] = float(drift * (1 - kind.cells) + kind.cells * round + .25 * broad);
-    }
-  std::vector<float> sorted = field;
-  std::sort(sorted.begin(), sorted.end());
-  const double least = sorted.front(), most = sorted.back();
-  const double cut = cover >= .995 ? least - 1 : sorted[size_t((1 - cover) * (sorted.size() - 1))], range = std::max(1e-6, (most - least) * kind.rim);
-
+  const std::vector<float> field = cloud_columns(kind, cover, seed, n);
   dense_.assign(size_t(n) * n * kUp, 0);
   const auto& noise = lump_noise();
   Air a = air_;
@@ -174,7 +102,7 @@ void Clouds::build(const std::string& type, double cover, uint32_t seed) {
   const double lump = kind.heaped ? kind.tile / std::round(kind.tile / (2.2 * air_.form[0])) : kind.tile / 6;
   for (int z = 0; z < n; ++z)
     for (int x = 0; x < n; ++x) {
-      const double over = (field[size_t(z) * n + x] - cut) / range;
+      const double over = field[size_t(z) * n + x];
       if (over <= -.12) continue;
       for (int y = 0; y < kUp; ++y) {
         const double h = (y + .5) / kUp;
@@ -267,11 +195,11 @@ void Clouds::prepare(const Context& ctx, const float sun[3], const float sun_col
   if (ws == ctx.records.end() || !ws->second.is_object()) return;
   const Json& c = ws->second.get("clouds");
   if (!c.is_object() || !c.flag("visible", true)) return;
-  const double cover = std::round(clamp(c.num("cover", 0), 0, 1) * 50) / 50;
+  const double cover = cloud_cover(c.num("cover", 0));
   if (cover < .02) return;
   on_ = true;
   const std::string type = c.text("type", "");
-  const Kind& kind = kind_of(type);
+  const CloudKind& kind = cloud_kind(type);
   const uint32_t seed = uint32_t(c.num("seed", 0));
   auto set = [](float to[4], double x, double y, double z, double w) { to[0] = float(x), to[1] = float(y), to[2] = float(z), to[3] = float(w); };
   // A sun near the horizon would shine through the whole tile.

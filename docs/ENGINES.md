@@ -209,8 +209,8 @@ Loose sand on the ground: slopes that slide to rest, damp sand that stands and d
 
 Roads and buildings: whole places laid out by the planet's population and climate, single buildings, castles.
 
-- 读取：`terrain.height`, `terrain.cover`, `hydro.depth`, `flora.instances`, `stone.instances`, `planet.state`
-- 写入：`settlement.sites`, `settlement.roads`, `settlement.edge`, `settlement.spill`, `terrain.height (level roads and platforms)`, `flora.instances`, `stone.instances`
+- 读取：`terrain.height`, `terrain.cover`, `hydro.depth`, `flora.instances`, `stone.instances`, `planet.state`, `weather.wet (display only)`
+- 写入：`settlement.sites`, `settlement.roads`, `settlement.edge`, `settlement.spill`, `settlement.roof`, `terrain.height (level roads and platforms)`, `flora.instances`, `stone.instances`
 - 自带 present（渲染数据包）：是
 - styles：`alpine`, `nordic`, `temperate`, `mediterranean`, `desert`, `tropical`, `brick`, `concrete`, `glass`
 - types：`house`, `farmhouse`, `barn`, `terrace`, `shop`, `inn`, `chapel`, `apartment`, `office`, `gate`, `keep`, `tower`, `wall`, `well`
@@ -230,7 +230,7 @@ Roads and buildings: whole places laid out by the planet's population and climat
 
 Loose stones: boulders, scree below steep faces and rounded stones in streams, each resting on the ground or on others; cliffs of bedded and jointed rock.
 
-- 读取：`terrain.height`, `terrain.drainage`, `hydro.depth`, `settlement.sites`, `settlement.roads`, `settlement.edge`, `weather.snow`, `everything that colours the ground (display only)`
+- 读取：`terrain.height`, `terrain.drainage`, `hydro.depth`, `settlement.sites`, `settlement.roads`, `settlement.edge`, `weather.snow`, `weather.wet`, `everything that colours the ground (display only)`
 - 写入：`stone.instances`, `stone.face`, `terrain.height (cliffs and outcrops)`
 - 自带 present（渲染数据包）：是
 
@@ -253,7 +253,7 @@ Loose stones: boulders, scree below steep faces and rounded stones in streams, e
 
 Height field and surface cover: brushes, regions, routes, generation and import.
 
-- 读取：`weather.snow (display only)`, `settlement.edge (display only)`, `settlement.spill (display only)`, `sand.depth (display only)`, `sand.moisture (display only)`, `stone.face (display only)`
+- 读取：`weather.snow (display only)`, `weather.wet (display only)`, `settlement.edge (display only)`, `settlement.spill (display only)`, `sand.depth (display only)`, `sand.moisture (display only)`, `stone.face (display only)`
 - 写入：`terrain.height`, `terrain.cover`, `terrain.drainage`, `terrain.inflow`
 - 自带 present（渲染数据包）：是
 
@@ -276,14 +276,14 @@ Height field and surface cover: brushes, regions, routes, generation and import.
 
 Weather that follows the climate of the place: dry and wet spells, drizzle, steady rain, showers, thunderstorms with lightning, snow, fog, wind shaped by the land, snow cover, light.
 
-- 读取：`terrain.height`, `planet.state`, `game clock`
-- 写入：`weather.state`, `weather.temperature`, `weather.snow`, `weather.rain`, `weather.wind`
+- 读取：`terrain.height`, `planet.state`, `hydro.depth`, `settlement.roof`, `settlement.edge`, `game clock`
+- 写入：`weather.state`, `weather.temperature`, `weather.snow`, `weather.rain`, `weather.wet`, `weather.wind`
 - 自带 present（渲染数据包）：是
 
 | 操作 | 说明 | 参数 |
 | --- | --- | --- |
 | `weather.reset` | Restart the clock and the weather; clears snow and pinned fields. | `hour`: 0..24, default 9<br>`day_of_year`: 1..365, default 120<br>`time_scale`: game seconds per simulated second, default 60<br>`seed`: weather seed, default world seed |
-| `weather.set` | Pin fields; give a field the value "auto" to release it. Also sets time_scale and clouds_visible. | `hour`: 0..24<br>`day_of_year`: 1..365<br>`cloud`: 0..1<br>`rain`: precipitation 0..1; 1 is 12 mm per hour<br>`temperature`: deg C at height 0<br>`wind_speed`: m/s<br>`wind_dir`: radians, direction the wind blows towards<br>`humidity`: 0..1<br>`fog`: 0..1<br>`lightning`: flashes a minute within 3.5 km, 0..15<br>`time_scale`: game seconds per simulated second<br>`clouds_visible`: bool |
+| `weather.set` | Pin fields; give a field the value "auto" to release it. Also sets rain_kind, time_scale and clouds_visible. | `hour`: 0..24<br>`day_of_year`: 1..365<br>`cloud`: 0..1<br>`rain`: precipitation 0..1; 1 is 12 mm per hour, over the region<br>`rain_kind`: how rain falls: drizzle \| steady \| shower (moving shafts) \| auto<br>`temperature`: deg C at height 0<br>`wind_speed`: m/s<br>`wind_dir`: radians, direction the wind blows towards<br>`humidity`: 0..1<br>`fog`: 0..1<br>`lightning`: flashes a minute within 3.5 km, 0..15<br>`time_scale`: game seconds per simulated second<br>`clouds_visible`: bool |
 | `weather.advance` | Advance the clock in coarse steps, also snow cover. | `hours`: game hours, default 1 |
 | `weather.forecast` | The coming hours, as they will be unless fields are pinned or the place changes. | `hours`: default 24<br>`step`: hours between entries, default 3 |
 | `weather.climate` | Monthly means of the place: temperatures, rain in mm, wet days, cloud, humidity, wind. With years, the same counted from that many generated years. | `years`: 0..200, default 0 |

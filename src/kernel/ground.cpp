@@ -35,6 +35,7 @@ Mesh ground_mesh(const Context& ctx, bool level) {
   const Channel* spill = ctx.find("settlement.spill");  // earth and stones beside roads
   const Channel* sand = ctx.find("sand.depth");          // metres of loose sand
   const Channel* damp = ctx.find("sand.moisture");
+  const Channel* wet = ctx.find("weather.wet");
   Mesh m;
   m.name = "terrain";
   m.positions.resize(size_t(n) * n * 3);
@@ -65,6 +66,7 @@ Mesh ground_mesh(const Context& ctx, bool level) {
     for (int j = 0; j < 3; ++j) {
       double c = rgb[j] * tint[j];
       if (cover) c = c * (1 - a) + cover->cell(k)[j] * a;
+      if (wet) c *= 1 - .24 * wet->data[k];  // wet ground is darker
       if (beach > 0) c += (kSand[j] * (1 - .42 * soaked) - c) * beach;
       if (spill) c += (spill->cell(k)[j] - c) * spill->cell(k)[3];
       if (snow && snow->n == n) c += (.93 - c) * clamp(snow->data[k] * 25, 0, 1);

@@ -130,7 +130,7 @@ const Mesh& Faces::mesh(const Context& ctx) {
     }
     return kind;
   };
-  const Channel* snow = ctx.find("weather.snow");
+  const Channel *snow = ctx.find("weather.snow"), *wet = ctx.find("weather.wet");
   for (size_t i = 0; i < shaded_.source.size(); ++i) {
     const V3 p = surface_.verts[shaded_.source[i]];
     V3 nn = shaded_.normals[i];
@@ -153,7 +153,7 @@ const Mesh& Faces::mesh(const Context& ctx) {
     mesh_.positions.insert(mesh_.positions.end(), {float(p.x), float(p.y), float(p.z)});
     mesh_.normals.insert(mesh_.normals.end(), {float(nn.x), float(nn.y), float(nn.z)});
     for (size_t q = 0; q < 3; ++q) {
-      double c = std::pow(clamp(base[q], 0, 1), 2.2);
+      double c = std::pow(clamp(base[q], 0, 1), 2.2) * (wet ? 1 - .3 * wet->data[near] : 1);
       c += (.85 - c) * white;
       mesh_.colors.push_back(float(soil[q] + (c - soil[q]) * stone));
     }

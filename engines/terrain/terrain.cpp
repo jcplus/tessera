@@ -39,7 +39,7 @@ class Terrain : public Engine {
     d["name"] = "terrain";
     d["version"] = kVersion;
     d["summary"] = "Height field and surface cover: brushes, regions, routes, generation and import.";
-    d["reads"] = Json::list(std::vector<std::string>{"weather.snow (display only)", "settlement.edge (display only)", "settlement.spill (display only)", "sand.depth (display only)", "sand.moisture (display only)", "stone.face (display only)"});
+    d["reads"] = Json::list(std::vector<std::string>{"weather.snow (display only)", "weather.wet (display only)", "settlement.edge (display only)", "settlement.spill (display only)", "sand.depth (display only)", "sand.moisture (display only)", "stone.face (display only)"});
     d["writes"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "terrain.drainage", "terrain.inflow"});
     d["presents"] = true;
     Json& o = d["ops"];

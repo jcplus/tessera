@@ -77,7 +77,7 @@ class StoneEngine : public Engine {
     d["name"] = "stone";
     d["version"] = kVersion;
     d["summary"] = "Loose stones: boulders, scree below steep faces and rounded stones in streams, each resting on the ground or on others; cliffs of bedded and jointed rock.";
-    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.drainage", "hydro.depth", "settlement.sites", "settlement.roads", "settlement.edge", "weather.snow", "everything that colours the ground (display only)"});
+    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.drainage", "hydro.depth", "settlement.sites", "settlement.roads", "settlement.edge", "weather.snow", "weather.wet", "everything that colours the ground (display only)"});
     d["writes"] = Json::list(std::vector<std::string>{"stone.instances", "stone.face", "terrain.height (cliffs and outcrops)"});
     d["presents"] = true;
     d["forms"] = Json::list(std::vector<std::string>(std::begin(kForms), std::end(kForms)));
@@ -176,7 +176,7 @@ class StoneEngine : public Engine {
     const std::vector<Stone> stones = read(ctx);
     if (stones.empty()) return;
     Bed bed(ctx, looks_);
-    const Channel* snow = ctx.find("weather.snow");
+    const Channel *snow = ctx.find("weather.snow"), *wet = ctx.find("weather.wet");
     std::map<int, std::string> drawn;
     Mesh large;
     large.name = "stone.large";
@@ -184,7 +184,8 @@ class StoneEngine : public Engine {
       const Rest r = bed.rest(s);
       const auto mesh = mesh_of(s, looks_);
       const float white = snow && snow->n == ctx.n ? float(clamp(snow->data[size_t(ctx.index(s.x, s.z))] * 20, 0, .8)) : 0;
-      const float damp = ctx.depth(s.x, s.z) > .01 ? .72f : 1;  // wet stone is darker
+      // Wet stone is darker.
+      const float damp = ctx.depth(s.x, s.z) > .01 ? .72f : wet ? 1 - .28f * wet->data[size_t(ctx.index(s.x, s.z))] : 1;
       if (s.size >= kLarge) {
         bed.lay(s, r);
         add(ctx, large, *mesh, s, r, white, damp);

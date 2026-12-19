@@ -57,6 +57,8 @@ Kernel：Json、Channel、Record、Mesh/Instance/Scene、Skin/Clip、MeshBuilder
 
 **天空**：没有被物体盖住的像素按视线方向查 `Sky`（`include/tessera/kernel/air.hpp`）的散射表，加上日面、月面（按月相受光），再铺云。曝光随太阳高度调整，只跟随一部分亮度变化，所以黄昏仍比白天暗。阴天与雾按比例盖住晴空，地平线附近并入雾色。夜里由月光照亮空气。
 
+**雨幕**：有阵雨时，render 沿视线累加雨区里的雨强，按雨的消光系数遮住后面的天空。这一步只在 CPU 上按 8 像素一块计算，GPU 与 CPU 设备用的是同一份结果。
+
 **闪电**：`weather.state.flash` 给出通道两端、主干折线、亮度和照到地面的光。render 在闪光亮过太阳时让它代替太阳投影，同时照亮体积云，并在主干周围画散射光晕。通道本身是 weather 产出的网格，`Mesh::glows` 表示颜色就是发出的光；导出 glTF 时用 `KHR_materials_unlit`。
 
 ## 地形与路基

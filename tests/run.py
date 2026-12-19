@@ -1828,6 +1828,134 @@ def lightning_belongs_to_the_storm():
 
 
 @test
+def showers_cross_the_map():
+    n = 129
+    with Tessera(size=n, seed=7) as w:
+        w.call("terrain.reset")
+        w.call("weather.reset", hour=14, day_of_year=170, time_scale=60)
+        w.call("weather.set", rain=.6, rain_kind="shower", temperature=20, wind_speed=8, wind_dir=0, humidity=.7)
+        assert w.call("weather.state")["kind"] == "shower"
+        mean = w.call("weather.state")["mm_per_hour"]
+        west, east, over = [], [], []
+        for _ in range(500):
+            w.tick(2)
+            rain, _n = w.channel("weather.rain")
+            west.append(rain[64 * n + 4]), east.append(rain[64 * n + 124]), over.append(w.call("weather.state")["rain_mm_per_hour"])
+        assert min(over) == 0 and max(over) > 2 * mean, (min(over), max(over), mean)
+        assert abs(sum(over) / len(over) / mean - 1) < .5, "over time the showers bring the rain of the region"
+        # The same shaft gets to the far side 120 m / 16 m/s = 7.5 s later.
+        lag = lambda k: sum(abs(a - b) for a, b in zip(west, east[k:])) / (len(west) - k)
+        assert min(range(12), key=lag) in (3, 4, 5), [round(lag(k), 3) for k in range(12)]
+        dry = next(i for i, v in enumerate(over) if v == 0)
+        state = w.call("save")
+        after = w.call("weather.advance", hours=.5)
+        with Tessera(size=n) as v:
+            v.call("load", data=state)
+            again = v.call("weather.advance", hours=.5)
+            assert abs(after["rain_mm_per_hour"] - again["rain_mm_per_hour"]) < 1e-4
+            gap = max(abs(a - b) for a, b in zip(v.channel("weather.wet")[0], w.channel("weather.wet")[0]))
+            assert gap < .03, gap  # steps of time are cut differently
+        # Steady rain falls everywhere.
+        w.call("weather.set", rain_kind="steady", wind_speed=0)
+        rain, _n = w.channel("weather.rain")
+        assert max(rain) - min(rain) < 1e-4 and abs(rain[0] - mean) < 1e-3
+        before = w.call("save")
+        try:
+            w.call("weather.set", rain_kind="frogs", temperature=3)
+            raise AssertionError("unknown kinds of rain must be rejected")
+        except TesseraError:
+            assert w.call("save") == before
+    with Tessera(size=33, seed=7) as w:  # shafts hide part of the sky, where no rain reaches the map
+        w.call("terrain.reset")
+        w.call("weather.reset", hour=14, day_of_year=170, time_scale=60)
+        w.call("weather.set", rain=.6, rain_kind="shower", temperature=20, wind_speed=8, wind_dir=0, humidity=.7)
+        state = record(w, "weather.state")
+        assert state["showers"]["mm_per_hour"] > 5 and abs(state["showers"]["lean"][0] - 1) < 1e-6
+        w.tick(2 * dry)
+        view = dict(pitch=-8, fov=70, target=[16, 20, 16])
+        with_rain, _ = sky_shot(w, yaw=90, **view)
+        w.call("weather.set", rain_kind="steady")
+        state = record(w, "weather.state")
+        assert "showers" not in state
+        without, _ = sky_shot(w, yaw=90, **view)
+        assert with_rain != without
+
+
+@test
+def roofs_keep_the_rain_off():
+    n = 65
+    with Tessera(size=n, seed=3) as w:
+        w.call("terrain.reset")
+        w.call("settlement.place", type="barn", x=32, z=32, yaw=0)
+        site = record(w, "settlement.sites")[0]
+        roof, _ = w.channel("settlement.roof")
+        assert roof[32 * n + 32] > 3 and roof[5 * n + 5] == 0
+        covered = sum(v > 0 for v in roof)
+        assert .8 * site["w"] * site["d"] < covered < 1.8 * site["w"] * site["d"], (covered, site)
+        w.call("weather.reset", hour=12, day_of_year=170, time_scale=60)
+        w.call("weather.set", rain=.6, rain_kind="steady", temperature=18, wind_speed=0, wind_dir=0)
+        rain, _ = w.channel("weather.rain")
+        mean = w.call("weather.state")["mm_per_hour"]
+        assert all(rain[k] == 0 for k in range(n * n) if roof[k] > 0)
+        assert abs(sum(rain) / n / n - mean) < 1e-3 * mean, "what the roof catches drips from its edge"
+        assert max(rain) > 2 * mean
+        w.call("weather.set", wind_speed=12)
+        rain, _ = w.channel("weather.rain")
+        row = [k for k in range(32 * n, 33 * n) if roof[k] > 0]
+        assert rain[row[0] - 3] > 0 and rain[row[-1] + 3] < .01 < rain[row[-1] + 20], "the lee of the wall stays dry"
+        w.call("weather.advance", hours=1)
+        wet, _ = w.channel("weather.wet")
+        assert wet[row[-1] + 3] < .1 < .8 < wet[row[-1] + 20] and wet[32 * n + 32] == 0
+        # No drop is drawn under the roof, and splashes lie on what stands on top.
+        files = w.export(formats=["glb"])
+        assert files
+        w.call("settlement.reset")
+        w.call("weather.set", wind_speed=0)
+        assert min(w.channel("weather.rain")[0]) > .9 * mean
+
+
+@test
+def ground_gets_wet_and_dries():
+    n = 33
+    with Tessera(size=n, seed=3) as w:
+        w.call("terrain.reset")
+        w.call("settlement.road", path=[[2, 16], [30, 16]], **{"class": "road"})
+        edge, _ = w.channel("settlement.edge")
+        road, soil = 16 * n + 16, 2 * n + 16
+        assert edge[road * 2] > 0 > edge[soil * 2]
+        def rain_then_dry(**sky):
+            w.call("weather.reset", hour=10, day_of_year=170, time_scale=60)
+            w.call("weather.set", rain=.5, rain_kind="steady", temperature=22, wind_speed=3, humidity=.5, cloud=1)
+            w.call("weather.advance", hours=1)
+            soaked = w.channel("weather.wet")[0]
+            assert soaked[road] > .9 and soaked[soil] > .8, (soaked[road], soaked[soil])
+            w.call("weather.set", **{"rain": 0, "cloud": 0, **sky})
+            hours = {}
+            for step in range(1, 200):
+                w.call("weather.advance", hours=.25)
+                wet = w.channel("weather.wet")[0]
+                for name, k in (("road", road), ("soil", soil)):
+                    if wet[k] < .05:
+                        hours.setdefault(name, step / 4)
+                if len(hours) == 2:
+                    break
+            return hours
+        sunny = rain_then_dry()
+        assert .25 <= sunny["road"] <= 2 and 2 * sunny["road"] < sunny["soil"] < 8, sunny
+        dull = rain_then_dry(cloud=1, humidity=.9, wind_speed=1, temperature=10)
+        assert dull["road"] > 2 * sunny["road"] and dull["soil"] > 2 * sunny["soil"], (sunny, dull)
+        # Wet ground is drawn darker.
+        w.call("weather.reset", hour=12, day_of_year=170)
+        w.call("weather.set", rain=0, cloud=0, fog=0, temperature=15)
+        view = dict(pitch=89, yaw=0, target=[16, 0, 8], distance=12, fov=30)
+        dry, _ = sky_shot(w, **view)
+        w.call("channel", name="weather.wet", values=[1.0] * (n * n))
+        wet, _ = sky_shot(w, **view)
+        total = lambda rows: sum(sum(p) for r in rows for p in r)
+        assert total(wet) < .9 * total(dry), (total(dry), total(wet))
+
+
+@test
 def roads_replace_the_ground_under_them():
     """Ground and road surface tile the map: nothing is drawn twice and no gap opens along a road."""
     n = 97

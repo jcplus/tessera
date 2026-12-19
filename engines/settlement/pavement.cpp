@@ -388,6 +388,8 @@ class Pavement {
     uint32_t grain = 0;
     double amount = shed(road, k, grain);
     if (amount > 0) blend(c, rgb(grain), .8 * amount * (.4 + .6 * noise(x, z, 1.9, 6)));
+    if (const Channel* wet = ctx_.find("weather.wet"))
+      for (double& v : c.c) v *= 1 - .3 * wet->data[size_t(k)];
     return c;
   }
 

@@ -7,15 +7,16 @@
 // this header for all of them.
 #pragma once
 
+#include "tessera/kernel/air.hpp"
 #include "tessera/kernel/blocks.hpp"
 #include "tessera/kernel/clip.hpp"
+#include "tessera/kernel/cloud_field.hpp"
 #include "tessera/kernel/context.hpp"
 #include "tessera/kernel/design.hpp"
 #include "tessera/kernel/engine.hpp"
 #include "tessera/kernel/gpu.hpp"
 #include "tessera/kernel/grid.hpp"
 #include "tessera/kernel/ground.hpp"
-#include "tessera/kernel/air.hpp"
 #include "tessera/kernel/host.hpp"
 #include "tessera/kernel/io.hpp"
 #include "tessera/kernel/json.hpp"

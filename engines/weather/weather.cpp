@@ -6,8 +6,10 @@
 // and runs its course on the shared game clock. Any field can be pinned with
 // "set". Render takes the light, fog and clouds of "weather.state".
 // Channels written: weather.temperature (deg C), weather.snow (metres),
-// weather.rain (mm per hour of water reaching the ground, rain and melting
-// snow) and weather.wind (m/s along x and z).
+// weather.rain (mm per hour of water reaching the ground, rain, what drips
+// from roofs and melting snow), weather.wet (0..1, how wet the surface is) and
+// weather.wind (m/s along x and z). Showers fall in shafts that cross the map
+// with the clouds; their mean over the region is what the forecast tells.
 #include <cmath>
 #include <map>
 
@@ -32,13 +34,13 @@ class Weather : public Engine {
     d["name"] = "weather";
     d["version"] = kVersion;
     d["summary"] = "Weather that follows the climate of the place: dry and wet spells, drizzle, steady rain, showers, thunderstorms with lightning, snow, fog, wind shaped by the land, snow cover, light.";
-    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "planet.state", "game clock"});
-    d["writes"] = Json::list(std::vector<std::string>{"weather.state", "weather.temperature", "weather.snow", "weather.rain", "weather.wind"});
+    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "planet.state", "hydro.depth", "settlement.roof", "settlement.edge", "game clock"});
+    d["writes"] = Json::list(std::vector<std::string>{"weather.state", "weather.temperature", "weather.snow", "weather.rain", "weather.wet", "weather.wind"});
     d["presents"] = true;
     Json& o = d["ops"];
     o["reset"] = op_spec("Restart the clock and the weather; clears snow and pinned fields.", Json::parse(R"({"hour":"0..24, default 9","day_of_year":"1..365, default 120","time_scale":"game seconds per simulated second, default 60","seed":"weather seed, default world seed"})"));
-    o["set"] = op_spec("Pin fields; give a field the value \"auto\" to release it. Also sets time_scale and clouds_visible.",
-                       Json::parse(R"({"hour":"0..24","day_of_year":"1..365","cloud":"0..1","rain":"precipitation 0..1; 1 is 12 mm per hour","temperature":"deg C at height 0","wind_speed":"m/s","wind_dir":"radians, direction the wind blows towards","humidity":"0..1","fog":"0..1","lightning":"flashes a minute within 3.5 km, 0..15","time_scale":"game seconds per simulated second","clouds_visible":"bool"})"));
+    o["set"] = op_spec("Pin fields; give a field the value \"auto\" to release it. Also sets rain_kind, time_scale and clouds_visible.",
+                       Json::parse(R"({"hour":"0..24","day_of_year":"1..365","cloud":"0..1","rain":"precipitation 0..1; 1 is 12 mm per hour, over the region","rain_kind":"how rain falls: drizzle | steady | shower (moving shafts) | auto","temperature":"deg C at height 0","wind_speed":"m/s","wind_dir":"radians, direction the wind blows towards","humidity":"0..1","fog":"0..1","lightning":"flashes a minute within 3.5 km, 0..15","time_scale":"game seconds per simulated second","clouds_visible":"bool"})"));
     o["advance"] = op_spec("Advance the clock in coarse steps, also snow cover.", Json::parse(R"({"hours":"game hours, default 1"})"));
     o["forecast"] = op_spec("The coming hours, as they will be unless fields are pinned or the place changes.", Json::parse(R"({"hours":"default 24","step":"hours between entries, default 3"})"));
     o["climate"] = op_spec("Monthly means of the place: temperatures, rain in mm, wet days, cloud, humidity, wind. With years, the same counted from that many generated years.",
@@ -54,12 +56,12 @@ class Weather : public Engine {
   Json call(Context& ctx, const std::string& op, const Json& a) override {
     ctx.ensure_size();
     if (op == "reset") {
-      pins_.clear(), called_.clear();
+      pins_.clear(), called_.clear(), falls_as_ = Rain::none;
       seed_ = uint32_t(a.num("seed", ctx.seed * 7919u + 17));
       ctx.clock.set(clamp(a.num("hour", 9), 0, 24), clamp(a.num("day_of_year", 120), 1, ctx.clock.year_days));
       ctx.clock.scale = clamp(a.num("time_scale", 60), 0, 1e5);
       laid_ = ctx.clock.t;
-      ctx.channel("weather.snow").data.assign(size_t(ctx.n) * ctx.n, 0.f);
+      for (const char* c : {"weather.snow", "weather.wet"}) ctx.channel(c).data.assign(size_t(ctx.n) * ctx.n, 0.f);
       refresh(ctx);
       return state(ctx);
     }
@@ -67,7 +69,11 @@ class Weather : public Engine {
       for (const char* f : kFields)
         if (const Json& v = a.get(f); a.has(f) && !v.is_number() && !(v.is_string() && v.string() == "auto"))
           throw Error(std::string(f) + " must be a number or \"auto\"");
+      static const std::map<std::string, Rain> kinds = {{"auto", Rain::none}, {"drizzle", Rain::drizzle}, {"steady", Rain::steady}, {"shower", Rain::shower}};
+      const auto kind = kinds.find(a.text("rain_kind", "auto"));
+      if (kind == kinds.end()) throw Error("rain_kind must be drizzle, steady, shower or auto");
       settle(ctx);  // what has passed keeps the weather it had
+      if (a.has("rain_kind")) falls_as_ = kind->second;
       for (const char* f : kFields) {
         if (!a.has(f)) continue;
         const Json& v = a.get(f);
@@ -132,19 +138,22 @@ class Weather : public Engine {
   bool tick(Context& ctx, double) override {
     // The sky follows the shared clock; the ground catches up once a minute.
     look(ctx);
-    if (std::fabs(ctx.clock.t - laid_) >= 60) refresh(ctx);
+    // Sooner while showers pass.
+    const double gone = (ctx.clock.t - laid_) / std::max(1e-6, ctx.clock.scale);
+    if (std::fabs(ctx.clock.t - laid_) >= 60 || (s_.kind == Rain::shower && std::fabs(gone) * 2 * s_.wind > 8)) refresh(ctx);
     else publish(ctx);
     return false;  // weather never settles; it does not hold bake open
   }
 
   void present(Context& ctx, Scene& scene) override {
     precipitation(ctx, scene);
+    splashes(ctx, scene);
     channel(ctx, scene);
   }
 
   Json save(const Context&) const override {
     Json s = Json::object();
-    s["laid"] = laid_, s["seed"] = double(seed_), s["clouds"] = clouds_;
+    s["laid"] = laid_, s["seed"] = double(seed_), s["clouds"] = clouds_, s["falls_as"] = double(int(falls_as_));
     s["sail"] = Json::list(std::vector<double>{sailed_, sail_x_, sail_z_});
     Json pins = Json::object();
     for (const auto& [k, v] : pins_) pins[k] = v;
@@ -157,7 +166,7 @@ class Weather : public Engine {
   void load(Context& ctx, const Json& s) override {
     if (!s.is_object()) return;
     laid_ = s.num("laid", ctx.clock.t), seed_ = uint32_t(s.num("seed", 1));
-    clouds_ = s.flag("clouds", true);
+    clouds_ = s.flag("clouds", true), falls_as_ = Rain(std::clamp(int(s.num("falls_as", 0)), 0, int(Rain::shower)));
     if (const Json& v = s.get("sail"); v.size() == 3) sailed_ = v[0].number(), sail_x_ = v[1].number(), sail_z_ = v[2].number();
     pins_.clear();
     for (const auto& [k, v] : s.get("pins").members()) pins_[k] = v.number();
@@ -184,7 +193,48 @@ class Weather : public Engine {
   bool clouds_ = true;
   double sailed_ = 0, sail_x_ = 0, sail_z_ = 0;  // metres the clouds have moved
 
+  Rain falls_as_ = Rain::none;  // kind of rain asked for
+  ShowerField showers_;
+  double over_ = 1;  // rain on the map over the mean of the region
+
   std::vector<Strike> called_;  // strikes asked for
+
+  // Metres drops go along for each metre they fall.
+  V3 lean() const { return {s_.wind_x / kDropFall, 0, s_.wind_z / kDropFall}; }
+  // Puts the showers where they are at a time of the clock.
+  void sail(const Context& ctx, double t) {
+    const Cloud c = clouds();
+    showers_.set(c.type, s_.cloud, seed_ % 1000);
+    const double gone = clamp((t - sailed_) / std::max(1e-6, ctx.clock.scale), -86400, 86400);
+    showers_.sail_x = sail_x_ + 2 * s_.wind_x * gone, showers_.sail_z = sail_z_ + 2 * s_.wind_z * gone;
+    showers_.lean_x = lean().x, showers_.lean_z = lean().z, showers_.base = c.base;
+  }
+  // Rain of the showers at every cell over the mean of the region, and the
+  // cold air that flows out from under them.
+  struct Shafts {
+    static constexpr int kStep = 8;
+    int m = 0;
+    std::vector<V3> at;  // rain and the two parts of the wind
+    Shafts(const ShowerField& f, const Context& ctx, double mm) {
+      if (!f.moving()) return;
+      m = (ctx.n - 1) / kStep + 2;
+      for (int j = 0; j < m; ++j)
+        for (int i = 0; i < m; ++i) {
+          const double x = i * kStep, z = j * kStep, y = ctx.height(std::min(x, ctx.n - 1.0), std::min(z, ctx.n - 1.0));
+          const double gx = f.at(x - 120, y, z) - f.at(x + 120, y, z), gz = f.at(x, y, z - 120) - f.at(x, y, z + 120), g = std::hypot(gx, gz);
+          const double gust = std::min(9.0, .4 * mm) * g / (g + .8) / std::max(1e-9, g);
+          at.push_back({f.at(x, y, z), gx * gust, gz * gust});
+        }
+    }
+    V3 operator()(int x, int z) const {
+      if (!m) return {1, 0, 0};
+      const int i = x / kStep, j = z / kStep;
+      const double u = double(x % kStep) / kStep, v = double(z % kStep) / kStep;
+      const V3* a = &at[size_t(j) * m + i];
+      return (a[0] * (1 - u) + a[1] * u) * (1 - v) + (a[m] * (1 - u) + a[m + 1] * u) * v;
+    }
+  };
+  static double hardness(double mm) { return std::min(1.0, std::pow(mm / 12, 2.0 / 3)); }
 
   static double shown(const Context& ctx) { return ctx.clock.t / std::max(1e-6, ctx.clock.scale); }
   double per_minute() const {
@@ -333,46 +383,128 @@ class Weather : public Engine {
     if (!m.indices.empty()) scene.add(std::move(m));
   }
 
-  // Falling rain streaks or snow flakes in a box over the map, animated by
-  // the clock; the count follows the intensity.
+  // Top of what stands at a point: ground, water or roof.
+  struct Tops {
+    const Context& ctx;
+    const Channel* roof;
+    explicit Tops(const Context& c) : ctx(c), roof(c.find("settlement.roof")) {}
+    double covered(double x, double z) const { return roof ? roof->data[size_t(ctx.index(x, z))] : 0; }
+    double operator()(double x, double z) const { return ctx.height(x, z) + std::max(covered(x, z), ctx.depth(x, z)); }
+  };
+  static double dice(uint32_t a, uint32_t b) {
+    uint32_t h = a * 374761393u + b * 668265263u;
+    h = (h ^ (h >> 13)) * 1274126177u, h = (h ^ (h >> 16)) * 2654435761u;
+    return (h ^ (h >> 15)) / 4294967296.0;
+  }
+  double hard_at(double x, double y, double z) const { return showers_.moving() ? hardness(s_.mm_per_hour * showers_.at(x, y, z)) : s_.rain; }
+
+  // Rain streaks or snow flakes over the map, moved by the clock. Each falls
+  // along a straight line with the wind until it meets a roof, the ground or
+  // water.
   void precipitation(const Context& ctx, Scene& scene) const {
     if (s_.rain <= .02) return;
-    bool snow = frozen(s_.temperature) >= .5;
+    const bool snow = frozen(s_.temperature) >= .5;
+    V3 along = lean();
+    if (snow) {  // flakes drift more, and whirl up again
+      const double k = len(along) * kDropFall / 1.1 * .5;
+      along = along * (std::min(k, 2.5) / std::max(1e-9, len(along)));
+    }
     MeshBuilder b;
-    double white[3] = {.92, .94, 1}, blue[3] = {.62, .7, .82};
-    const double* c = snow ? white : blue;
-    if (snow) {
-      for (double a : {0.0, M_PI / 2}) {  // two crossed flakes
-        double ux = std::cos(a) * .1, uz = std::sin(a) * .1;
-        b.vertex(-ux, -.1, -uz, c), b.vertex(ux, -.1, uz, c), b.vertex(ux, .1, uz, c), b.vertex(-ux, .1, -uz, c);
-      }
-    } else {
-      for (double a : {0.0, M_PI / 2}) {
-        double ux = std::cos(a) * .035, uz = std::sin(a) * .035;
-        b.vertex(-ux, -.6, -uz, c), b.vertex(ux, -.6, uz, c), b.vertex(ux, .6, uz, c), b.vertex(-ux, .6, -uz, c);
-      }
+    const double white[3] = {.92, .94, 1}, blue[3] = {.62, .7, .82};
+    const double half = snow ? .1 : .6, wide = snow ? .1 : .035;
+    const V3 tilt = snow ? V3{0, 0, 0} : along * half;
+    for (double a : {0.0, M_PI / 2}) {  // two crossed faces
+      const double ux = std::cos(a) * wide, uz = std::sin(a) * wide;
+      const double* c = snow ? white : blue;
+      b.vertex(tilt.x - ux, -half, tilt.z - uz, c), b.vertex(tilt.x + ux, -half, tilt.z + uz, c);
+      b.vertex(ux - tilt.x, half, uz - tilt.z, c), b.vertex(-ux - tilt.x, half, -uz - tilt.z, c);
     }
     for (uint32_t q = 0; q < 2; ++q) b.m.indices.insert(b.m.indices.end(), {q * 4, q * 4 + 1, q * 4 + 2, q * 4, q * 4 + 2, q * 4 + 3});
     Mesh m = b.done(snow ? "snowflake" : "raindrop");
     m.double_sided = true, m.casts_shadow = false;
-    std::string id = m.name;
+    const std::string id = m.name;
     scene.add(std::move(m));
     auto& list = scene.instances[id];
-    const int n = ctx.n;
-    int count = int(std::lround(s_.rain * std::min(2400.0, n * n * .08)));
-    double t = ctx.clock.t / std::max(1e-6, ctx.clock.scale), fall = snow ? 1.1 : 9, span = 26;
-    Rng r(seed_ ^ 0x9e37u);
+    const int n = ctx.n, count = int(std::min(2400.0, n * n * .08));
+    const double t = shown(ctx), fall = snow ? 1.1 : kDropFall, span = 26;
+    const Tops top(ctx);
+    const uint32_t key = seed_ ^ 0x9e37u;
     for (int i = 0; i < count; ++i) {
-      double x = r() * (n - 1), z = r() * (n - 1), phase = r() * span;
-      double drop = std::fmod(phase + t * fall, span);
-      double drift = snow ? drop / fall : drop / fall * .4;  // seconds in the air times wind share
-      x = std::fmod(x + s_.wind_x * drift * (snow ? .5 : .15) + 4 * n, n - 1);
-      z = std::fmod(z + s_.wind_z * drift * (snow ? .5 : .15) + 4 * n, n - 1);
+      const double ran = t * fall / span + dice(key, uint32_t(i) * 8), round = std::floor(ran);
+      const uint32_t turn = key + uint32_t(int64_t(round)) * 7919u;  // falls somewhere else every time
+      const double up = (1 - ran + round) * span, x = dice(turn, uint32_t(i) * 8 + 1) * (n - 1), z = dice(turn, uint32_t(i) * 8 + 2) * (n - 1);
+      const double foot = ctx.height(x, z);
+      if (i >= count * hard_at(x, foot, z)) {
+        if (!showers_.moving()) break;
+        continue;
+      }
+      const double px = x - along.x * up, pz = z - along.z * up;
+      if (px < 0 || pz < 0 || px > n - 1 || pz > n - 1) continue;
+      bool landed = false;
+      for (double s = up; s < span && !landed; s += .5) {
+        const double qx = x - along.x * s, qz = z - along.z * s;
+        landed = qx >= 0 && qz >= 0 && qx <= n - 1 && qz <= n - 1 && top(qx, qz) > foot + s;
+      }
+      if (landed) continue;
       Instance in;
-      in.x = float(x), in.z = float(z), in.y = float(ctx.height(x, z) + span - drop);
-      in.yaw = float(r() * 6.28);
+      in.x = float(px), in.z = float(pz), in.y = float(foot + up);
+      if (snow) in.yaw = float(dice(turn, uint32_t(i) * 8 + 3) * 6.28);
       list.push_back(in);
     }
+  }
+
+  // Where drops land: a crown of spray on ground and roofs, a ring on water.
+  // There are far more of them than of the streaks drawn.
+  void splashes(const Context& ctx, Scene& scene) const {
+    if (s_.rain <= .02 || frozen(s_.temperature) >= .5) return;
+    const double pale[3] = {.66, .72, .78};
+    MeshBuilder crown, ring;
+    for (int k = 0; k < 6; ++k) {
+      const double a = k * M_PI / 3, c = std::cos(a), s = std::sin(a);
+      crown.vertex(.03 * c - .02 * s, 0, .03 * s + .02 * c, pale), crown.vertex(.03 * c + .02 * s, 0, .03 * s - .02 * c, pale), crown.vertex(.1 * c, .12, .1 * s, pale);
+      crown.m.indices.insert(crown.m.indices.end(), {uint32_t(k * 3), uint32_t(k * 3 + 1), uint32_t(k * 3 + 2)});
+    }
+    for (uint32_t k = 0; k < 12; ++k) {
+      const double a = k * M_PI / 6;
+      ring.vertex(std::cos(a), 0, std::sin(a), pale), ring.vertex(.86 * std::cos(a), 0, .86 * std::sin(a), pale);
+      const uint32_t p = k * 2, q = (k + 1) % 12 * 2;
+      ring.m.indices.insert(ring.m.indices.end(), {p, p + 1, q, q, p + 1, q + 1});
+    }
+    const int n = ctx.n, count = int(std::min(6000.0, n * n * .2));
+    const double t = shown(ctx), life = .32;
+    const Tops top(ctx);
+    const uint32_t key = seed_ ^ 0x51edu;
+    std::vector<Instance> crowns, rings;
+    for (int i = 0; i < count; ++i) {
+      const double ran = t / life + dice(key, uint32_t(i) * 8), round = std::floor(ran), age = ran - round;
+      const uint32_t turn = key + uint32_t(int64_t(round)) * 7919u;
+      const double x = dice(turn, uint32_t(i) * 8 + 1) * (n - 1), z = dice(turn, uint32_t(i) * 8 + 2) * (n - 1), y = top(x, z);
+      if (i >= count * hard_at(x, y, z)) {
+        if (!showers_.moving()) break;
+        continue;
+      }
+      const size_t k = size_t(ctx.index(x, z));
+      const bool roofed = top.covered(x, z) > 0;
+      if (!roofed && k < ground_.cover.size() && ground_.cover[k] >= 0) continue;  // in the dry
+      Instance in;
+      in.x = float(x), in.y = float(y + .015), in.z = float(z), in.yaw = float(6.28 * dice(turn, uint32_t(i) * 8 + 3));
+      if (!roofed && ctx.depth(x, z) > .03) {
+        in.sx = in.sz = float(.05 + .3 * age);
+        rings.push_back(in);
+      } else {
+        const double size = .7 + .6 * dice(turn, uint32_t(i) * 8 + 4);
+        in.sx = in.sz = float(size * (.5 + age)), in.sy = float(size * (.15 + 3.4 * age * (1 - age)));
+        crowns.push_back(in);
+      }
+    }
+    auto put = [&](MeshBuilder& b, const char* name, std::vector<Instance>& of) {
+      if (of.empty()) return;
+      Mesh m = b.done(name);
+      m.double_sided = true, m.casts_shadow = false;
+      scene.add(std::move(m));
+      scene.instances[name] = std::move(of);
+    };
+    put(crown, "weather.splash", crowns), put(ring, "weather.ripple", rings);
   }
 
   static Place place(const Context& ctx) {
@@ -410,13 +542,14 @@ class Weather : public Engine {
     days_.place(seed_, place(ctx), ctx.clock.year_days);
     static_cast<Moment&>(s_) = moment(days_, ctx.clock.days());
     s_.mm_per_hour *= 86400 / ctx.clock.day_seconds;  // a short day brings its water faster
-    s_.rain = std::min(1.0, std::pow(s_.mm_per_hour / 12, 2.0 / 3));
+    s_.rain = hardness(s_.mm_per_hour);
     if (pins_.count("rain")) {
       s_.rain = pins_.at("rain"), s_.mm_per_hour = 12 * std::pow(s_.rain, 1.5);
       if (s_.rain <= 0) s_.kind = Rain::none;
       else if (s_.kind == Rain::none) s_.kind = s_.mm_per_hour < .5 ? Rain::drizzle : Rain::steady;
-      if (s_.rain > 0) s_.cloud = std::max(s_.cloud, s_.kind == Rain::shower ? .85 : .97);
     }
+    if (s_.rain > 0 && falls_as_ != Rain::none) s_.kind = falls_as_;
+    if (s_.rain > 0 && (pins_.count("rain") || falls_as_ != Rain::none)) s_.cloud = std::max(s_.cloud, s_.kind == Rain::shower ? .85 : .97);
     s_.humidity = pinned("humidity", s_.humidity), s_.cloud = pinned("cloud", s_.cloud);
     s_.temperature = pinned("temperature", s_.temperature), s_.fog = pinned("fog", s_.fog);
     s_.wind = pinned("wind_speed", s_.wind), s_.toward = pinned("wind_dir", s_.toward);
@@ -425,80 +558,126 @@ class Weather : public Engine {
   // Share of the water that falls as snow.
   static double frozen(double t) { return clamp((2 - t) / 2, 0, 1); }
 
-  // Snow laid and melted since the last time, in steps of an hour; longer
-  // ones over many days. The clock is put back where it was.
+  // Snow laid and melted, and the surface wetted and dried since the last
+  // time, in steps of an hour; longer ones over many days. The clock is put
+  // back where it was.
   void settle(Context& ctx) {
     const double now = ctx.clock.t, span = now - laid_;
     const double from = laid_;
     laid_ = now;
     if (!(span > 0 && span < 86400 * 400)) return;
     const int n = ctx.n, steps = int(std::ceil(std::max(1.0, std::min(span / 3600, 1200.0))));
-    const Channel* hc = ctx.find("terrain.height");
-    Channel& snow = ctx.channel("weather.snow");
-    bool lying = std::any_of(snow.data.begin(), snow.data.end(), [](float v) { return v > 0; });
+    const Channel *hc = ctx.find("terrain.height"), *depth = ctx.find("hydro.depth"), *edge = ctx.find("settlement.edge");
+    Channel &snow = ctx.channel("weather.snow"), &wet = ctx.channel("weather.wet");
+    auto any = [](const Channel& c) { return std::any_of(c.data.begin(), c.data.end(), [](float v) { return v > 0; }); };
+    bool lying = any(snow), damp = any(wet) || (depth && any(*depth));
     const double hours = span / steps / 3600;
     double lowest = 0, highest = 0;
     if (hc) lowest = *std::min_element(hc->data.begin(), hc->data.end()), highest = *std::max_element(hc->data.begin(), hc->data.end());
-    std::vector<float> part;
+    std::vector<float> flakes, drops;
     for (int i = 0; i < steps; ++i) {
       ctx.clock.t = from + span * (i + .5) / steps;
       look(ctx);
       const double half = span / steps / ctx.clock.day_seconds / 2, mid = ctx.clock.days();
       const double mm = pins_.count("rain") ? s_.mm_per_hour * hours : fallen(days_, mid - half, mid + half);
-      const bool snows = mm > 0 && s_.temperature - .0065 * highest < 2;
-      if (!snows && !(lying && s_.temperature - .0065 * lowest > 0)) continue;
-      ground_.shape(ctx, s_.toward);
-      if (snows) ground_.share(s_.wind, true, part), lying = true;
-      const Melt melt(*this, ctx);
+      const bool snows = mm > 0 && s_.temperature - .0065 * highest < 2, melts = lying && s_.temperature - .0065 * lowest > 0;
+      // Nothing stays wet for days, so only the last of them count.
+      const bool late = now - ctx.clock.t < 3 * 86400, rains = late && mm > 0 && s_.temperature - .0065 * lowest > 0;
+      const bool dries = late && (damp || rains || melts);
+      if (!snows && !melts && !dries) continue;
+      ground_.shape(ctx, s_.toward), ground_.shelter(ctx, lean().x, lean().z);
+      if (snows) ground_.share(s_.wind, true, flakes), ground_.roofs(flakes, false), lying = true;
+      if (rains) {
+        rain_on(ctx, mm / hours, drops);
+        damp = true;
+      }
+      const Warmth warm(*this, ctx);
       for (int k = 0; k < n * n; ++k) {
         const double t = s_.temperature - .0065 * (hc ? hc->data[k] : 0);
-        double v = snow.data[k];
-        if (snows) v += mm * part[k] * frozen(t) * kSnowPerMm;
-        if (v > 0) v = std::max(0.0, v - melt.rate(k, t) * hours * kSnowPerMm);
+        double v = snow.data[k], gone = 0;
+        if (snows) v += mm * flakes[k] * frozen(t) * kSnowPerMm;
+        if (v > 0) gone = std::min(v, warm.melt(k, t) * hours * kSnowPerMm), v -= gone;
         snow.data[k] = float(v);
+        if (!dries) continue;
+        // A film of water: paving holds half a millimetre, soil and grass two.
+        // It fills more slowly the fuller it is, as more runs off.
+        const double full = edge && edge->cell(k)[0] > 0 ? .5 : 2;
+        double film = wet.data[k] * full;
+        const double in = (rains ? drops[k] * (1 - frozen(t)) : 0) + gone / kSnowPerMm / hours, out = v > 0 ? 0 : warm.dry(k);
+        if (in > 0) {
+          const double rest = full * (1 - out / in);
+          film = rest + (film - rest) * std::exp(-in / full * hours);
+        } else film -= out * hours;
+        if (depth && depth->data[k] > .01f) film = full;
+        wet.data[k] = float(clamp(film / full, 0, 1));
       }
+      if (late && !rains && !melts) damp = any(wet);
     }
     ctx.clock.t = now;
   }
-  // Water set free by warmth and by the sun on the slope, mm per hour.
-  struct Melt {
+  // Rain at every cell, mm per hour, for `mm` over the region at the time of
+  // the clock: more on slopes that face the wind, none under roofs.
+  void rain_on(const Context& ctx, double mm, std::vector<float>& out) {
+    sail(ctx, ctx.clock.t);
+    ground_.share(s_.wind, false, out);
+    const Shafts shafts(showers_, ctx, mm);
+    for (int z = 0, k = 0; z < ctx.n; ++z)
+      for (int x = 0; x < ctx.n; ++x, ++k) out[size_t(k)] *= float(mm * shafts(x, z).x);
+    ground_.roofs(out, true);
+  }
+  // What sun, warmth and wind take from snow and wet ground, mm per hour.
+  struct Warmth {
     double sun[3], beam = 0;
-    const Ground& ground;
-    Melt(const Weather& w, const Context& ctx) : ground(w.ground_) {
+    double by_light = 0, by_air = 0, rest = 0;  // evaporation for a W/m2, and for dry air in wind
+    const Weather& w;
+    Warmth(const Weather& weather, const Context& ctx) : w(weather) {
       const SkyState sky = Weather::sky(ctx);
       for (int i = 0; i < 3; ++i) sun[i] = sky.sun[i];
       if (sun[1] > .02) beam = kSunlight * std::pow(.75, 1 / sun[1]) * (1 - .75 * w.s_.cloud);
+      const double t = w.s_.temperature;
+      if (t <= 0) return;
+      // Penman's equation: kPa of vapour, its slope with warmth, and the two
+      // ways water gets the heat to evaporate.
+      const double full = .6108 * std::exp(17.27 * t / (t + 237.3)), slope = 4098 * full / ((t + 237.3) * (t + 237.3)), share = 1 / (2.45 * (slope + .066) * 24);
+      by_light = slope * .0864 * share, by_air = .066 * 6.43 * full * (1 - w.s_.humidity) * share;
+      rest = .12 * beam * std::max(0.0, sun[1]) - 60 * (1 - .75 * w.s_.cloud);  // light from the sky less what the ground gives off
     }
-    double rate(int k, double t) const {
-      if (t <= 0) return 0;
-      const double x = ground.slope_x[k], z = ground.slope_z[k];
-      const double facing = std::max(0.0, (sun[1] - x * sun[0] - z * sun[2]) / std::sqrt(1 + x * x + z * z));
-      return (2.0 / 24 + .0008 * beam * facing) * t;
+    double facing(int k) const {
+      const double x = w.ground_.slope_x[k], z = w.ground_.slope_z[k];
+      return std::max(0.0, (sun[1] - x * sun[0] - z * sun[2]) / std::sqrt(1 + x * x + z * z));
     }
+    double melt(int k, double t) const { return t <= 0 ? 0 : (2.0 / 24 + .0008 * beam * facing(k)) * t; }
+    double dry(int k) const { return std::max(0.0, by_light * (.8 * beam * facing(k) + rest) + by_air * (1 + .536 * w.s_.wind * w.ground_.wind[k])); }
   };
 
   // Brings the ground up to the time of the clock and writes the channels.
   void refresh(Context& ctx) {
     settle(ctx);
     look(ctx);
-    ground_.shape(ctx, s_.toward);
+    ground_.shape(ctx, s_.toward), ground_.shelter(ctx, lean().x, lean().z);
     const int n = ctx.n;
     const Channel* hc = ctx.find("terrain.height");
     Channel &temp = ctx.channel("weather.temperature"), &snow = ctx.channel("weather.snow"), &rain = ctx.channel("weather.rain"), &wind = ctx.channel("weather.wind", 2);
     const bool falls = s_.mm_per_hour > 0;
-    std::vector<float> part;
-    if (falls) ground_.share(s_.wind, false, part);
-    const Melt melt(*this, ctx);
+    std::vector<float> drops;
+    if (falls) rain_on(ctx, s_.mm_per_hour, drops);
+    else sail(ctx, ctx.clock.t);
+    const Shafts shafts(showers_, ctx, s_.mm_per_hour);
+    const Warmth warm(*this, ctx);
     // On calm clear nights cold air gathers in the hollows.
-    const double pool = 4 * (melt.beam > 0 ? 0 : 1) * (1 - s_.cloud) * clamp(1 - s_.wind / 4, 0, 1);
+    const double pool = 4 * (warm.beam > 0 ? 0 : 1) * (1 - s_.cloud) * clamp(1 - s_.wind / 4, 0, 1);
+    over_ = 0;
     for (int k = 0; k < n * n; ++k) {
       double t = s_.temperature - .0065 * (hc ? hc->data[k] : 0);
-      rain.data[k] = float((falls ? s_.mm_per_hour * part[k] * (1 - frozen(t)) : 0) + (snow.data[k] > 0 ? melt.rate(k, t) : 0));
+      rain.data[k] = float((falls ? drops[k] * (1 - frozen(t)) : 0) + (snow.data[k] > 0 ? warm.melt(k, t) : 0));
       temp.data[k] = float(t - pool * std::max(0.f, ground_.hollow[k]));
       const double to = s_.toward + ground_.turn[k], v = s_.wind * ground_.wind[k];
-      wind.data[size_t(k) * 2] = float(std::cos(to) * v), wind.data[size_t(k) * 2 + 1] = float(std::sin(to) * v);
+      const V3 shaft = shafts(k % n, k / n);
+      over_ += shaft.x;
+      wind.data[size_t(k) * 2] = float(std::cos(to) * v + shaft.y), wind.data[size_t(k) * 2 + 1] = float(std::sin(to) * v + shaft.z);
     }
-    for (const char* c : {"weather.temperature", "weather.snow", "weather.rain", "weather.wind"}) ctx.touch(c);
+    over_ /= double(n) * n;
+    for (const char* c : {"weather.temperature", "weather.snow", "weather.rain", "weather.wet", "weather.wind"}) ctx.touch(c);
     publish(ctx);
   }
 
@@ -582,8 +761,8 @@ class Weather : public Engine {
     o["time_scale"] = ctx.clock.scale;
     double scale_ = ctx.clock.scale;
     o["wind"] = Json::list(std::vector<double>{s_.wind_x, s_.wind_z});
-    // Liquid rain in metres per simulated second, for hydro.
-    double mmh = s_.mm_per_hour * (1 - frozen(s_.temperature));
+    // Liquid rain on the map; in metres per simulated second, for hydro.
+    const double mmh = s_.mm_per_hour * over_ * (1 - frozen(s_.temperature)), hard = hardness(s_.mm_per_hour * over_);
     o["rain_mm_per_hour"] = mmh;
     o["rain_rate"] = mmh / 1000 / 3600 * scale_;
     const Cloud c = clouds();
@@ -596,6 +775,14 @@ class Weather : public Engine {
     sailed_ = ctx.clock.t;
     sheet["offset"] = Json::list(std::vector<double>{sail_x_, sail_z_});
     o["clouds"] = sheet;
+    sail(ctx, ctx.clock.t);
+    if (showers_.moving() && s_.mm_per_hour > 0) {
+      // Shafts of rain under these clouds: the mean over the region, and
+      // metres along for each metre of fall.
+      Json q = Json::object();
+      q["mm_per_hour"] = s_.mm_per_hour, q["lean"] = Json::list(std::vector<double>{showers_.lean_x, showers_.lean_z});
+      o["showers"] = q;
+    }
     o["pinned"] = Json::array();
     for (const auto& [k, v] : pins_) o["pinned"].push(k);
     // Sun and moon at the time of the clock, over the planet's place.
@@ -611,7 +798,7 @@ class Weather : public Engine {
     };
     const double grey[3] = {.55 * day, .58 * day, .62 * day};
     const double moon[3] = {.06 + .12 * moon_light, .08 + .14 * moon_light, .14 + .2 * moon_light};
-    auto sky = mix3(air.sky, grey, s_.cloud), fog = mix3(air.horizon, grey, clamp(.1 + .7 * s_.cloud + .4 * s_.rain + .6 * s_.fog, 0, 1));
+    auto sky = mix3(air.sky, grey, s_.cloud), fog = mix3(air.horizon, grey, clamp(.1 + .7 * s_.cloud + .4 * hard + .6 * s_.fog, 0, 1));
     const double night_sky[3] = {.05, .07, .14};
     for (size_t i = 0; i < 3; ++i) sky[i] += night_sky[i] * (1 - day), fog[i] += .5 * night_sky[i] * (1 - day);
     std::vector<double> sun(3), between(3);  // between: where no cloud is in the way
@@ -623,7 +810,7 @@ class Weather : public Engine {
     light["sun"] = sy > -.005 ? Json::list(std::vector<double>{sx, std::max(sy, .002), sz}) : Json::list(night);
     light["sun_color"] = Json::list(sun), light["sun_between_clouds"] = Json::list(between), light["sky"] = Json::list(sky), light["ground"] = Json::list(ground);
     light["fog"] = Json::list(fog);
-    light["fog_scale"] = 1 + .7 * s_.rain + .25 * s_.humidity * s_.cloud + 2.2 * s_.fog;
+    light["fog_scale"] = 1 + .7 * hard + .25 * s_.humidity * s_.cloud + 2.2 * s_.fog;
     o["light"] = light;
     Strike hit;
     if (Flash f; flashing(ctx, hit, f)) {
@@ -657,6 +844,9 @@ class Weather : public Engine {
     for (float v : ctx.channel("weather.snow").data) snow = std::max<double>(snow, v), cover += v > .01f;
     r["snow_max"] = snow;
     r["snow_cover"] = cover / (double(ctx.n) * ctx.n);
+    double wet = 0;
+    for (float v : ctx.channel("weather.wet").data) wet += v;
+    r["wet"] = wet / (double(ctx.n) * ctx.n);
     return r;
   }
 };

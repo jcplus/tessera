@@ -246,6 +246,7 @@ class Render : public Engine {
  private:
   Scene extra_;
   Clouds clouds_;
+  ShowerField showers_;
 
   struct Frame {
     int w, h;
@@ -675,6 +676,48 @@ class Render : public Engine {
       }
   }
 
+  // Shafts of rain under the clouds, seen against the sky, one ray for every
+  // block of pixels.
+  static void curtains(const ShowerField& rain, double mm, const Light& L, const double eye[3], const double look[3], const double side[3], const double rise[3], int w, int h,
+                       const std::vector<float>& rgba, std::vector<float>& behind) {
+    constexpr int kBlock = 8, kSteps = 48;
+    const int bw = w / kBlock + 2, bh = h / kBlock + 2;
+    std::vector<float> seen(size_t(bw) * bh * 2);  // how much hides the sky, and how far off it is
+    for (int by = 0; by < bh; ++by)
+      for (int bx = 0; bx < bw; ++bx) {
+        const double px = double(bx) * kBlock / w * 2 - 1, py = 1 - double(by) * kBlock / h * 2;
+        double d[3], l = 0;
+        for (int i = 0; i < 3; ++i) d[i] = look[i] + side[i] * px + rise[i] * py, l += d[i] * d[i];
+        l = std::sqrt(l);
+        for (double& v : d) v /= l;
+        const double up = std::max(0.0, d[1]), end = std::min(16000.0, (rain.base - eye[1]) / std::max(1e-6, up));
+        if (end <= 0) continue;
+        double left = 1, far = 0;
+        for (int i = 0; i < kSteps; ++i) {
+          const double u = (i + .5) / kSteps, t = end * u * u, step = end * 2 * u / kSteps;
+          const double fell = mm * rain.at(eye[0] + d[0] * t, eye[1] + up * t, eye[2] + d[2] * t);
+          if (fell < .05) continue;
+          const double part = left * (1 - std::exp(-.000365 * std::pow(fell, .63) * step));  // what rain takes from a beam of light
+          far += part * (1 - std::exp(-t / 9000)), left -= part;
+        }
+        float* to = &seen[(size_t(by) * bw + size_t(bx)) * 2];
+        to[0] = float((1 - left) * (d[1] < 0 ? std::exp(d[1] / .12) : 1)), to[1] = float(far / std::max(1e-9, 1 - left));
+      }
+    for (int y = 0; y < h; ++y)
+      for (int x = 0; x < w; ++x) {
+        const size_t at = size_t(y) * w + x;
+        if (rgba[at * 4 + 3] >= 1) continue;
+        const double u = (x % kBlock + .5) / kBlock, v = (y % kBlock + .5) / kBlock;
+        const float* a = &seen[(size_t(y / kBlock) * bw + size_t(x / kBlock)) * 2];
+        auto mix = [&](int i) { return (a[i] * (1 - u) + a[i + 2] * u) * (1 - v) + (a[bw * 2 + i] * (1 - u) + a[bw * 2 + i + 2] * u) * v; };
+        const double hides = mix(0), far = mix(1);
+        for (int i = 0; i < 3; ++i) {
+          const double grey = .27 * L.sky[i] + .2 * L.fog[i], c = grey + (L.fog[i] - grey) * far;
+          behind[at * 3 + size_t(i)] += float((c - behind[at * 3 + size_t(i)]) * hides);
+        }
+      }
+  }
+
   // Light of a lightning channel scattered by the air and rain about it.
   static void halo(const Json& flash, const double eye[3], const double look[3], const double side[3], const double rise[3], int w, int h, const std::vector<float>& rgba,
                    std::vector<float>& behind) {
@@ -762,10 +805,12 @@ class Render : public Engine {
     L.density = float(ortho_view ? 0 : a.num("fog", .55 / dist));
     bool cloudy = false;
     const Json* flash = nullptr;
+    Json weather;
     Heaven over;
     for (int i = 0; i < 3; ++i) over.sun[i] = L.sun[i];
     auto ws = ctx.records.find("weather.state");
     if (ws != ctx.records.end() && ws->second.is_object() && ws->second.get("light").is_object() && !a.flag("ignore_weather", false)) {
+      weather = ws->second;
       const Json& lt = ws->second.get("light");
       auto read3 = [&](const char* key, float out[3]) {
         const Json& v = lt.get(key);
@@ -848,6 +893,8 @@ class Render : public Engine {
       }
       if (!cloud_gpu) rays = clouds_.over(from, rgba, behind, false);
     }
+    if (const Json& showers = weather.get("showers"); !ortho_view && showers_.follow(weather))
+      curtains(showers_, showers.num("mm_per_hour", 0), L, eye, look, side, rise, fr.w, fr.h, rgba, behind);
     if (lightning && !ortho_view) halo(*flash, eye, look, side, rise, fr.w, fr.h, rgba, behind);
     // Composited with premultiplied coverage.
     std::vector<uint8_t> px(size_t(fr.w) * fr.h * 3);

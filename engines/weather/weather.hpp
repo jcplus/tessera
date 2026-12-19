@@ -1,7 +1,7 @@
 // Weather engine, private declarations.
 // Files: climate.cpp (monthly means of each climate), days.cpp (daily weather
 // drawn from them and its course through the day), ground.cpp (what the land
-// does to wind, rain and snow), lightning.cpp (strikes, their light and shape),
+// and its roofs do to wind, rain and snow), lightning.cpp (strikes, their light and shape),
 // weather.cpp (ops, records, presentation).
 #pragma once
 
@@ -84,11 +84,22 @@ class Ground {
   std::vector<float> wind, turn, along;         // speed factor, change of direction, slope met by the wind
   // Share of rain or snow each cell receives; the mean over the map is 1.
   void share(double speed, bool snow, std::vector<float>& out) const;
+  // What roofs keep off. Drops come in at `lean` metres along for each metre
+  // of fall, so the lee of a wall stays dry as well; `cover` holds the cell of
+  // the roof in the way, -1 in the open. Kept until roofs or lean change.
+  void shelter(const Context& ctx, double lean_x, double lean_z);
+  std::vector<int> cover;
+  // Takes `fall` off covered cells; water runs to the edge of the roof and
+  // drips, snow stays up.
+  void roofs(std::vector<float>& fall, bool drips) const;
 
  private:
   double toward_ = 1e9;
   int n_ = 0;
   std::vector<float> land_;
+  std::vector<float> roof_;
+  std::vector<int> eaves_;  // for each cell under a roof the nearest in the open
+  double lean_x_ = 1e9, lean_z_ = 1e9;
 };
 
 // One flash. Times are seconds as they are shown, not of the game clock, which

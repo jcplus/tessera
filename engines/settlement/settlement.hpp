@@ -14,7 +14,8 @@
 // Reads terrain.height, hydro.depth, flora.instances, stone.instances,
 // planet.state. Writes
 // settlement.sites, settlement.roads, settlement.edge (metres inside a road),
-// settlement.spill (what roads shed on the ground), terrain.height (level road
+// settlement.spill (what roads shed on the ground), settlement.roof (height
+// of roofs over the ground), terrain.height (level road
 // beds and building platforms), flora.instances and stone.instances (plants
 // and stones on roads and lots).
 #pragma once

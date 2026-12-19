@@ -14,8 +14,8 @@ Json Settlement::describe() const {
   d["name"] = "settlement";
   d["version"] = kVersion;
   d["summary"] = "Roads and buildings: whole places laid out by the planet's population and climate, single buildings, castles.";
-  d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "hydro.depth", "flora.instances", "stone.instances", "planet.state"});
-  d["writes"] = Json::list(std::vector<std::string>{"settlement.sites", "settlement.roads", "settlement.edge", "settlement.spill", "terrain.height (level roads and platforms)", "flora.instances", "stone.instances"});
+  d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "hydro.depth", "flora.instances", "stone.instances", "planet.state", "weather.wet (display only)"});
+  d["writes"] = Json::list(std::vector<std::string>{"settlement.sites", "settlement.roads", "settlement.edge", "settlement.spill", "settlement.roof", "terrain.height (level roads and platforms)", "flora.instances", "stone.instances"});
 #ifdef TESSERA_MESH_COLLISION
   d["reads"].push("physics.bodies");
   d["writes"].push("settlement.colliders");
@@ -151,17 +151,65 @@ bool Settlement::tick(Context& ctx, double) {
 }
 #endif
 
+namespace {
+
+std::string mesh_key(const Site& b) {
+  char key[200];
+  if (is_fort(b.type))
+    std::snprintf(key, sizeof key, "settlement.%s.%gx%gx%d.%d", b.type.c_str(), std::round(b.w * 100) / 100, std::round(b.d * 100) / 100, b.floors, b.theme);
+  else
+    std::snprintf(key, sizeof key, "settlement.%s.%s.%gx%gx%d", b.type.c_str(), b.style.c_str(), std::round(b.w * 100) / 100, std::round(b.d * 100) / 100, b.floors);
+  return key;
+}
+
+// Writes settlement.roof: metres from the ground up to the highest roof over
+// each sample, 0 under the open sky.
+void mark_roofs(Context& ctx, const std::vector<Site>& sites) {
+  if (sites.empty()) {
+    ctx.channels.erase("settlement.roof");
+    return;
+  }
+  const int n = ctx.n;
+  auto& roof = ctx.channel("settlement.roof").data;
+  roof.assign(size_t(n) * n, 0.f);
+  std::map<std::string, Mesh> meshes;
+  for (const Site& b : sites) {
+    Mesh& m = meshes[mesh_key(b)];
+    if (m.indices.empty()) m = is_fort(b.type) ? fortification(b) : building(b);
+    const double c = std::cos(b.yaw), s = std::sin(b.yaw), y0 = ctx.height(b.x, b.z);
+    for (size_t f = 0; f + 2 < m.indices.size(); f += 3) {
+      double x[3], y[3], z[3];
+      for (size_t i = 0; i < 3; ++i) {
+        const float* p = &m.positions[size_t(m.indices[f + i]) * 3];
+        x[i] = b.x + c * p[0] + s * p[2], y[i] = y0 + p[1], z[i] = b.z - s * p[0] + c * p[2];
+      }
+      const double area = (x[1] - x[0]) * (z[2] - z[0]) - (x[2] - x[0]) * (z[1] - z[0]);
+      if (std::fabs(area) < 1e-6) continue;  // a wall
+      const int x0 = std::max(0, int(std::ceil(std::min({x[0], x[1], x[2]})))), x1 = std::min(n - 1, int(std::floor(std::max({x[0], x[1], x[2]}))));
+      const int z0 = std::max(0, int(std::ceil(std::min({z[0], z[1], z[2]})))), z1 = std::min(n - 1, int(std::floor(std::max({z[0], z[1], z[2]}))));
+      for (int j = z0; j <= z1; ++j)
+        for (int i = x0; i <= x1; ++i) {
+          const double v = ((i - x[0]) * (z[2] - z[0]) - (x[2] - x[0]) * (j - z[0])) / area, w = ((x[1] - x[0]) * (j - z[0]) - (i - x[0]) * (z[1] - z[0])) / area;
+          if (v < -1e-9 || w < -1e-9 || v + w > 1 + 1e-9) continue;
+          float& top = roof[size_t(j) * n + i];
+          const double up = y[0] + v * (y[1] - y[0]) + w * (y[2] - y[0]) - ctx.height(i, j);
+          if (up > 1.8 && up > top) top = float(up);
+        }
+    }
+  }
+}
+
+}  // namespace
+
 void Settlement::present(Context& ctx, Scene& scene) {
   auto sites = read_sites(ctx);
   auto roads = read_roads(ctx);
   if (!ctx.find("settlement.edge")) mark_ground(ctx, roads, sites);  // records from elsewhere
+  if (!ctx.find("settlement.roof")) mark_roofs(ctx, sites);
+  const Channel* wet = ctx.find("weather.wet");
   std::map<std::string, bool> made;
   for (const Site& b : sites) {
-    char key[200];
-    if (is_fort(b.type))
-      std::snprintf(key, sizeof key, "settlement.%s.%gx%gx%d.%d", b.type.c_str(), std::round(b.w * 100) / 100, std::round(b.d * 100) / 100, b.floors, b.theme);
-    else
-      std::snprintf(key, sizeof key, "settlement.%s.%s.%gx%gx%d", b.type.c_str(), b.style.c_str(), std::round(b.w * 100) / 100, std::round(b.d * 100) / 100, b.floors);
+    const std::string key = mesh_key(b);
     if (!made.count(key)) {
       Mesh m = is_fort(b.type) ? fortification(b) : building(b);
       m.name = key;
@@ -173,7 +221,14 @@ void Settlement::present(Context& ctx, Scene& scene) {
     in.y = float(ctx.height(b.x, b.z));
     double tint = std::sin(b.x * 12.9898 + b.z * 78.233) * 43758.5453;
     tint = tint - std::floor(tint);
-    in.r = float(.95 + .1 * tint), in.g = float(.96 + .08 * tint), in.b = float(.97 + .06 * (1 - tint));
+    double shade = 1;
+    if (wet) {  // as wet as the ground about it
+      const double r = std::hypot(b.w, b.d) / 2 + 2;
+      double sum = 0;
+      for (int i = 0; i < 8; ++i) sum += wet->data[size_t(ctx.index(b.x + r * std::cos(i * M_PI / 4), b.z + r * std::sin(i * M_PI / 4)))];
+      shade = 1 - .28 * sum / 8;
+    }
+    in.r = float(shade * (.95 + .1 * tint)), in.g = float(shade * (.96 + .08 * tint)), in.b = float(shade * (.97 + .06 * (1 - tint)));
     scene.instances[key].push_back(in);
   }
   present_roads(ctx, roads, sites, scene);
@@ -199,6 +254,7 @@ void Settlement::write(Context& ctx, const std::vector<Site>& sites, const std::
   ctx.records["settlement.sites"] = list;
   ctx.records["settlement.roads"] = rl;
   mark_ground(ctx, read_roads(ctx), read_sites(ctx));  // as recorded: records are rounded
+  mark_roofs(ctx, read_sites(ctx));
   ctx.touch("settlement.sites"), ctx.touch("settlement.roads");
 }
 
