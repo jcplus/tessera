@@ -9,27 +9,23 @@ layout(std430,binding=1) readonly buffer Ports { vec4 ports[]; };
 layout(std430,binding=0) buffer Depth { float d[]; };
 layout(std430,binding=1) readonly buffer Terrain { float h[]; };
 layout(std430,binding=2) readonly buffer Cells { vec4 cells[]; };
-#elif defined(PASS_BUDGET)
-#define PARAMS 3
-layout(std430,binding=0) readonly buffer East { float east[]; };
-layout(std430,binding=1) readonly buffer South { float south[]; };
-layout(std430,binding=2) writeonly buffer Budget { float b[]; };
 #elif defined(PASS_APPLY)
-#define PARAMS 3
+#define PARAMS 2
 layout(std430,binding=0) buffer Depth { float d[]; };
-layout(std430,binding=1) readonly buffer East { float east[]; };
-layout(std430,binding=2) readonly buffer South { float south[]; };
+layout(std430,binding=1) readonly buffer Flow { vec2 q[]; };
 #else
-#define PARAMS 4
-#ifdef PASS_EDGES
+#define PARAMS 5
 layout(std430,binding=0) readonly buffer Terrain { float h[]; };
 layout(std430,binding=1) readonly buffer Depth { float d[]; };
+#ifdef PASS_MOMENTUM
+layout(std430,binding=2) readonly buffer Speed { vec2 v[]; };
+layout(std430,binding=3) readonly buffer Flow { vec2 q[]; };
+layout(std430,binding=4) writeonly buffer Next { vec2 next[]; };
 #else
-layout(std430,binding=0) readonly buffer Depth { float d[]; };
-layout(std430,binding=1) readonly buffer Budget { float b[]; };
+layout(std430,binding=2) readonly buffer Next { vec2 next[]; };
+layout(std430,binding=3) writeonly buffer Speed { vec2 v[]; };
+layout(std430,binding=4) writeonly buffer Flow { vec2 q[]; };
 #endif
-layout(std430,binding=2) buffer East { float east[]; };
-layout(std430,binding=3) buffer South { float south[]; };
 #endif
 layout(std430,binding=PARAMS) readonly buffer Params {
   uint n, count;
@@ -37,19 +33,29 @@ layout(std430,binding=PARAMS) readonly buffer Params {
   uint portCount;
   float g;
   uint cellCount;
+  float rough, cap;
 } p;
 
-#ifdef PASS_EDGES
-float flux(uint i, uint j, float old) {
-  if (d[i] == 0.0 && d[j] == 0.0) return 0.0;
-  precise float diff = h[i] + d[i] - h[j] - d[j];
-  float head  = abs(diff);
-  float wet   = diff > 0.0 ? d[i] : d[j];
-  float speed = min(18.0, sqrt(2.0*p.g*(head + min(head*6.0,2.0))));
-  float f     = sign(diff)*min(wet*speed,24.0*head);
-  float carry = old*diff > 0.0 ? 0.38 : 0.0;
-  float q     = f*(1.0-carry) + old*carry;
-  return wet == 0.0 || abs(q) < 0.000005 ? 0.0 : q;
+#ifdef PASS_MOMENTUM
+float speed(uint i, uint j, float u, float before, float after, float inward, float outward,
+            float left, float right, float fromLeft, float toRight) {
+  precise float zi = h[i]+d[i], zj = h[j]+d[j];
+  precise float fall = zj-zi;
+  float deep = max(zi,zj)-max(h[i],h[j]);
+  if (deep < 0.0001) return 0.0;
+  float mean = max(0.5*(d[i]+d[j]),0.001), most = 0.25/p.dt, bed = h[j]-h[i];
+  float carried = min(max(inward,0.0)/mean,most)*(u-before) + max(min(outward,0.0)/mean,-most)*(after-u)
+                + min(max(fromLeft,0.0)/mean,most)*(u-left) + max(min(toRight,0.0)/mean,-most)*(right-u);
+  float w    = u - p.dt*(carried + p.g*fall/sqrt(1.0+bed*bed));
+  float drag = p.dt*p.g*p.rough*p.rough/pow(max(deep,0.001),4.0/3.0);
+  w = 2.0*w/(1.0+sqrt(1.0+4.0*drag*abs(w)));
+  w /= 1.0 + p.dt*0.3*max(0.0,1.0-abs(w)/0.1);
+  return abs(w) < 0.00001 ? 0.0 : clamp(w,-p.cap,p.cap);
+}
+#endif
+#ifdef PASS_FLOW
+float moved(uint i, uint j, float u) {
+  return u*max(0.0,(u > 0.0 ? h[i]+d[i] : h[j]+d[j])-max(h[i],h[j]));
 }
 #endif
 
@@ -68,32 +74,35 @@ void main() {
   if (i >= p.cellCount) return;
   vec4 c = cells[i];
   uint k = uint(c.x);
-  if (c.y == 1.0) d[k] = max(0.0,c.z-h[k]);
-  else if (c.y == 2.0) d[k] -= min(d[k],d[k]*sqrt(p.g*d[k])*p.dt);
-  else if (c.y == 3.0) d[k] += c.z*p.dt;
+  if (c.y == 1.0) {
+    float off = h[k]+d[k]-c.z, pull = sqrt(p.g*max(max(d[k],c.z-h[k]),0.0))*p.dt;
+    d[k] = max(0.0,d[k]-off*pull/(1.0+pull));
+  } else if (c.y == 2.0) {
+    if (d[k] > 0.0) d[k] -= d[k]*min(p.cap,c.z*pow(d[k],2.0/3.0))*p.dt;
+  } else if (c.y == 3.0) d[k] += c.z*p.dt;
 #else
   if (i >= p.count) return;
-#ifdef PASS_EDGES
-  east[i]  = i%p.n != p.n-1u ? flux(i,i+1u,east[i]) : 0.0;
-  south[i] = i < p.count-p.n ? flux(i,i+p.n,south[i]) : 0.0;
-#elif defined(PASS_BUDGET)
-  float s = max(east[i],0.0) + max(south[i],0.0);
-  if (i%p.n != 0u) s += max(-east[i-1u],0.0);
-  if (i >= p.n) s += max(-south[i-p.n],0.0);
-  b[i] = s*p.dt;
-#elif defined(PASS_SCALE)
-  if (east[i] != 0.0) {
-    uint k   = east[i] > 0.0 ? i : i+1u;
-    east[i] *= min(1.0,d[k]/max(b[k],1e-12));
-  }
-  if (south[i] != 0.0) {
-    uint k    = south[i] > 0.0 ? i : i+p.n;
-    south[i] *= min(1.0,d[k]/max(b[k],1e-12));
-  }
+  uint n = p.n, x = i%n, z = i/n;
+#ifdef PASS_MOMENTUM
+  bool w = x > 0u, a = z > 0u, e = x < n-1u, b = z < n-1u;
+  // Neighbours off the map are read as the cell itself and left out.
+  uint iw = w ? i-1u : i, ia = a ? i-n : i, ie = e ? i+1u : i, ib = b ? i+n : i;
+  vec2 o = vec2(0.0);
+  if (e && (d[i] > 0.0 || d[ie] > 0.0))
+    o.x = speed(i,ie,v[i].x,w ? v[iw].x : 0.0,v[ie].x,0.5*((w ? q[iw].x : 0.0)+q[i].x),0.5*(q[i].x+q[ie].x),
+                a ? v[ia].x : 0.0,b ? v[ib].x : 0.0,a ? 0.5*(q[ia].y+q[ia+1u].y) : 0.0,0.5*(q[i].y+q[ie].y));
+  if (b && (d[i] > 0.0 || d[ib] > 0.0))
+    o.y = speed(i,ib,v[i].y,a ? v[ia].y : 0.0,v[ib].y,0.5*((a ? q[ia].y : 0.0)+q[i].y),0.5*(q[i].y+q[ib].y),
+                w ? v[iw].y : 0.0,e ? v[ie].y : 0.0,w ? 0.5*(q[iw].x+q[ib-1u].x) : 0.0,0.5*(q[i].x+q[ib].x));
+  next[i] = o;
+#elif defined(PASS_FLOW)
+  vec2 u = next[i];
+  v[i] = u;
+  q[i] = vec2(u.x == 0.0 ? 0.0 : moved(i,i+1u,u.x),u.y == 0.0 ? 0.0 : moved(i,i+n,u.y));
 #elif defined(PASS_APPLY)
-  float delta = -east[i]-south[i];
-  if (i%p.n != 0u) delta += east[i-1u];
-  if (i >= p.n) delta += south[i-p.n];
+  float delta = -q[i].x-q[i].y;
+  if (x != 0u) delta += q[i-1u].x;
+  if (z != 0u) delta += q[i-n].y;
   d[i] = max(0.0,d[i]+delta*p.dt);
 #endif
 #endif

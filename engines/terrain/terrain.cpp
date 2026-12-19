@@ -40,14 +40,14 @@ class Terrain : public Engine {
     d["version"] = kVersion;
     d["summary"] = "Height field and surface cover: brushes, regions, routes, generation and import.";
     d["reads"] = Json::list(std::vector<std::string>{"weather.snow (display only)", "settlement.edge (display only)", "settlement.spill (display only)"});
-    d["writes"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "terrain.drainage"});
+    d["writes"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "terrain.drainage", "terrain.inflow"});
     d["presents"] = true;
     Json& o = d["ops"];
     o["reset"] = op_spec("Flat terrain.", Json::parse(R"({"size":"samples per side, 17..8193","height":"metres, default 0","min":"lowest height, default -28","max":"highest height, default 28"})"));
     o["brush"] = op_spec("One soft dab.", Json::parse(R"({"x":"metres","z":"metres","radius":"default 4","soft":"edge softness 0.05..1, default 0.7","amount":"strength, default 0.5","tool":"raise|lower|smooth|level|rough|reset|grass|dirt|sand|rock|snow","target":"height for level"})"));
     o["stroke"] = op_spec("Dabs along a path, spaced by arc length.", Json::parse(R"({"path":"[[x,z],...]","spacing":"default radius*0.3","...":"same as brush"})"));
     o["region"] = op_spec("Shape a closed area once.", Json::parse(R"({"tool":"area|mesa|hills|terrace|level|reset|smooth|grass|dirt|sand|rock|snow","path":"closed [[x,z],...]","circle":"or {x,z,r}","amount":"metres, positive raises, negative lowers","radius":"edge falloff and relief scale, default 6","soft":"default 0.7","target":"height for level"})"));
-    o["route"] = op_spec("Shape along a line once.", Json::parse(R"({"tool":"ridge|valley|channel|ramp|road","path":"[[x,z],...]","radius":"half width, default 4","soft":"default 0.7","amount":"metres","grade":"road: steepest rise along it, default 0.15"})"));
+    o["route"] = op_spec("Shape along a line once.", Json::parse(R"({"tool":"ridge|valley|channel|ramp|grass|dirt|sand|rock|snow","path":"[[x,z],...]","radius":"half width, default 4","soft":"default 0.7","amount":"metres"})"));
     o["generate"] = op_spec("Procedural relief added to the current heights. A preset is a landscape cut by rivers that drain off the map, with its surface painted and terrain.drainage filled, rivers from beyond the map included; without one the relief is plain noise.",
                             Json::parse(R"({"preset":"plains|hills|mountains|coast; optional","side":"coast: north|south|east|west where the sea is, default east","amplitude":"metres above and below the middle, default 12 or by preset","scale":"feature size in metres, default 64","octaves":"default 5","seed":"default world seed","island":"sea all around, default false","ridged":"default false","erode":"droplets afterwards for fine gullies, default 0","paint":"paint the surface afterwards, default true with a preset"})"));
     o["erode"] = op_spec("Droplet erosion: rain carves gullies and lays sediment in the valleys.", Json::parse(R"({"droplets":"default size*size/2, at most 2000000","strength":"0..1, default 0.5","seed":"default world seed"})"));
@@ -55,7 +55,7 @@ class Terrain : public Engine {
                          Json::parse(R"({"snowline":"altitude in metres; default from planet.state latitude","shore":"sand band height above water, default 1.2","rock_slope":"rise per metre for rock, default 0.9","keep":"keep existing cover where it is stronger, default false"})"));
     o["set"] = op_spec("Replace heights from data or a file.", Json::parse(R"({"heights":"size*size numbers","path":"or a .r16 / .f32 file","min":"r16 low","max":"r16 high"})"));
     o["sample"] = op_spec("Heights at points.", Json::parse(R"({"points":"[[x,z],...]"})"));
-    o["drainage"] = op_spec("Where water runs on the land as it stands: writes the area drained by every cell, rain on the map only, to terrain.drainage and reports hollows, the share of land draining into them, and how fast rivers flatten downstream (concavity, about 0.45 in nature).", Json());
+    o["drainage"] = op_spec("Where water runs on the land as it stands: writes the area drained by every cell, with that of rivers from beyond the map (terrain.inflow), to terrain.drainage and reports hollows, the share of land draining into them, and how fast rivers flatten downstream (concavity, about 0.45 in nature).", Json());
     o["stats"] = op_spec("Size, height range and covered cells.", Json());
     return d;
   }
@@ -98,12 +98,11 @@ class Terrain : public Engine {
     }
     if (op == "route") {
       auto path = read_path(a.get("path"));
-      std::string tool = a.text("tool", "road");
-      static const char* ok[] = {"ridge", "valley", "channel", "ramp", "road"};
+      std::string tool = a.text("tool", "");
+      static const char* ok[] = {"ridge", "valley", "channel", "ramp"};
       if (!kSoils.count(tool) && std::none_of(std::begin(ok), std::end(ok), [&](const char* t) { return tool == t; }))
         throw Error("unknown route tool '" + tool + "'");
       double r = radius(a, 4);
-      if (tool == "road") return done(ctx, road(ctx, path, r, a));
       auto patch = corridor(ctx, path, r);
       return done(ctx, patch.empty() ? 0 : shape(ctx, tool, patch, path, a, r));
     }
@@ -286,6 +285,7 @@ class Terrain : public Engine {
     lo_ = a.num("min", lo_), hi_ = a.num("max", hi_);
     if (lo_ >= hi_) throw Error("min must be below max");
     ctx.ensure_size();
+    ctx.channels.erase("terrain.inflow"), ctx.channels.erase("terrain.drainage");
     auto& h = ctx.channel("terrain.height");
     std::fill(h.data.begin(), h.data.end(), float(clamp(a.num("height", 0), lo_, hi_)));
     auto& c = ctx.channel("terrain.cover", 4);
@@ -421,21 +421,6 @@ class Terrain : public Engine {
     return int(patch.size());
   }
 
-  // A dirt road: level across, cut into and filled onto the hillside.
-  int road(Context& ctx, const std::vector<Vec2>& path, double r, const Json& a) {
-    double grade = a.num("grade", .15);
-    if (grade < .01 || grade > 1) throw Error("grade must be 0.01..1");
-    auto& h = ctx.channel("terrain.height").data;
-    auto& cover = ctx.channel("terrain.cover", 4);
-    const std::vector<float> before = h;
-    const Channel* depth = ctx.find("hydro.depth");
-    build_road_beds(ctx.n, h, {{path, r * .8, grade, .04, std::max(2.0, r)}}, std::vector<uint8_t>(h.size(), 0), depth ? &depth->data : nullptr);
-    for (const Area& c : fill_band(ctx.n, path, r)) coat(cover, c.k, "dirt", eased((c.d / r - .1) / .28));
-    int cells = 0;
-    for (size_t k = 0; k < h.size(); ++k) h[k] = clip(h[k]), cells += h[k] != before[k];
-    return cells;
-  }
-
   Json generate(Context& ctx, const Json& a) {
     const int n = ctx.n;
     Json r = Json::object();
@@ -462,7 +447,8 @@ class Terrain : public Engine {
       auto& h = ctx.channel("terrain.height").data;
       for (size_t k = 0; k < h.size(); ++k) h[k] = clip(h[k] + relief[k]);
       finish(ctx, a, droplets, true);
-      r["drainage"] = drainage(ctx, &inflow);
+      ctx.channel("terrain.inflow").data = inflow, ctx.touch("terrain.inflow");
+      r["drainage"] = drainage(ctx);
       return r;
     }
     Rng rng(uint32_t(a.num("seed", ctx.seed)));
@@ -505,10 +491,11 @@ class Terrain : public Engine {
   }
 
   // Flow of water over the land as it stands.
-  Json drainage(Context& ctx, const std::vector<float>* inflow = nullptr) {
+  Json drainage(Context& ctx) {
     const int n = ctx.n;
     auto& h = ctx.channel("terrain.height").data;
-    auto flow = terrain::route_flow(n, 1, h, terrain::rim(n), inflow);
+    const Channel* inflow = ctx.find("terrain.inflow");
+    auto flow = terrain::route_flow(n, 1, h, terrain::rim(n, inflow ? &inflow->data : nullptr), inflow ? &inflow->data : nullptr);
     ctx.channel("terrain.drainage").data = flow.area;
     ctx.touch("terrain.drainage");
     // Cells under the rim of a hollow, and what drains into them.

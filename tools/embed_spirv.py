@@ -8,7 +8,7 @@ import tempfile
 root = pathlib.Path(__file__).resolve().parents[1]
 jobs = {
     "probe":  ("src/kernel/vulkan/probe.comp", ["twice"]),
-    "hydro":  ("engines/hydro/transport.comp", ["sources", "outlets", "edges", "budget", "scale", "apply", "boundary"]),
+    "hydro":  ("engines/hydro/transport.comp", ["sources", "outlets", "momentum", "flow", "apply", "boundary"]),
     "render": ("engines/render/raster.comp", ["map", "depth", "winner", "shade"]),
 }
 

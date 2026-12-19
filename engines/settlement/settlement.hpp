@@ -8,8 +8,9 @@
 // door in its own bay and clear of the windows.
 // Files: settlement.cpp (ops, records, presentation), develop.cpp (whole
 // places), place.cpp (single roads and buildings, castles), roads.cpp
-// (routes and beds), pavement.cpp (road surfaces), sites.cpp (records, footprints, facade plan), buildings.cpp (geometry),
-// ground.cpp (ground checks and levelling).
+// (routes), roadbed.cpp (cut and fill under roads), pavement.cpp (road
+// surfaces), sites.cpp (records, footprints, facade plan), buildings.cpp
+// (geometry), ground.cpp (ground checks and levelling).
 // Reads terrain.height, hydro.depth, flora.instances, planet.state. Writes
 // settlement.sites, settlement.roads, settlement.edge (metres inside a road),
 // settlement.spill (what roads shed on the ground), terrain.height (level road
@@ -21,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "roadbed.hpp"
 #include "tessera/kernel.hpp"
 
 namespace tessera::settlement {

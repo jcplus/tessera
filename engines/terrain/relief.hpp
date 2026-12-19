@@ -18,7 +18,8 @@ struct Flow {
 // `outlet` marks cells where water leaves; `inflow` adds area from outside.
 Flow route_flow(int n, double cell, const std::vector<float>& h, const std::vector<uint8_t>& outlet, const std::vector<float>* inflow = nullptr);
 // Every cell on the rim of the map is an outlet.
-std::vector<uint8_t> rim(int n);
+// Cells on the border where water leaves: all but those it comes in through.
+std::vector<uint8_t> rim(int n, const std::vector<float>* inflow = nullptr);
 // Raises hollows until they drain along the flow.
 void fill_hollows(std::vector<float>& h, const Flow& flow, int n, double cell);
 
@@ -45,7 +46,8 @@ struct ReliefOptions {
 };
 // Heights of a map cut out of a region twice its size, so that rivers enter
 // it already grown. Without sea the middle of the range is 0; with it the
-// waterline is. `inflow` receives the area drained by rivers that enter.
+// waterline is. `inflow` receives, along the border, the area beyond the map that
+// drains in through each cell; 0 where nothing does.
 std::vector<float> river_relief(int n, const Landform& form, const ReliefOptions& o, std::vector<float>& inflow);
 
 }  // namespace tessera::terrain

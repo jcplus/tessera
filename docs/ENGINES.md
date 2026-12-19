@@ -77,26 +77,28 @@ Vegetation placement by species mix, density, clustering and site rules.
 
 ## hydro
 
-Shallow-water flow: pouring, sources, outlets, draining; realtime ticks or baked to rest.
+Shallow-water flow with momentum and bed friction: rivers from beyond the map, springs, pouring, outlets; the border is open. Realtime ticks or baked to rest.
 
-- 读取：`terrain.height`, `weather.state`, `planet.state`
-- 写入：`hydro.depth`, `hydro.ports`, `hydro.edges`, `hydro.sea`, `hydro.current`, `hydro.rivers`, `terrain.height (river beds)`
+- 读取：`terrain.height`, `terrain.inflow`, `weather.state`, `planet.state`
+- 写入：`hydro.depth`, `hydro.spring`, `hydro.bed`, `hydro.ports`, `hydro.edges`, `hydro.sea`, `hydro.current`, `hydro.rivers`, `terrain.height (river beds)`
 - 自带 present（渲染数据包）：是
 - GPU：Metal or Vulkan compute for transport
 
 | 操作 | 说明 | 参数 |
 | --- | --- | --- |
-| `hydro.reset` | Remove all water, ports and falling drops. | — |
+| `hydro.reset` | Remove all water, ports, springs, edges and falling drops. | — |
 | `hydro.pour` | Drop a volume from above a point; it lands and flows. | `x`: metres<br>`z`: metres<br>`amount`: cubic metres, default 4<br>`height`: metres above the surface, default 10 |
 | `hydro.rain` | Add an even depth everywhere. | `depth`: metres, default 0.05 |
-| `hydro.fill` | Fill every cell below a level that is connected to a point. | `x`: metres<br>`z`: metres<br>`level`: water surface height |
+| `hydro.fill` | Fill every cell below a level that is connected to a point. A lake that reaches the border goes on outside at the same level. | `x`: metres<br>`z`: metres<br>`level`: water surface height |
 | `hydro.port` | Place, change or remove a source or outlet (max 64). | `x`: metres<br>`z`: metres<br>`kind`: source\|outlet\|none<br>`rate`: cubic metres per second, 0.1..1000 |
-| `hydro.edge` | Open part of the map border: the sea beyond, an outflow to a virtual sea, or a virtual river coming in. Borders are walls by default. | `side`: north (z=0)\|south (z=max)\|west (x=0)\|east (x=max)\|all<br>`kind`: sea\|outflow\|inflow\|wall<br>`from`: metres along the side, default 0<br>`to`: metres along the side, default the whole side<br>`rate`: inflow, cubic metres per second, 0.1..1000<br>`level`: sea surface height; default planet.state sea_level (with tide), else 0 |
-| `hydro.river` | A river from a source: follows the land downhill to the map edge or the sea, carves its bed, fills the lakes on its way, and adds a source and an outflow. | `x`: source, metres<br>`z`: source, metres<br>`rate`: cubic metres per second, 0.1..1000, default 5<br>`width`: half width of the bed, 0.5..30, default 2<br>`depth`: bed depth, 0..10, default 1.2<br>`lakes`: fill the hollows on the way, default true |
+| `hydro.edge` | What lies beyond a part of the map border. By default water runs on out of the map (outflow). The sea and a lake hold their level, give or take water and go on along the border wherever the ground lies lower; a river comes in; a wall stops everything. | `side`: north (z=0)\|south (z=max)\|west (x=0)\|east (x=max)\|all<br>`kind`: outflow\|sea\|lake\|inflow\|wall<br>`from`: metres along the side, default 0<br>`to`: metres along the side, default the whole side<br>`rate`: inflow, cubic metres per second, 0.1..1000<br>`level`: surface height; a lake needs one, the sea defaults to planet.state sea_level with tide, else 0 |
+| `hydro.river` | One river: follows the land downhill to the map edge or the sea, carves its bed and fills the lakes on its way. Started on the border it comes in from outside, elsewhere it rises from a spring. | `x`: start, metres<br>`z`: start, metres<br>`rate`: cubic metres per second, 0.1..1000, default 5<br>`width`: half width of the bed, 0.5..30, default by rate<br>`depth`: bed depth, 0..10, default by rate and slope<br>`lakes`: fill the hollows on the way, default true |
+| `hydro.rivers` | The rivers the land itself calls for: every valley that drains enough land gets water by its share, rivers from beyond the map (terrain.inflow) come in over the border, and all leave at the edge or in the sea. Replaces earlier springs and inflows. | `rate`: cubic metres per second of the largest river, 0.1..1000, default by the land it drains<br>`min_rate`: smallest stream drawn, default a 25th of rate<br>`carve`: cut beds that fit the water, default true<br>`lakes`: fill the hollows on the way, default true |
+| `hydro.bed` | Roughness of the bed, Manning's n: about 0.03 for a clean stream, 0.1 for dense growth, 0 for none. | `roughness`: 0..0.3, default 0.035 |
 | `hydro.drain` | Empty the connected body of water at a point. | `x`: metres<br>`z`: metres |
 | `hydro.simulate` | Advance time; bake until the water is at rest or for a fixed time. | `seconds`: default 10<br>`until`: time\|settled; default time<br>`max_seconds`: cap for settled, default 600 |
 | `hydro.features` | Waterfalls and surface currents for effects. | `min_rate`: default 0.035 |
-| `hydro.stats` | Volume, wet area, deepest point, ports, activity. | — |
+| `hydro.stats` | Volume, wet area, deepest point, ports, activity, and the water coming in and going out per second. | — |
 
 ## navigation
 
@@ -208,7 +210,7 @@ Roads and buildings: whole places laid out by the planet's population and climat
 Height field and surface cover: brushes, regions, routes, generation and import.
 
 - 读取：`weather.snow (display only)`, `settlement.edge (display only)`, `settlement.spill (display only)`
-- 写入：`terrain.height`, `terrain.cover`, `terrain.drainage`
+- 写入：`terrain.height`, `terrain.cover`, `terrain.drainage`, `terrain.inflow`
 - 自带 present（渲染数据包）：是
 
 | 操作 | 说明 | 参数 |
@@ -217,13 +219,13 @@ Height field and surface cover: brushes, regions, routes, generation and import.
 | `terrain.brush` | One soft dab. | `x`: metres<br>`z`: metres<br>`radius`: default 4<br>`soft`: edge softness 0.05..1, default 0.7<br>`amount`: strength, default 0.5<br>`tool`: raise\|lower\|smooth\|level\|rough\|reset\|grass\|dirt\|sand\|rock\|snow<br>`target`: height for level |
 | `terrain.stroke` | Dabs along a path, spaced by arc length. | `path`: [[x,z],...]<br>`spacing`: default radius*0.3<br>`...`: same as brush |
 | `terrain.region` | Shape a closed area once. | `tool`: area\|mesa\|hills\|terrace\|level\|reset\|smooth\|grass\|dirt\|sand\|rock\|snow<br>`path`: closed [[x,z],...]<br>`circle`: or {x,z,r}<br>`amount`: metres, positive raises, negative lowers<br>`radius`: edge falloff and relief scale, default 6<br>`soft`: default 0.7<br>`target`: height for level |
-| `terrain.route` | Shape along a line once. | `tool`: ridge\|valley\|channel\|ramp\|road<br>`path`: [[x,z],...]<br>`radius`: half width, default 4<br>`soft`: default 0.7<br>`amount`: metres<br>`grade`: road: steepest rise along it, default 0.15 |
+| `terrain.route` | Shape along a line once. | `tool`: ridge\|valley\|channel\|ramp\|grass\|dirt\|sand\|rock\|snow<br>`path`: [[x,z],...]<br>`radius`: half width, default 4<br>`soft`: default 0.7<br>`amount`: metres |
 | `terrain.generate` | Procedural relief added to the current heights. A preset is a landscape cut by rivers that drain off the map, with its surface painted and terrain.drainage filled, rivers from beyond the map included; without one the relief is plain noise. | `preset`: plains\|hills\|mountains\|coast; optional<br>`side`: coast: north\|south\|east\|west where the sea is, default east<br>`amplitude`: metres above and below the middle, default 12 or by preset<br>`scale`: feature size in metres, default 64<br>`octaves`: default 5<br>`seed`: default world seed<br>`island`: sea all around, default false<br>`ridged`: default false<br>`erode`: droplets afterwards for fine gullies, default 0<br>`paint`: paint the surface afterwards, default true with a preset |
 | `terrain.erode` | Droplet erosion: rain carves gullies and lays sediment in the valleys. | `droplets`: default size*size/2, at most 2000000<br>`strength`: 0..1, default 0.5<br>`seed`: default world seed |
 | `terrain.paint` | Surface cover from the shape of the land: rock on steep ground, sand at the shore, dirt on scree, snow above the snow line, grass elsewhere. | `snowline`: altitude in metres; default from planet.state latitude<br>`shore`: sand band height above water, default 1.2<br>`rock_slope`: rise per metre for rock, default 0.9<br>`keep`: keep existing cover where it is stronger, default false |
 | `terrain.set` | Replace heights from data or a file. | `heights`: size*size numbers<br>`path`: or a .r16 / .f32 file<br>`min`: r16 low<br>`max`: r16 high |
 | `terrain.sample` | Heights at points. | `points`: [[x,z],...] |
-| `terrain.drainage` | Where water runs on the land as it stands: writes the area drained by every cell, rain on the map only, to terrain.drainage and reports hollows, the share of land draining into them, and how fast rivers flatten downstream (concavity, about 0.45 in nature). | — |
+| `terrain.drainage` | Where water runs on the land as it stands: writes the area drained by every cell, with that of rivers from beyond the map (terrain.inflow), to terrain.drainage and reports hollows, the share of land draining into them, and how fast rivers flatten downstream (concavity, about 0.45 in nature). | — |
 | `terrain.stats` | Size, height range and covered cells. | — |
 
 ## weather
