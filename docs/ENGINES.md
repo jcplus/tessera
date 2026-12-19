@@ -55,7 +55,7 @@ Animals: herds, flocks and schools that graze, wander, rest at night and flee fr
 
 Vegetation placement by species mix, density, clustering and site rules.
 
-- 读取：`terrain.height`, `terrain.cover`, `hydro.depth`, `settlement.sites`, `settlement.roads`, `weather.state`, `weather.snow`
+- 读取：`terrain.height`, `terrain.cover`, `hydro.depth`, `settlement.sites`, `settlement.roads`, `planet.state`, `weather.state`, `weather.snow`
 - 写入：`flora.instances`
 - 自带 present（渲染数据包）：是
 - kinds：`oak`, `cedar`, `cherry`, `bush`, `bloom`, `reed`, `birch`, `maple`, `willow`, `poplar`, `pine`, `spruce`, `fir`, `cypress`, `larch`, `palm`, `date_palm`, `juniper`, `rose`, `berry_bush`, `grass`, `fern`, `wheat`, `lavender`, `cactus`, `barrel_cactus`, `agave`
@@ -66,6 +66,8 @@ Vegetation placement by species mix, density, clustering and site rules.
 | `flora.reset` | Remove all plants. | — |
 | `flora.plant` | Plant at given points. | `points`: [[x,z],...]<br>`kind`: species<br>`size`: metres, optional |
 | `flora.scatter` | Fill an area with a natural, clustered mix. | `path`: closed [[x,z],...]<br>`circle`: or {x,z,r}<br>`radius`: band along path instead of a closed area<br>`style`: see styles<br>`kind`: one species<br>`weights`: [number per kind] or {kind:weight}<br>`density`: 1..10<br>`cluster`: 0..10<br>`scale`: percent, default 100<br>`variation`: percent, default 22<br>`seed`: int<br>`avoid_cover`: skip painted ground, default true<br>`shore`: only near water<br>`slope`: max degrees, default 38<br>`min_height`: m<br>`max_height`: m |
+| `flora.forest` | Grow natural woodland in layers: canopy trees of every age compete for room, the undergrowth follows their shade, shrubs line the edges, flowers and grass fill the clearings, waterside trees and reeds follow the shore. Species suit the climate and the height. | `path`: closed [[x,z],...]<br>`circle`: or {x,z,r}<br>`climate`: equatorial\|tropical\|desert\|subtropical\|mediterranean\|temperate\|boreal\|snowy\|subarctic\|polar; default from planet.state<br>`cover`: wooded share 0..1, default by climate<br>`density`: 1..10, undergrowth and clearings, default 5<br>`seed`: int<br>`avoid_cover`: skip painted ground, default true<br>`slope`: max degrees, default 38<br>`min_height`: m<br>`max_height`: m |
+| `flora.detail` | Read or set how finely plants are modelled. Lower levels keep fewer, larger leaves. | `level`: 0.05..1, or auto: finer when there are few plants (default) |
 | `flora.avenue` | Rows along a line. | `path`: [[x,z],...]<br>`spacing`: metres, default 6<br>`double`: two rows<br>`offset`: row distance from the line<br>`kind`: species |
 | `flora.thin` | Remove a share of plants in an area. | `circle`: {x,z,r}<br>`path`: area<br>`percent`: default 40<br>`filter`: species only |
 | `flora.replace` | Re-draw species and size in an area, keeping positions. | `circle`: {x,z,r}<br>`path`: area<br>`style`: or kind/weights<br>`filter`: species only |

@@ -1,5 +1,5 @@
-// Broadleaf trees: a trunk that forks into limbs and twigs, with leaf masses
-// at the ends of the branches. Hanging curtains for weeping trees.
+// Broadleaf trees: a trunk, main limbs, and twigs that fill the crown's
+// space; leaves on the outer shoots, hanging strands on weeping trees.
 #include <algorithm>
 #include <cmath>
 
@@ -8,89 +8,92 @@
 namespace tessera::plant {
 
 const Archetype kBroadleaf{"broadleaf",
-                           {{"height", 8, 1.5, 40, "height in metres"},
-                            {"trunk", .05, .015, .12, "trunk radius against the height"},
+                           {{"height", 8, .5, 60, "height in metres"},
+                            {"age", .5, 0, 1, "habit: 0 sapling, .5 grown, 1 ancient"},
+                            {"trunk", .045, .01, .12, "trunk radius against the height"},
+                            {"flare", .5, 0, 1.5, "root flare at the foot"},
                             {"bole", .3, .05, .7, "bare trunk below the crown, share of the height"},
-                            {"crown_width", .85, .2, 1.4, "crown diameter against the height"},
-                            {"branches", 5, 2, 9, "main limbs from the fork"},
-                            {"spread", .55, 0, 1, "limb angle: 0 upright, 1 level"},
-                            {"droop", 0, 0, 1, "hanging curtains of leaves (weeping trees)"},
-                            {"clumps", .5, 0, 1, "leaf masses: 0 few and large, 1 many and small"},
-                            {"fullness", .8, .2, 1, "how much of the crown is filled with leaves"},
+                            {"crown_width", .85, .15, 1.8, "crown diameter against the height"},
+                            {"crown_taper", .1, -.6, .9, "crown outline: above 0 narrower at the top, below 0 wider"},
+                            {"branches", 6, 2, 16, "main limbs"},
+                            {"spread", .55, 0, 1, "limb angle: 0 upright along a tall trunk, 1 level from a low fork"},
+                            {"gnarl", .4, 0, 1, "0 straight limbs, 1 crooked"},
+                            {"droop", 0, 0, 1, "hanging strands of leaves (weeping trees)"},
+                            {"clumps", .5, 0, 1, "outline: 0 smooth, 1 broken into leaf masses"},
+                            {"fullness", .8, .1, 1, "how densely the crown is leaved"},
+                            {"leaf", .05, .015, .15, "leaf spray length against the height"},
+                            {"leaf_aspect", .6, .12, 1, "leaf width against its length"},
+                            {"marks", 0, 0, 1, "dark marks on the bark (birch)"},
                             {"flowers", 0, 0, 1, "share of the crown in blossom"},
                             {"deciduous", 1, 0, 1, "1 turns in autumn and is bare in winter"}},
                            {"bark", "leaves", "flowers", "berries"},
                            {{"bark", 0x5e4433}, {"leaves", 0x4e8a3a}, {"flowers", 0xf4c2cf}, {"berries", 0xa3262e}}};
 
 Growth broadleaf(const Design& d, Rng& r) {
-  const double H = d.get("height"), tr = d.get("trunk") * H, bole = d.get("bole") * H;
-  const double CR = d.get("crown_width") * H / 2, ch = (H - bole) / 2, spread = d.get("spread");
-  const double clumps = d.get("clumps"), full = d.get("fullness"), droop = d.get("droop");
+  const double H = d.get("height");
+  // A sapling is slender, upright and sparse with few limbs; an ancient tree
+  // is stout, wide and crooked with a thinning crown.
+  const double young = std::max(0.0, 1 - 2 * d.get("age")), old = std::max(0.0, 2 * d.get("age") - 1);
+  const double tr = d.get("trunk") * H * (1 - .45 * young) * (1 + .43 * old);
+  const double bole = d.get("bole") * H * (1 - .3 * young), spread = d.get("spread") * (1 - .6 * young);
+  const double CR = d.get("crown_width") * H / 2 * (1 - .42 * young) * (1 + .14 * old);
+  const double gnarl = std::min(1.2, d.get("gnarl") * (1 - .3 * young) * (1 + .5 * old)), droop = d.get("droop");
+  const double clumps = d.get("clumps"), full = d.get("fullness") * (1 - .2 * old) * (1 - .45 * young);
+  const int limbs = std::max(2, int(std::lround(d.get("branches") * (1 - .42 * young))));
+  const double ch = (H - bole) / 2;
   Growth g;
-  g.wood_cell = std::max(tr * .45, H * .012), g.wood_blend = tr * .7;
-  const double rc = std::max(CR, ch) * (.62 - .3 * clumps) * (.75 + .25 * full);
-  g.leaf_cell = std::max(rc / 2.6, H * .025), g.leaf_blend = rc * .28;
-  const double thin = g.wood_cell * .6;
-  // Trunk with a root flare and a slight bend up to the fork.
-  V3 fork{(r() - .5) * tr * 1.5, bole + ch * (.15 + .25 * (1 - spread)), (r() - .5) * tr * 1.5};
-  g.wood.push_back(part({0, -.3 * tr, 0}, {0, H * .04, 0}, tr * 1.3, tr, "bark"));
-  g.wood.push_back(part({0, H * .05, 0}, fork, tr, tr * .82, "bark"));
-  std::vector<V3> tips;
-  const int nb = int(std::lround(d.get("branches")));
-  const double el0 = 1.35 - 1.15 * spread;
-  for (int i = 0; i < nb; ++i) {
-    double az = i * kTau / nb + (r() - .5) * .8, el = el0 + (r() - .5) * .3;
-    double reach = CR * (.55 + .25 * r()), rise = std::min(reach * std::tan(el), H - rc * .7 - fork.y);
-    V3 end = fork + V3{std::sin(az) * reach, rise, std::cos(az) * reach};
-    g.wood.push_back(part(fork, end, std::max(thin, tr * .55), std::max(thin, tr * .28), "bark"));
-    for (int k = 0; k < 2; ++k) {
-      double a2 = az + (k ? .55 : -.55) + (r() - .5) * .3, e2 = el + .35 + r() * .2;
-      V3 tip = end + polar(a2, e2) * (CR * (.3 + .15 * r()));
-      tip.y = std::min(tip.y, H - rc * .6);
-      g.wood.push_back(part(end, tip, std::max(thin, tr * .26), thin, "bark"));
-      tips.push_back(tip);
-    }
-    tips.push_back(end);
+  Skeleton s;
+
+  Envelope e;
+  e.radius = {CR, ch, CR}, e.centre = {0, bole + ch, 0};
+  e.taper = d.get("crown_taper"), e.flat = .35, e.floor = bole * .75;
+  e.lump = .1 + .36 * clumps, e.grain = std::max(CR, ch) * (.75 - .25 * clumps), e.phase = r() * 50;
+
+  // The trunk runs into the crown as far as the limbs leave it upright.
+  Habit h;
+  h.step = H * .02;
+  const double leader = std::clamp(1.1 - 1.3 * spread, .1, .93), top = bole + leader * (H - bole);
+  s.add({0, 0, 0}, -1, true);
+  const double lean = .03 + .1 * gnarl;
+  V3 away = polar(r() * kTau, 0);
+  std::vector<int> trunk = stem(s, 0, unit(V3{0, 1, 0} + away * lean), top, h.step, .02 + .08 * gnarl, V3{0, 3, 0} - away * (lean * 2), true, r);
+  s.n[size_t(trunk.back())].closed = false;
+  const V3 head = s.n[size_t(trunk.back())].p;
+  e.centre.x = head.x * .7, e.centre.z = head.z * .7;
+  // Main limbs leave the trunk at the golden angle, the lower ones longer
+  // and more level.
+  const double el0 = 1.3 - 1.15 * spread, turn = r() * kTau, first = std::max(bole * .9, top - H * (.14 + .5 * leader));
+  for (int i = 0; i < limbs; ++i) {
+    double u = limbs > 1 ? double(i) / (limbs - 1) : 0, y = first + (top - first) * (.97 * u);
+    size_t k = std::min(trunk.size() - 1, size_t(std::max(0.0, y / top * double(trunk.size()) - 1)));
+    double az = turn + i * kGolden + (r() - .5) * .5, el = el0 + .3 * u + (r() - .5) * .25;
+    double reach = std::min(CR, H * .5) * (.55 - .25 * u * leader) * (.8 + .4 * r());
+    std::vector<int> limb = stem(s, trunk[k], polar(az, el), reach, h.step, .05 + .2 * gnarl, V3{0, .5 - .5 * spread, 0}, false, r);
+    for (size_t j = 0; j + 1 < limb.size() / 2; ++j) s.n[size_t(limb[j])].closed = true;
   }
-  if (spread < .45) {  // central leader
-    V3 top{fork.x * .5, H - rc * .8, fork.z * .5};
-    g.wood.push_back(part(fork, top, tr * .7, std::max(thin, tr * .25), "bark"));
-    tips.push_back(top);
-  }
-  // Leaf masses at the tips and through the crown.
-  const double lump = rc * .32, grain = rc * .55;
-  V3 centre{0, bole + ch, 0};
-  for (const V3& t : tips) {
-    double s = rc * (.8 + .35 * r()) * (1 - .5 * droop);
-    g.leaves.push_back(part(t, t + V3{(r() - .5) * s * .4, s * .25, (r() - .5) * s * .4}, s, s * .85, "leaves", lump, grain));
-  }
-  int fill = int((2 + 12 * clumps * full) * (1 - .7 * droop));
-  for (int i = 0; i < fill; ++i) {
-    double az = r() * kTau, rad = std::sqrt(r()) * CR * .7, y = (r() * 2 - 1) * ch * .55;
-    V3 p = centre + V3{std::sin(az) * rad, y, std::cos(az) * rad};
-    double s = rc * (.7 + .3 * r());
-    g.leaves.push_back(part(p, p + V3{0, s * .2, 0}, s, s * .9, "leaves", lump, grain));
-  }
-  if (droop > 0) {  // weeping: thin strands arch out over the crown's rim and fall
-    const int strands = int(40 + 90 * droop);
-    const double wide = std::max(.22, CR * .1);
-    for (int i = 0; i < strands; ++i) {
-      double az = i * 2.39996 + (r() - .5) * .3, rad = CR * (.55 + .4 * std::sqrt(r()));
-      double y0 = centre.y + ch * .85 * std::sqrt(std::max(0.0, 1 - rad * rad / (CR * CR * 1.1)));
-      double yb = y0 - droop * (y0 - H * (.06 + .1 * r())) * (.8 + .2 * r());
-      V3 out{std::sin(az), 0, std::cos(az)};
-      Ribbon s;
-      s.up = out, s.fold = .35;
-      for (int k = 6; k >= 0; --k) {  // bottom first: shading brightens up the strand
-        double t = k / 6.0;
-        s.spine.push_back(out * (rad + CR * .25 * (1 - std::pow(1 - t, 3))) + V3{0, y0 - (y0 - yb) * std::pow(t, 1.6), 0});
-        s.width.push_back(wide * (1 - .55 * t));
-      }
-      g.ribbons.push_back(s);
-    }
-  }
-  g.sway_floor = bole;
-  g.flowers = d.get("flowers") * .9;
+
+  h.sense = H * .22, h.kill = H * .038;
+  h.tropism = {0, .05 + .45 * (1 - spread), 0};
+  h.wobble = .12 + .5 * gnarl, h.kink = .02 + .12 * gnarl, h.fork_gap = H * (.06 + .16 * spread);
+  h.points = int(700 + 1100 * full * (1 - .5 * young)), h.limit = 2600;
+  colonize(s, e, h, r);
+  sag(s, (.05 + .12 * spread) / H, bole * .5);
+  relax(s, 2);
+  thicken(s, H * .0016, tr);
+  clothe(g, s, H, H * .0021, d.get("flare") * (1 - .6 * young) * (1 + .35 * old), d.get("marks"));
+
+  // As many sprays as it takes to cover the crown's surface.
+  Foliage f;
+  f.size = d.get("leaf") * H * (1 + .5 * young), f.aspect = d.get("leaf_aspect");
+  const double area = 4 * 3.1416 * std::pow((2 * std::pow(CR * ch, 1.6) + std::pow(CR, 3.2)) / 3, 1 / 1.6);
+  const double want = 2.6 * full * area * (1 - .65 * droop) / (.5 * f.size * f.size * f.aspect);
+  const double most = 5200;
+  f.count = int(std::min(want, most));
+  if (want > most) f.size *= std::pow(want / most, .4);
+  f.reach = 3, f.lift = droop > .2 ? -.5 * droop : .3;
+  f.strands = droop, f.low = H * .05, f.strand_length = H * .75 * droop;
+  dress(g, s, f, H, r);
+  g.soft = .72, g.flowers = d.get("flowers") * .95, g.sway_floor = bole;
   return g;
 }
 

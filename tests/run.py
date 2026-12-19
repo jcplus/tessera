@@ -1201,6 +1201,91 @@ def bodies_follow_archetypes():
         assert len(doc["meshes"]) == len({m["name"] for m in doc["meshes"]})
 
 
+def flora_meshes(w, name):
+    """Triangles per flora mesh of an exported world, and its instances."""
+    out = os.path.join(TMP, name + ".zip")
+    w.export(out, formats=["glb", "instances"])
+    with zipfile.ZipFile(out) as z:
+        doc, placed = glb_json(z.read("scene.glb")), json.loads(z.read("instances.json"))
+    tris = {m["name"]: doc["accessors"][m["primitives"][0]["indices"]]["count"] // 3 for m in doc["meshes"] if m["name"].startswith("flora.")}
+    return tris, placed
+
+
+@test
+def woodland_grows_in_layers():
+    kinds = {}
+    for climate in ["temperate", "boreal", "tropical", "mediterranean", "desert", "polar"]:
+        with Tessera(size=97, seed=3) as w:
+            w.call("terrain.generate", amplitude=4)
+            r = w.call("flora.forest", circle={"x": 48, "z": 48, "r": 44}, climate=climate, seed=5)
+            assert r["changed"] == r["total"] > 10 and r["climate"] == climate, r
+            kinds[climate] = r["kinds"]
+            if climate != "temperate":
+                continue
+            # Canopy trees of all ages keep clear of each other; undergrowth is there too.
+            looks = w.call("flora.look")["looks"]
+            first = w.call("save")["records"]["flora.instances"]
+            ids = {"oak": 0, "maple": 7, "birch": 6, "fern": 21}
+            width = {ids[k]: looks[k]["params"]["crown_width"] for k in ("oak", "maple", "birch")}
+            trees = [t for t in first if t[0] in width]
+            assert len(trees) > 15, len(trees)
+            for i, a in enumerate(trees):
+                for b in trees[:i]:
+                    need = 0.6 * (width[a[0]] * a[3] + width[b[0]] * b[3]) / 2
+                    assert math.hypot(a[1] - b[1], a[2] - b[2]) > need, (a, b)
+            share = [t[3] / looks["oak"]["params"]["height"] for t in trees if t[0] == 0]
+            assert min(share) < 0.8 and max(share) > 0.95, share
+            ferns = [t for t in first if t[0] == ids["fern"]]
+            near = sum(min(math.hypot(t[1] - f[1], t[2] - f[2]) for t in first if t[0] in (0, 6, 7, 10, 11, 12)) < 9 for f in ferns)
+            assert near > 0.8 * len(ferns) > 0, (near, len(ferns))
+            # Same seed, same wood; growing again keeps what stands.
+            w.call("flora.reset")
+            w.call("flora.forest", circle={"x": 48, "z": 48, "r": 44}, climate=climate, seed=5)
+            assert w.call("save")["records"]["flora.instances"] == first
+            w.call("flora.forest", circle={"x": 48, "z": 48, "r": 44}, climate=climate, seed=6)
+            assert w.call("save")["records"]["flora.instances"][:len(first)] == first
+    assert {"oak", "maple", "fern"} <= set(kinds["temperate"]), kinds
+    assert "spruce" in kinds["boreal"] and "palm" in kinds["tropical"] and "cactus" in kinds["desert"], kinds
+    assert not {"oak", "palm"} & set(kinds["boreal"]) and sum(kinds["polar"].values()) < sum(kinds["temperate"].values()), kinds
+    # The climate comes from the planet unless given; bad input changes nothing.
+    with Tessera(size=65) as w:
+        w.call("planet.anchor", climate="boreal")
+        assert w.call("flora.forest", circle={"x": 32, "z": 32, "r": 25})["climate"] == "boreal"
+        total = w.call("flora.stats")["total"]
+        for op, bad in [("forest", {"circle": {"x": 32, "z": 32, "r": 9}, "climate": "lunar"}), ("detail", {"level": 3}), ("detail", {"level": "high"})]:
+            try:
+                w.call("flora." + op, bad)
+                raise AssertionError("accepted " + json.dumps(bad))
+            except TesseraError:
+                pass
+        assert w.call("flora.stats")["total"] == total
+
+
+@test
+def plants_show_age_season_and_detail():
+    with Tessera(size=97, seed=3) as w:
+        for x, size in [(20, 4), (45, 12), (75, 16)]:
+            w.call("flora.plant", points=[[x, 30]], kind="oak", size=size)
+        w.call("flora.plant", points=[[20, 70], [45, 70], [75, 70]], kind="spruce")
+        w.call("weather.reset", day_of_year=200)
+        w.call("flora.detail", level=1)
+        summer, placed = flora_meshes(w, "summer")
+        stages = {p["mesh"].rsplit(".", 1)[-1] for p in placed if p["mesh"].startswith("flora.oak")}
+        assert "young" in stages and "old" in stages and len(stages) == 3, stages
+        w.call("flora.detail", level=0.2)
+        coarse, _ = flora_meshes(w, "coarse")
+        assert set(coarse) == set(summer) and all(coarse[k] < 0.5 * summer[k] for k in summer), (coarse, summer)
+        with Tessera(size=97) as v:
+            v.call("load", data=w.call("save"))
+            assert v.call("flora.detail")["level"] == 0.2
+        # Leaves fall in winter; evergreens keep theirs.
+        w.call("flora.detail", level=1)
+        w.call("weather.reset", day_of_year=15)
+        winter, _ = flora_meshes(w, "winter")
+        for k in summer:
+            assert winter[k] == summer[k] if "spruce" in k else 0 < winter[k] < 0.85 * summer[k], (k, winter[k], summer[k])
+
+
 @test
 def plants_follow_archetypes():
     with Tessera(size=97, seed=2) as w:
@@ -1245,9 +1330,9 @@ def plants_follow_archetypes():
             tris = doc["accessors"][prim["indices"]]["count"] // 3
             box = doc["accessors"][prim["attributes"]["POSITION"]]
             low, high = box["min"][1], box["max"][1]
-            assert 10 <= tris <= 12000, (m["name"], tris)
+            assert 10 <= tris <= 32000, (m["name"], tris)
             assert -0.12 * high < low < 0.05 * high + 0.1, (m["name"], low, high)
-        # Looks survive save and load; the seasons still tint broadleaf trees.
+        # Looks survive save and load.
         state = w.call("save")
         with Tessera(size=97) as v:
             v.call("load", data=state)
