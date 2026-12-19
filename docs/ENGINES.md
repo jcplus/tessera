@@ -126,6 +126,8 @@ Villagers living in the settlement: sleep, work, evening gathering and walks on 
 | `people.stats` | Counts by activity. | — |
 | `people.looks` | Read or replace the pool of looks people are drawn from (biped bodies). Returns the pool and the biped catalogue. | `bodies`: list of preset names or {preset\|archetype:"biped", params, colors}<br>`reset`: bool: back to the pool made from the world seed |
 | `people.schedule` | The day plan in hours. | — |
+| `people.joints` | The biped joint table: every joint's degrees of freedom about anatomical axes in degrees from the default pose, with range, comfort angle and stiffness (null where not yet set), the couplings between them and the counts still unset. | — |
+| `people.passive` | Passive mechanics of the biped at a pose: each degree of freedom's stiffness (N*m/rad, changing with the pose where the table has passive terms), the passive torque (N*m) where defined, coupled stiffness between degrees of freedom that share a two-joint term, and those still unset. | `pose`: object: degree of freedom (as in people.joints, e.g. "knee_r.flexion") -> degrees from the default pose; missing ones are 0 |
 
 ## physics
 

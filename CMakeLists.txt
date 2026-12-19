@@ -47,8 +47,21 @@ endif()
 add_library(tessera_kernel OBJECT ${KERNEL_SOURCES})
 target_include_directories(tessera_kernel PUBLIC include PRIVATE src/kernel)
 
+# Joint tables: data files compiled in as byte arrays, rewritten only when they change.
+set(joint_tables "${CMAKE_CURRENT_BINARY_DIR}/joint_tables.inc")
+set(joint_text "")
+foreach(table biped)
+  set(table_file "${CMAKE_CURRENT_SOURCE_DIR}/src/body/joints/${table}.json")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${table_file}")
+  file(READ "${table_file}" table_hex HEX)
+  string(REGEX REPLACE "(..)" "0x\\1," table_bytes "${table_hex}")
+  string(APPEND joint_text "static constexpr unsigned char ${table}_joints[] = {${table_bytes}0};\n")
+endforeach()
+file(WRITE "${joint_tables}.new" "${joint_text}")
+configure_file("${joint_tables}.new" "${joint_tables}" COPYONLY)
+target_include_directories(tessera_kernel PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+
 if(TESSERA_VULKAN)
-  target_include_directories(tessera_kernel PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
   target_link_libraries(tessera_kernel PRIVATE Vulkan::Vulkan)
 endif()
 

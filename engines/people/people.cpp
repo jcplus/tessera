@@ -11,6 +11,7 @@
 #include <map>
 
 #include "tessera/body/body.hpp"
+#include "tessera/body/joints.hpp"
 #include "tessera/kernel.hpp"
 
 namespace tessera {
@@ -94,6 +95,10 @@ class People : public Engine {
     o["looks"] = op_spec("Read or replace the pool of looks people are drawn from (biped bodies). Returns the pool and the biped catalogue.",
                          Json::parse(R"J({"bodies":"list of preset names or {preset|archetype:\"biped\", params, colors}","reset":"bool: back to the pool made from the world seed"})J"));
     o["schedule"] = op_spec("The day plan in hours.", Json::object());
+    o["joints"] = op_spec("The biped joint table: every joint's degrees of freedom about anatomical axes in degrees from the default pose, with range, comfort angle and stiffness (null where not yet set), the couplings between them and the counts still unset.",
+                          Json::object());
+    o["passive"] = op_spec("Passive mechanics of the biped at a pose: each degree of freedom's stiffness (N*m/rad, changing with the pose where the table has passive terms), the passive torque (N*m) where defined, coupled stiffness between degrees of freedom that share a two-joint term, and those still unset.",
+                           Json::parse(R"({"pose":"object: degree of freedom (as in people.joints, e.g. \"knee_r.flexion\") -> degrees from the default pose; missing ones are 0"})"));
     return d;
   }
 
@@ -160,6 +165,8 @@ class People : public Engine {
       return out;
     }
     if (op == "stats") return stats();
+    if (op == "joints") return body::joint_table("biped");
+    if (op == "passive") return body::passive_state("biped", a.get("pose"));
     if (op == "looks") {
       if (a.has("bodies")) {
         if (!a.get("bodies").is_array() || !a.get("bodies").size()) throw Error("bodies must be a non-empty list");
