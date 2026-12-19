@@ -8,7 +8,7 @@
 #include <map>
 #include <unordered_map>
 
-#include "tessera/kernel.hpp"
+#include "relief.hpp"
 
 namespace tessera {
 namespace {
@@ -39,22 +39,23 @@ class Terrain : public Engine {
     d["name"] = "terrain";
     d["version"] = kVersion;
     d["summary"] = "Height field and surface cover: brushes, regions, routes, generation and import.";
-    d["reads"] = Json::list(std::vector<std::string>{"weather.snow (display only)"});
-    d["writes"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover"});
+    d["reads"] = Json::list(std::vector<std::string>{"weather.snow (display only)", "settlement.edge (display only)", "settlement.spill (display only)"});
+    d["writes"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "terrain.drainage"});
     d["presents"] = true;
     Json& o = d["ops"];
     o["reset"] = op_spec("Flat terrain.", Json::parse(R"({"size":"samples per side, 17..8193","height":"metres, default 0","min":"lowest height, default -28","max":"highest height, default 28"})"));
     o["brush"] = op_spec("One soft dab.", Json::parse(R"({"x":"metres","z":"metres","radius":"default 4","soft":"edge softness 0.05..1, default 0.7","amount":"strength, default 0.5","tool":"raise|lower|smooth|level|rough|reset|grass|dirt|sand|rock|snow","target":"height for level"})"));
     o["stroke"] = op_spec("Dabs along a path, spaced by arc length.", Json::parse(R"({"path":"[[x,z],...]","spacing":"default radius*0.3","...":"same as brush"})"));
     o["region"] = op_spec("Shape a closed area once.", Json::parse(R"({"tool":"area|mesa|hills|terrace|level|reset|smooth|grass|dirt|sand|rock|snow","path":"closed [[x,z],...]","circle":"or {x,z,r}","amount":"metres, positive raises, negative lowers","radius":"edge falloff and relief scale, default 6","soft":"default 0.7","target":"height for level"})"));
-    o["route"] = op_spec("Shape along a line once.", Json::parse(R"({"tool":"ridge|valley|channel|ramp|road","path":"[[x,z],...]","radius":"half width, default 4","soft":"default 0.7","amount":"metres"})"));
-    o["generate"] = op_spec("Procedural relief added to the current heights. A preset sets the defaults, then erodes and paints the surface.",
-                            Json::parse(R"({"preset":"plains|hills|mountains|coast; optional","side":"coast: north|south|east|west where the sea is, default east","amplitude":"metres, default 12","scale":"feature size in metres, default 64","octaves":"default 5","seed":"default world seed","island":"fade to the rim, default false","ridged":"default false","erode":"droplets, default by preset","paint":"paint the surface afterwards, default true with a preset"})"));
+    o["route"] = op_spec("Shape along a line once.", Json::parse(R"({"tool":"ridge|valley|channel|ramp|road","path":"[[x,z],...]","radius":"half width, default 4","soft":"default 0.7","amount":"metres","grade":"road: steepest rise along it, default 0.15"})"));
+    o["generate"] = op_spec("Procedural relief added to the current heights. A preset is a landscape cut by rivers that drain off the map, with its surface painted and terrain.drainage filled, rivers from beyond the map included; without one the relief is plain noise.",
+                            Json::parse(R"({"preset":"plains|hills|mountains|coast; optional","side":"coast: north|south|east|west where the sea is, default east","amplitude":"metres above and below the middle, default 12 or by preset","scale":"feature size in metres, default 64","octaves":"default 5","seed":"default world seed","island":"sea all around, default false","ridged":"default false","erode":"droplets afterwards for fine gullies, default 0","paint":"paint the surface afterwards, default true with a preset"})"));
     o["erode"] = op_spec("Droplet erosion: rain carves gullies and lays sediment in the valleys.", Json::parse(R"({"droplets":"default size*size/2, at most 2000000","strength":"0..1, default 0.5","seed":"default world seed"})"));
     o["paint"] = op_spec("Surface cover from the shape of the land: rock on steep ground, sand at the shore, dirt on scree, snow above the snow line, grass elsewhere.",
                          Json::parse(R"({"snowline":"altitude in metres; default from planet.state latitude","shore":"sand band height above water, default 1.2","rock_slope":"rise per metre for rock, default 0.9","keep":"keep existing cover where it is stronger, default false"})"));
     o["set"] = op_spec("Replace heights from data or a file.", Json::parse(R"({"heights":"size*size numbers","path":"or a .r16 / .f32 file","min":"r16 low","max":"r16 high"})"));
     o["sample"] = op_spec("Heights at points.", Json::parse(R"({"points":"[[x,z],...]"})"));
+    o["drainage"] = op_spec("Where water runs on the land as it stands: writes the area drained by every cell, rain on the map only, to terrain.drainage and reports hollows, the share of land draining into them, and how fast rivers flatten downstream (concavity, about 0.45 in nature).", Json());
     o["stats"] = op_spec("Size, height range and covered cells.", Json());
     return d;
   }
@@ -102,12 +103,13 @@ class Terrain : public Engine {
       if (!kSoils.count(tool) && std::none_of(std::begin(ok), std::end(ok), [&](const char* t) { return tool == t; }))
         throw Error("unknown route tool '" + tool + "'");
       double r = radius(a, 4);
+      if (tool == "road") return done(ctx, road(ctx, path, r, a));
       auto patch = corridor(ctx, path, r);
       return done(ctx, patch.empty() ? 0 : shape(ctx, tool, patch, path, a, r));
     }
     if (op == "generate") {
-      Json r = done(ctx, generate(ctx, a));
-      r["preset"] = a.text("preset", "none");
+      Json r = generate(ctx, a);
+      ctx.touch("terrain.height");
       return r;
     }
     if (op == "erode") return done(ctx, erode(ctx, a));
@@ -121,6 +123,7 @@ class Terrain : public Engine {
       return r;
     }
     if (op == "stats") return stats(ctx);
+    if (op == "drainage") return drainage(ctx);
     throw Error("terrain has no op '" + op + "'");
   }
 
@@ -132,6 +135,8 @@ class Terrain : public Engine {
     const Channel* cover = ctx.find("terrain.cover");
     const Channel* depth = ctx.find("hydro.depth");
     const Channel* snow = ctx.find("weather.snow");
+    const Channel* edge = ctx.find("settlement.edge");    // metres inside a road
+    const Channel* spill = ctx.find("settlement.spill");  // earth and stones beside roads
     Mesh m;
     m.name = "terrain";
     m.positions.resize(size_t(n) * n * 3);
@@ -159,11 +164,95 @@ class Terrain : public Engine {
       for (int j = 0; j < 3; ++j) {
         double c = rgb[j] * tint[j];
         if (cover) c = c * (1 - a) + cover->cell(k)[j] * a;
+        if (spill) c += (spill->cell(k)[j] - c) * spill->cell(k)[3];
         if (snow && snow->n == n) c += (.93 - c) * clamp(snow->data[k] * 25, 0, 1);
         m.colors[k * 3 + j] = float(std::pow(clamp(c, 0, 1), 2.2));
       }
     }
+    lay_blocks(m, h, edge, depth);
     scene.add(std::move(m));
+  }
+
+  // Draws even ground with larger triangles and leaves out the ground that
+  // roads replace and buildings hide. Cells that hold a road are divided the
+  // way the road is, so that both are cut along the same line.
+  static void lay_blocks(Mesh& m, const std::vector<float>& h, const Channel* roads, const Channel* depth) {
+    const int n = int(std::lround(std::sqrt(double(h.size()))));
+    std::vector<float> edge(h.size(), -1);
+    Blocks beds(n);
+    if (roads)
+      for (size_t k = 0; k < h.size(); ++k) edge[k] = roads->data[k * 2], beds.size[k] = uint8_t(roads->data[k * 2 + 1]);
+    Blocks ground(n);
+    for (size_t k = 0; k < h.size(); ++k)
+      if (beds.size[k]) ground.size[k] = Blocks::kInner;
+    ground.fill(8, [&](int x, int z, int s) {
+      if (s == 1) return true;
+      int buried = 0;
+      for (int j = 0; j <= s; ++j)
+        for (int i = 0; i <= s; ++i) buried += edge[size_t(z + j) * n + x + i] >= kBuried;
+      if (buried) return buried == (s + 1) * (s + 1);
+      if (!ground.straight(x, z, s, [&](size_t k) { return double(h[k]); }, .012)) return false;
+      for (size_t c = 0; c < 3; ++c)
+        if (!ground.straight(x, z, s, [&](size_t k) { return double(m.colors[k * 3 + c]); }, .035)) return false;
+      return true;
+    });
+    auto bed_corner = beds.corners(true), corner = ground.corners(false);
+    beds.each([&](int x, int z, int s) {  // sides shared with a road's cells
+      for (int j = 0; j <= s; ++j)
+        for (int i = 0; i <= s; ++i)
+          if (i % s == 0 || j % s == 0) corner[size_t(z + j) * n + x + i] |= bed_corner[size_t(z + j) * n + x + i];
+    });
+    m.indices.clear();
+    auto add = [&](int a, int b, int c) { m.indices.insert(m.indices.end(), {uint32_t(a), uint32_t(b), uint32_t(c)}); };
+    ground.triangles(corner, add);
+    beds.triangles(bed_corner, add);
+    std::vector<uint32_t> kept;
+    kept.reserve(m.indices.size());
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> cuts;  // points shared by neighbouring triangles
+    for (size_t t = 0; t < m.indices.size(); t += 3) {
+      const uint32_t* v = &m.indices[t];
+      double f[3];
+      int buried = 0, in = 0;
+      bool deck = false;
+      for (int i = 0; i < 3; ++i) buried += edge[v[i]] >= kBuried, deck |= depth && depth->data[v[i]] > kWet;
+      if (buried == 3) continue;
+      for (int i = 0; i < 3; ++i) f[i] = edge[v[i]] >= kBuried ? -1 : edge[v[i]], in += f[i] > 0;
+      if (in == 3 && !deck) continue;
+      if (!in || deck) {
+        kept.insert(kept.end(), v, v + 3);
+        continue;
+      }
+      Piece p = Piece::whole().keep(f, -1);
+      uint32_t ids[16];
+      for (int i = 0; i < p.count; ++i) {
+        const auto& w = p.at[size_t(i)];
+        int a = -1, b = -1;
+        for (int k = 0; k < 3; ++k)
+          if (w[size_t(k)] > 0) (a < 0 ? a : b) = k;
+        if (b < 0) {
+          ids[i] = v[a];
+          continue;
+        }
+        auto [it, added] = cuts.emplace(std::minmax(v[a], v[b]), uint32_t(m.positions.size() / 3));
+        ids[i] = it->second;
+        if (!added) continue;
+        for (auto* list : {&m.positions, &m.normals, &m.colors})
+          for (int k = 0; k < 3; ++k) list->push_back(float((*list)[v[a] * 3 + size_t(k)] * w[size_t(a)] + (*list)[v[b] * 3 + size_t(k)] * w[size_t(b)]));
+      }
+      for (int i = 1; i + 1 < p.count; ++i) kept.insert(kept.end(), {ids[0], ids[i], ids[i + 1]});
+    }
+    // Drop the points no triangle uses any more.
+    std::vector<uint32_t> id(m.positions.size() / 3, UINT32_MAX);
+    uint32_t count = 0;
+    for (uint32_t i : kept) id[i] = 0;
+    for (size_t i = 0; i < id.size(); ++i) {
+      if (id[i]) continue;
+      id[i] = count++;
+      for (auto* list : {&m.positions, &m.normals, &m.colors}) std::copy_n(list->begin() + long(i * 3), 3, list->begin() + long(id[i]) * 3);
+    }
+    for (auto* list : {&m.positions, &m.normals, &m.colors}) list->resize(size_t(count) * 3);
+    for (uint32_t& i : kept) i = id[i];
+    m.indices = std::move(kept);
   }
 
   Json save(const Context&) const override {
@@ -308,7 +397,7 @@ class Terrain : public Engine {
     auto& h = ctx.channel("terrain.height").data;
     auto& cover = ctx.channel("terrain.cover", 4);
     const std::vector<float> before = h;
-    double delta = a.num("amount", id == "road" || id == "terrace" ? 0 : 4);
+    double delta = a.num("amount", id == "terrace" ? 0 : 4);
     double soft = clamp(a.num("soft", .7), .05, 1), target = a.num("target", 0);
     double first = before[ctx.index(path.front().x, path.front().z)], last = before[ctx.index(path.back().x, path.back().z)];
     double amount = id == "ridge" ? std::max(0.0, delta) : (id == "channel" || id == "valley") ? std::min(0.0, delta) : delta;
@@ -323,7 +412,6 @@ class Terrain : public Engine {
       else if (id == "valley") y += amount * fade;
       else if (id == "channel") y += (std::min(p.grade, p.base) + amount - p.base) * fade;
       else if (id == "ramp") y += (first + (last + amount - first) * p.t - p.base) * fade;
-      else if (id == "road") y += (p.grade - p.base) * fade, coat(cover, p.k, "dirt", eased((p.d / r - .2) / .28));
       else if (id == "level") y += (target - p.base) * fade;
       else if (id == "reset") y *= 1 - fade;
       else if (id == "smooth") y += (average(before, n, p.k) - p.base) * fade;
@@ -333,33 +421,50 @@ class Terrain : public Engine {
     return int(patch.size());
   }
 
-  struct Preset {
-    const char* name;
-    double amplitude, scale;
-    int octaves;
-    bool ridged;
-    int droplets_per_cell2;  // droplets per 100 cells
-  };
-  static constexpr Preset kPresets[] = {
-      {"plains", 3, 90, 4, false, 10}, {"hills", 10, 60, 5, false, 40}, {"mountains", 26, 70, 6, true, 70}, {"coast", 7, 55, 5, false, 30}};
+  // A dirt road: level across, cut into and filled onto the hillside.
+  int road(Context& ctx, const std::vector<Vec2>& path, double r, const Json& a) {
+    double grade = a.num("grade", .15);
+    if (grade < .01 || grade > 1) throw Error("grade must be 0.01..1");
+    auto& h = ctx.channel("terrain.height").data;
+    auto& cover = ctx.channel("terrain.cover", 4);
+    const std::vector<float> before = h;
+    const Channel* depth = ctx.find("hydro.depth");
+    build_road_beds(ctx.n, h, {{path, r * .8, grade, .04, std::max(2.0, r)}}, std::vector<uint8_t>(h.size(), 0), depth ? &depth->data : nullptr);
+    for (const Area& c : fill_band(ctx.n, path, r)) coat(cover, c.k, "dirt", eased((c.d / r - .1) / .28));
+    int cells = 0;
+    for (size_t k = 0; k < h.size(); ++k) h[k] = clip(h[k]), cells += h[k] != before[k];
+    return cells;
+  }
 
-  int generate(Context& ctx, const Json& a) {
+  Json generate(Context& ctx, const Json& a) {
     const int n = ctx.n;
-    const Preset* pre = nullptr;
+    Json r = Json::object();
+    r["cells"] = n * n, r["preset"] = a.text("preset", "none");
+    const terrain::Landform* pre = nullptr;
     if (a.has("preset")) {
-      std::string want = a.text("preset", "");
-      for (const auto& p : kPresets)
-        if (want == p.name) pre = &p;
-      if (!pre) throw Error("unknown preset '" + want + "' (plains, hills, mountains, coast)");
+      pre = terrain::landform(a.text("preset", ""));
+      if (!pre) throw Error("unknown preset '" + a.text("preset", "") + "' (plains, hills, mountains, coast)");
     }
     std::string side = a.text("side", "east");
     if (side != "north" && side != "south" && side != "east" && side != "west") throw Error("side must be north, south, east or west");
     double amp = a.num("amplitude", pre ? pre->amplitude : 12), scale = std::max(2.0, a.num("scale", pre ? pre->scale : 64));
     int octaves = std::clamp(a.integer("octaves", pre ? pre->octaves : 5), 1, 10);
     bool island = a.flag("island", false), ridged = a.flag("ridged", pre ? pre->ridged : false);
-    int droplets = a.integer("erode", pre ? pre->droplets_per_cell2 * n * n / 100 : 0);
+    int droplets = a.integer("erode", 0);
     if (droplets < 0 || droplets > 2000000) throw Error("erode must be 0..2000000 droplets");
-    bool coast = pre && std::string(pre->name) == "coast";
+    if (pre && amp <= 0) throw Error("a preset needs an amplitude above 0");
+    if (pre) {
+      terrain::ReliefOptions opt;
+      opt.seed = uint32_t(a.num("seed", ctx.seed)), opt.amplitude = amp, opt.scale = scale, opt.octaves = octaves, opt.ridged = ridged;
+      opt.sea = island ? 'i' : std::string(pre->name) == "coast" ? side[0] : 0;
+      std::vector<float> inflow;
+      auto relief = terrain::river_relief(n, *pre, opt, inflow);
+      auto& h = ctx.channel("terrain.height").data;
+      for (size_t k = 0; k < h.size(); ++k) h[k] = clip(h[k] + relief[k]);
+      finish(ctx, a, droplets, true);
+      r["drainage"] = drainage(ctx, &inflow);
+      return r;
+    }
     Rng rng(uint32_t(a.num("seed", ctx.seed)));
     std::vector<float> field(256 * 256);
     for (auto& f : field) f = float(rng() * 2 - 1);
@@ -384,21 +489,60 @@ class Terrain : public Engine {
           double dx = 2.0 * x / (n - 1) - 1, dz = 2.0 * z / (n - 1) - 1;
           v = v * .6 + .55 - std::pow(std::hypot(dx, dz), 2.2) * 1.1;
         }
-        if (coast) {
-          // Land on one side falling below sea level on the other.
-          double t = side == "east" ? double(x) / (n - 1) : side == "west" ? 1 - double(x) / (n - 1) : side == "south" ? double(z) / (n - 1) : 1 - double(z) / (n - 1);
-          v = v * .5 + .7 - 1.9 * std::pow(std::max(0.0, t - .25), 1.3);
-        }
         int k = z * n + x;
         h[k] = clip(h[k] + amp * v);
       }
+    finish(ctx, a, droplets, false);
+    return r;
+  }
+  void finish(Context& ctx, const Json& a, int droplets, bool painted) {
     if (droplets) {
       Json e = Json::object();
       e["droplets"] = droplets, e["seed"] = a.num("seed", ctx.seed) + 1;
       erode(ctx, e);
     }
-    if (a.flag("paint", pre != nullptr)) paint(ctx, Json::object());
-    return n * n;
+    if (a.flag("paint", painted)) paint(ctx, Json::object());
+  }
+
+  // Flow of water over the land as it stands.
+  Json drainage(Context& ctx, const std::vector<float>* inflow = nullptr) {
+    const int n = ctx.n;
+    auto& h = ctx.channel("terrain.height").data;
+    auto flow = terrain::route_flow(n, 1, h, terrain::rim(n), inflow);
+    ctx.channel("terrain.drainage").data = flow.area;
+    ctx.touch("terrain.drainage");
+    // Cells under the rim of a hollow, and what drains into them.
+    std::vector<float> level = h;
+    std::vector<uint8_t> caught(h.size(), 0);
+    int pits = 0, hollow = 0, trapped = 0;
+    for (int k : flow.order) {
+      int r = flow.receiver[size_t(k)];
+      if (r != k && level[size_t(r)] > level[size_t(k)]) level[size_t(k)] = level[size_t(r)];
+      bool under = level[size_t(k)] > h[size_t(k)] + 1e-4f;
+      hollow += under, caught[size_t(k)] = under || (r != k && caught[size_t(r)]), trapped += caught[size_t(k)];
+    }
+    double sx = 0, sy = 0, sxx = 0, sxy = 0;
+    int m = 0;
+    for (int z = 1; z + 1 < n; ++z)
+      for (int x = 1; x + 1 < n; ++x) {
+        size_t k = size_t(z) * n + x;
+        bool low = true;
+        for (int j = -1; j <= 1; ++j)
+          for (int i = -1; i <= 1; ++i)
+            if (i || j) low &= h[k + size_t(i + j * n)] > h[k];
+        pits += low;
+        size_t r = size_t(flow.receiver[k]);
+        double d = std::hypot(double(r % size_t(n)) - x, double(r / size_t(n)) - z), slope = (h[k] - h[r]) / d;
+        if (flow.area[k] < 500 || slope < 1e-4) continue;
+        double lx = std::log(double(flow.area[k])), ly = std::log(slope);
+        sx += lx, sy += ly, sxx += lx * lx, sxy += lx * ly, ++m;
+      }
+    Json r = Json::object();
+    r["pits"] = pits, r["hollow_cells"] = hollow, r["trapped_share"] = double(trapped) / double(h.size());
+    double den = m * sxx - sx * sx;
+    r["concavity"] = den > 0 ? -(m * sxy - sx * sy) / den : 0.0;
+    r["largest"] = double(*std::max_element(flow.area.begin(), flow.area.end()));
+    return r;
   }
 
   // Droplets run downhill with inertia, pick up soil where they speed up and
@@ -494,12 +638,22 @@ class Terrain : public Engine {
               if (jx >= 0 && jz >= 0 && jx < n && jz < n) water[size_t(jz) * n + jx] = std::max(water[size_t(jz) * n + jx], top);
             }
         }
+    // Steepness over a few metres, so that crests share the cover of their flanks.
+    std::vector<float> tilt(h.size());
+    for (int z = 0; z < n; ++z)
+      for (int x = 0; x < n; ++x) {
+        int x0 = std::max(0, x - 1), x1 = std::min(n - 1, x + 1), z0 = std::max(0, z - 1), z1 = std::min(n - 1, z + 1);
+        tilt[size_t(z) * n + x] = float(std::hypot((h[z * n + x1] - h[z * n + x0]) / (x1 - x0), (h[z1 * n + x] - h[z0 * n + x]) / (z1 - z0)));
+      }
     int counts[5] = {0, 0, 0, 0, 0};  // grass dirt sand rock snow
     for (int z = 0; z < n; ++z)
       for (int x = 0; x < n; ++x) {
         int k = z * n + x;
-        int x0 = std::max(0, x - 1), x1 = std::min(n - 1, x + 1), z0 = std::max(0, z - 1), z1 = std::min(n - 1, z + 1);
-        double slope = std::hypot((h[z * n + x1] - h[z * n + x0]) / (x1 - x0), (h[z1 * n + x] - h[z0 * n + x]) / (z1 - z0));
+        double slope = 0;
+        int near = 0;
+        for (int j = std::max(0, z - 2); j <= std::min(n - 1, z + 2); ++j)
+          for (int i = std::max(0, x - 2); i <= std::min(n - 1, x + 2); ++i) slope += tilt[size_t(j) * n + i], ++near;
+        slope /= near;
         double above = h[k] - water[k], altitude = elevation + h[k];
         double w_rock = clamp((slope - steep * .7) / (steep * .6), 0, 1);
         double w_dirt = clamp((slope - steep * .4) / (steep * .4), 0, 1) * (1 - w_rock) * .7;

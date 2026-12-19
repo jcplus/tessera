@@ -186,8 +186,8 @@ Shared renderer: draws render packets from all engines to PNG, CPU or GPU.
 
 Roads and buildings: whole places laid out by the planet's population and climate, single buildings, castles.
 
-- 读取：`terrain.height`, `hydro.depth`, `flora.instances`, `planet.state`
-- 写入：`settlement.sites`, `settlement.roads`, `terrain.height (level roads and platforms)`, `flora.instances`
+- 读取：`terrain.height`, `terrain.cover`, `hydro.depth`, `flora.instances`, `planet.state`
+- 写入：`settlement.sites`, `settlement.roads`, `settlement.edge`, `settlement.spill`, `terrain.height (level roads and platforms)`, `flora.instances`
 - 自带 present（渲染数据包）：是
 - styles：`alpine`, `nordic`, `temperate`, `mediterranean`, `desert`, `tropical`, `brick`, `concrete`, `glass`
 - types：`house`, `farmhouse`, `barn`, `terrace`, `shop`, `inn`, `chapel`, `apartment`, `office`, `gate`, `keep`, `tower`, `wall`, `well`
@@ -195,8 +195,9 @@ Roads and buildings: whole places laid out by the planet's population and climat
 | 操作 | 说明 | 参数 |
 | --- | --- | --- |
 | `settlement.reset` | Remove all buildings and roads. | — |
-| `settlement.develop` | Lay out a place: roads, then lots along them, then buildings that face the road. | `density`: auto (planet.state population) \| rural \| village \| town \| city<br>`style`: auto (planet climate) \| alpine \| nordic \| temperate \| mediterranean \| desert \| tropical<br>`circle`: {x,z,r} area, default the whole map<br>`path`: or a closed area [[x,z],...]<br>`angle`: street grid direction in degrees (town, city)<br>`seed`: int<br>`clear`: remove plants in the way, default true<br>`level`: level road beds and building platforms, default true |
-| `settlement.road` | Add one road. | `class`: arterial\|street\|road\|lane\|alley\|track\|path, default street<br>`path`: [[x,z],...]<br>`from`: or [x,z], routed over the land<br>`to`: [x,z]<br>`width`: metres, default by class<br>`level`: default true |
+| `settlement.develop` | Lay out a place: roads, then lots along them, then buildings that face the road. | `density`: auto (planet.state population) \| rural \| village \| town \| city<br>`style`: auto (planet climate) \| alpine \| nordic \| temperate \| mediterranean \| desert \| tropical<br>`circle`: {x,z,r} area, default the whole map<br>`path`: or a closed area [[x,z],...]<br>`angle`: street grid direction in degrees (town, city)<br>`seed`: int<br>`clear`: remove plants in the way, default true<br>`level`: level road beds and building platforms, default true<br>`age`: years since the roads were built or repaired, 0..200, default 8 |
+| `settlement.road` | Add one road. | `class`: arterial\|street\|road\|lane\|alley\|track\|path, default street<br>`path`: [[x,z],...]<br>`from`: or [x,z], routed over the land<br>`to`: [x,z]<br>`width`: metres, default by class<br>`level`: default true<br>`surface`: asphalt\|concrete\|stone\|gravel\|earth\|mud, default by class<br>`age`: years since it was built or repaired, 0..200, default 8 |
+| `settlement.wear` | Let roads age or repair them: they crack, fray and shed more with the years, loose surfaces soonest. | `years`: years to add, -200..200<br>`age`: or the age to set, 0..200; 0 is as new<br>`group`: group id, default every road |
 | `settlement.place` | Place one building, a castle or a rampart. | `mode`: single\|castle\|rampart<br>`x`: centre or start<br>`z`: centre or start<br>`to`: {x,z} end of a rampart<br>`type`: building type<br>`style`: building style<br>`w`: width<br>`d`: depth<br>`floors`: 1..40<br>`yaw`: degrees; without it a single building turns its door to the nearest road<br>`theme`: castle colours 0..2<br>`extent`: castle radius, default 16<br>`seed`: castle variant<br>`clear`: remove plants in the footprint<br>`fortify`: castle walls, default true<br>`strict`: reject if any piece fails |
 | `settlement.solid` | Manifold: export one watertight building or a local terrain boolean, without editing the map. | `index`: zero-based settlement.sites index, default 0<br>`operation`: building (default), union, intersection, above (building minus terrain), cut (terrain minus building)<br>`margin`: local terrain patch margin in metres, 0..64, default 2<br>`format`: mesh (indexed positions and triangles), obj or glb (base64) |
 | `settlement.remove` | Remove a group of buildings and roads. | `group`: group id |
@@ -206,8 +207,8 @@ Roads and buildings: whole places laid out by the planet's population and climat
 
 Height field and surface cover: brushes, regions, routes, generation and import.
 
-- 读取：`weather.snow (display only)`
-- 写入：`terrain.height`, `terrain.cover`
+- 读取：`weather.snow (display only)`, `settlement.edge (display only)`, `settlement.spill (display only)`
+- 写入：`terrain.height`, `terrain.cover`, `terrain.drainage`
 - 自带 present（渲染数据包）：是
 
 | 操作 | 说明 | 参数 |
@@ -216,12 +217,13 @@ Height field and surface cover: brushes, regions, routes, generation and import.
 | `terrain.brush` | One soft dab. | `x`: metres<br>`z`: metres<br>`radius`: default 4<br>`soft`: edge softness 0.05..1, default 0.7<br>`amount`: strength, default 0.5<br>`tool`: raise\|lower\|smooth\|level\|rough\|reset\|grass\|dirt\|sand\|rock\|snow<br>`target`: height for level |
 | `terrain.stroke` | Dabs along a path, spaced by arc length. | `path`: [[x,z],...]<br>`spacing`: default radius*0.3<br>`...`: same as brush |
 | `terrain.region` | Shape a closed area once. | `tool`: area\|mesa\|hills\|terrace\|level\|reset\|smooth\|grass\|dirt\|sand\|rock\|snow<br>`path`: closed [[x,z],...]<br>`circle`: or {x,z,r}<br>`amount`: metres, positive raises, negative lowers<br>`radius`: edge falloff and relief scale, default 6<br>`soft`: default 0.7<br>`target`: height for level |
-| `terrain.route` | Shape along a line once. | `tool`: ridge\|valley\|channel\|ramp\|road<br>`path`: [[x,z],...]<br>`radius`: half width, default 4<br>`soft`: default 0.7<br>`amount`: metres |
-| `terrain.generate` | Procedural relief added to the current heights. A preset sets the defaults, then erodes and paints the surface. | `preset`: plains\|hills\|mountains\|coast; optional<br>`side`: coast: north\|south\|east\|west where the sea is, default east<br>`amplitude`: metres, default 12<br>`scale`: feature size in metres, default 64<br>`octaves`: default 5<br>`seed`: default world seed<br>`island`: fade to the rim, default false<br>`ridged`: default false<br>`erode`: droplets, default by preset<br>`paint`: paint the surface afterwards, default true with a preset |
+| `terrain.route` | Shape along a line once. | `tool`: ridge\|valley\|channel\|ramp\|road<br>`path`: [[x,z],...]<br>`radius`: half width, default 4<br>`soft`: default 0.7<br>`amount`: metres<br>`grade`: road: steepest rise along it, default 0.15 |
+| `terrain.generate` | Procedural relief added to the current heights. A preset is a landscape cut by rivers that drain off the map, with its surface painted and terrain.drainage filled, rivers from beyond the map included; without one the relief is plain noise. | `preset`: plains\|hills\|mountains\|coast; optional<br>`side`: coast: north\|south\|east\|west where the sea is, default east<br>`amplitude`: metres above and below the middle, default 12 or by preset<br>`scale`: feature size in metres, default 64<br>`octaves`: default 5<br>`seed`: default world seed<br>`island`: sea all around, default false<br>`ridged`: default false<br>`erode`: droplets afterwards for fine gullies, default 0<br>`paint`: paint the surface afterwards, default true with a preset |
 | `terrain.erode` | Droplet erosion: rain carves gullies and lays sediment in the valleys. | `droplets`: default size*size/2, at most 2000000<br>`strength`: 0..1, default 0.5<br>`seed`: default world seed |
 | `terrain.paint` | Surface cover from the shape of the land: rock on steep ground, sand at the shore, dirt on scree, snow above the snow line, grass elsewhere. | `snowline`: altitude in metres; default from planet.state latitude<br>`shore`: sand band height above water, default 1.2<br>`rock_slope`: rise per metre for rock, default 0.9<br>`keep`: keep existing cover where it is stronger, default false |
 | `terrain.set` | Replace heights from data or a file. | `heights`: size*size numbers<br>`path`: or a .r16 / .f32 file<br>`min`: r16 low<br>`max`: r16 high |
 | `terrain.sample` | Heights at points. | `points`: [[x,z],...] |
+| `terrain.drainage` | Where water runs on the land as it stands: writes the area drained by every cell, rain on the map only, to terrain.drainage and reports hollows, the share of land draining into them, and how fast rivers flatten downstream (concavity, about 0.45 in nature). | — |
 | `terrain.stats` | Size, height range and covered cells. | — |
 
 ## weather

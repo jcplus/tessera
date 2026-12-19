@@ -14,6 +14,10 @@ Json Settlement::add_road(Context& ctx, const Json& a, std::vector<Site>& sites,
   if (cls < 0) throw Error("unknown road class '" + a.text("class", "") + "'");
   double width = a.num("width", kRoads[cls].width);
   if (width < 1 || width > 40) throw Error("width must be 1..40");
+  std::string surface = a.text("surface", kSurfaces[kRoads[cls].surface].id);
+  if (surface_index(surface) < 0) throw Error("unknown surface '" + surface + "'");
+  double age = a.num("age", Road().age);
+  if (!(age >= 0 && age <= 200)) throw Error("age must be 0..200");
   std::vector<Vec2> path;
   auto inside = [&](Vec2 p) { return p.x >= 0 && p.z >= 0 && p.x <= n - 1 && p.z <= n - 1; };
   if (a.has("path")) {
@@ -23,7 +27,7 @@ Json Settlement::add_road(Context& ctx, const Json& a, std::vector<Site>& sites,
     auto f = read_path(Json::list(std::vector<Json>{a.get("from")})), t = read_path(Json::list(std::vector<Json>{a.get("to")}));
     if (f.empty() || t.empty()) throw Error("from and to are [x,z]");
     if (!inside(f[0]) || !inside(t[0])) throw Error("road ends must lie on the map");
-    path = route(ctx, f[0], t[0], 40);
+    path = route(ctx, f[0], t[0], cls);
   } else throw Error("road needs path or from and to");
   for (const Vec2& p : path)
     if (!inside(p)) throw Error("road points must lie on the map");
@@ -31,12 +35,15 @@ Json Settlement::add_road(Context& ctx, const Json& a, std::vector<Site>& sites,
     for (const Vec2& p : resample(path, 1))
       if (occupies(s, p.x, p.z, width / 2 - .2)) throw Error("the road runs into a building");
   size_t first = roads.size();
-  roads.push_back({cls, width, path, group});
-  if (a.flag("level", true)) level_roads(ctx, roads, first);
+  roads.push_back({cls, width, path, group, surface_index(surface), age});
+  bool level = a.flag("level", true);
+  RoadBedReport bed;
+  if (level) bed = level_roads(ctx, roads, first, sites);
   int cut = clear_plants(ctx, {}, roads, first);
   write(ctx, sites, roads);
   Json out = Json::object();
   out["ok"] = true, out["group"] = group, out["road"] = first, out["length"] = length(path), out["plants_cleared"] = cut;
+  if (level) out["earthwork"] = to_json(bed);
   return out;
 }
 
@@ -132,11 +139,17 @@ Json Settlement::place(Context& ctx, const Json& a, std::vector<Site>& sites, st
     size_t first = roads.size();
     roads.insert(roads.end(), lanes.begin(), lanes.end());
     roads.insert(roads.end(), paths.begin(), paths.end());
-    if (a.flag("level", true))
+    bool level = a.flag("level", true);
+    if (level) {
+      std::vector<Site> all_sites = sites;
+      all_sites.insert(all_sites.end(), added.begin(), added.end());
+      auto keep = bed_mask(ctx.n, {roads.begin(), roads.begin() + long(first)});
       for (const Site& s : added)
-        if (!is_fort(s.type)) level_site(ctx, s, g.reserved);
+        if (!is_fort(s.type)) level_site(ctx, s, keep, all_sites, mode == "single" && !paths.empty() ? door_reach(s, {roads.begin(), roads.begin() + long(first)}) : 1e9);
+    }
     cut = clear_plants(ctx, added, roads, first);
     sites.insert(sites.end(), added.begin(), added.end());
+    if (level) level_roads(ctx, roads, first, sites);
     write(ctx, sites, roads);
   } else ctx.notes.push_back("nothing placed; level the ground, move away from water, roads and plants, or pass clear:true");
   Json r = Json::object();

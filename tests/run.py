@@ -65,6 +65,18 @@ def glb_json(data):
     return json.loads(data[20:20 + size])
 
 
+def glb_accessor(data, doc, index):
+    """Values of one glb accessor as a flat list."""
+    size = struct.unpack("<I", data[12:16])[0]
+    binary = data[20 + size + 8:]
+    a = doc["accessors"][index]
+    v = doc["bufferViews"][a["bufferView"]]
+    comps = {"SCALAR": 1, "VEC3": 3, "VEC4": 4, "MAT4": 16}[a["type"]]
+    fmt = {5126: "f", 5123: "H", 5125: "I"}[a["componentType"]]
+    count = a["count"] * comps
+    return struct.unpack_from("<%d%s" % (count, fmt), binary, v["byteOffset"])
+
+
 @test
 def describe_is_complete():
     with Tessera() as w:
@@ -1175,6 +1187,199 @@ def roads_shape_the_ground():
                 pass
 
 
+def hillside(w, n, slope):
+    h, _ = w.channel("terrain.height")
+    for z in range(n):
+        for x in range(n):
+            h[z * n + x] = (z - n // 2) * slope
+    return h
+
+
+@test
+def roads_lie_level_on_a_hillside():
+    n = 129
+    limits = {"arterial": 0.02, "street": 0.02, "road": 0.03, "lane": 0.04, "alley": 0.02, "track": 0.05, "path": 0.06}
+    for slope in (0.015, 0.2, 0.4, 0.8):
+        for cls, limit in limits.items():
+            with Tessera(size=n) as w:
+                w.call("terrain.reset", height=0, min=-200, max=200)
+                h = hillside(w, n, slope)
+                r = w.call("settlement.road", path=[[10, 64], [118, 64]], **{"class": cls})
+                half = record(w, "settlement.roads")[0]["width"] / 2
+
+                def at(z, x=64):
+                    i = int(z)
+                    return h[i * n + x] + (h[(i + 1) * n + x] - h[i * n + x]) * (z - i)
+                tilt = (at(64 + half) - at(64 - half)) / (2 * half)
+                # Gentle land keeps its own tilt; steeper land is levelled to the limit.
+                assert abs(tilt - min(slope, limit)) < 0.002, (cls, slope, tilt)
+                assert all(abs(at(64 + half * k / 4) - at(64) - tilt * half * k / 4) < 0.01 for k in range(-4, 5))
+                work = r["earthwork"]
+                if slope == 0.8:  # fill does not hold here: cut into the hillside only
+                    assert work["benched"] > 90 and work["fill"] < 0.2 * work["cut"], (cls, work)
+                if slope == 0.2:
+                    assert work["benched"] == 0 and 0.5 < work["fill"] / work["cut"] < 2, (cls, work)
+    with Tessera(size=n) as w:
+        w.call("terrain.reset", height=0, min=-200, max=200)
+        h = hillside(w, n, 0.4)
+        w.call("terrain.route", tool="road", path=[[10, 64], [118, 64]], radius=5)
+        assert abs(h[68 * n + 64] - h[60 * n + 64]) / 8 < 0.045
+        try:
+            w.call("terrain.route", tool="road", path=[[10, 64], [118, 64]], grade=3)
+            raise AssertionError("must reject the grade")
+        except TesseraError:
+            pass
+
+
+@test
+def roads_climb_within_their_grade():
+    n = 193
+    with Tessera(size=n) as w:
+        w.call("terrain.reset", height=0, min=-200, max=200)
+        h = hillside(w, n, 0.25)
+        r = w.call("settlement.road", **{"from": [96, 40], "to": [96, 150], "class": "road"})
+        assert r["length"] > 200, "the road winds up instead of climbing straight"
+        assert r["earthwork"]["max_grade"] <= 0.11, r
+        # A lane joining it later leaves the bed as it is.
+        road = record(w, "settlement.roads")[0]
+        cells = {int(round(z)) * n + int(round(x)) for x, z in road["path"]}
+        before = {k: h[k] for k in cells}
+        x, z = road["path"][len(road["path"]) // 2]
+        w.call("settlement.road", path=[[x, z], [x + (40 if x < 96 else -40), z]], **{"class": "lane"})
+        assert all(h[k] == y for k, y in before.items())
+
+
+def glb_meshes(w):
+    """name -> (positions, indices) of every mesh in the exported scene."""
+    data = base64.b64decode([f for f in w.export(formats=["glb"])["files"] if f["path"].endswith(".glb")][0]["base64"])
+    doc, out = glb_json(data), {}
+    for m in doc["meshes"]:
+        p = m["primitives"][0]
+        out[m["name"]] = (glb_accessor(data, doc, p["attributes"]["POSITION"]), glb_accessor(data, doc, p["indices"]))
+    return out
+
+
+def seen_from_above(p, ix):
+    """Area of the triangles projected on the ground."""
+    total = 0
+    for t in range(0, len(ix), 3):
+        a, b, c = (3 * i for i in ix[t:t + 3])
+        total += abs((p[b] - p[a]) * (p[c + 2] - p[a + 2]) - (p[b + 2] - p[a + 2]) * (p[c] - p[a])) / 2
+    return total
+
+
+@test
+def roads_replace_the_ground_under_them():
+    """Ground and road surface tile the map: nothing is drawn twice and no gap opens along a road."""
+    n = 97
+    with Tessera(size=n, seed=3) as w:
+        w.call("terrain.generate", preset="hills", seed=3)
+        whole = len(glb_meshes(w)["terrain"][1])
+        # No paint or cracks on these, so every face is surface.
+        for cls, path in (("lane", [[4, 30], [92, 40]]), ("track", [[50, 4], [40, 92]]), ("path", [[46, 60], [80, 70]])):
+            w.call("settlement.road", path=path, **{"class": cls})
+        for age in (0, 30):
+            w.call("settlement.wear", age=age)
+            m = glb_meshes(w)
+            (ground, gi), (road, ri) = m["terrain"], m["settlement.roads"]
+            assert seen_from_above(road, ri) > 600
+            area = seen_from_above(ground, gi) + seen_from_above(road, ri)
+            assert abs(area - (n - 1) ** 2) < 1, area
+            edges = {}
+            for t in range(0, len(gi), 3):
+                for a, b in ((0, 1), (1, 2), (2, 0)):
+                    e = tuple(sorted((gi[t + a], gi[t + b])))
+                    edges[e] = edges.get(e, 0) + 1
+            near = {}
+            for i in range(0, len(road), 3):
+                near.setdefault((int(road[i]), int(road[i + 2])), []).append(road[i:i + 3])
+            for v in {v for e, k in edges.items() if k == 1 for v in e}:
+                x, y, z = ground[3 * v:3 * v + 3]
+                if min(x, z) <= 0 or max(x, z) >= n - 1:
+                    continue
+                around = [q for i in (-1, 0, 1) for j in (-1, 0, 1) for q in near.get((int(x) + i, int(z) + j), [])]
+                assert any(abs(q[0] - x) + abs(q[1] - y) + abs(q[2] - z) < 0.01 for q in around), ("gap", x, y, z)
+        # Ground hidden by a building is left out; removing everything restores the map.
+        w.call("settlement.reset")
+        assert len(glb_meshes(w)["terrain"][1]) <= whole * 1.2
+        w.call("terrain.reset", height=1)
+        w.call("settlement.place", type="barn", x=48, z=48, w=20, d=20)
+        assert 250 < (n - 1) ** 2 - seen_from_above(*glb_meshes(w)["terrain"]) <= 400
+        w.call("settlement.reset")
+        assert abs((n - 1) ** 2 - seen_from_above(*glb_meshes(w)["terrain"])) < 1e-3
+
+
+@test
+def roads_shed_and_wear_by_material():
+    """Loose surfaces scatter further and wear sooner than hard ones; a new road has no cracks or holes."""
+    n = 97
+    def beside(surface):
+        with Tessera(size=n, seed=3) as w:
+            w.call("terrain.reset", height=1)
+            w.call("settlement.road", path=[[2, 48], [94, 48]], width=6, surface=surface, **{"class": "lane"})
+            spill, comps = w.channel("settlement.spill")
+            assert comps == (n, 4)
+            return sum(spill[(z * n + x) * 4 + 3] for z in (53, 54) for x in range(10, 86))
+    asphalt, gravel, mud = beside("asphalt"), beside("gravel"), beside("mud")
+    assert mud > gravel > 4 * asphalt, (asphalt, gravel, mud)
+    with Tessera(size=n, seed=3) as w:
+        w.call("terrain.reset", height=1)
+        w.call("settlement.road", path=[[2, 48], [94, 48]], age=0, **{"class": "road"})
+        w.call("settlement.road", path=[[48, 48], [48, 94]], age=0, **{"class": "track"})
+        new = len(glb_meshes(w)["settlement.roads"][1])
+        wear = w.call("settlement.wear", years=10)["wear"]
+        assert 0 < wear["asphalt"] < 0.4 < 0.9 < wear["earth"], wear
+        old = w.call("settlement.wear", years=40)["wear"]
+        assert old["asphalt"] > 0.9
+        assert len(glb_meshes(w)["settlement.roads"][1]) > new
+        assert {r["age"] for r in record(w, "settlement.roads")} == {50}
+        assert w.call("settlement.wear", age=0)["wear"]["earth"] == 0
+        for op, bad in (("wear", {}), ("wear", {"years": 1, "age": 1}), ("wear", {"age": -1}), ("wear", {"years": 900}),
+                        ("road", {"path": [[1, 1], [40, 9]], "surface": "cheese"}), ("road", {"path": [[1, 1], [40, 9]], "age": -3}),
+                        ("develop", {"age": 500})):
+            try:
+                w.call("settlement." + op, **bad)
+                raise AssertionError("must reject %s %r" % (op, bad))
+            except TesseraError:
+                pass
+
+
+@test
+def land_is_cut_by_rivers():
+    n = 257
+    for preset, steepest in (("plains", 0.25), ("hills", 0.65), ("mountains", 1.2)):
+        fall, beyond = [], 0
+        for seed in (4, 6, 9):
+            with Tessera(size=n, seed=seed) as w:
+                made = w.call("terrain.generate", preset=preset)["drainage"]
+                land = w.call("terrain.drainage")
+                h = list(w.channel("terrain.height")[0])
+                assert land["pits"] == 0 and land["trapped_share"] == 0, (preset, seed, land)
+                assert made["largest"] >= land["largest"] >= 5000
+                beyond += made["largest"] - land["largest"]
+                slope = max(abs(h[z * n + x + 1] - h[z * n + x - 1]) / 2 for z in range(1, n - 1) for x in range(1, n - 1))
+                assert slope < steepest, (preset, seed, slope)
+                fall.append(made["concavity"])
+                if seed == 4:
+                    w.call("terrain.reset", height=0)
+                    w.call("terrain.generate", preset=preset)
+                    assert list(w.channel("terrain.height")[0]) == h, "same seed, same land"
+        assert 0.2 < sum(fall) / 3 < 0.6, (preset, fall)
+        assert beyond > 10000, "rivers come in from beyond the map"
+    with Tessera(size=97, seed=3) as w:
+        w.call("terrain.generate", preset="hills", island=True)
+        h, _ = w.channel("terrain.height")
+        assert max(h[i] for i in range(97)) < 0 < h[48 * 97 + 48]
+        # A hollow is reported with the land that drains into it.
+        w.call("terrain.reset", height=0)
+        for z in range(97):
+            for x in range(97):
+                h[z * 97 + x] = 10 - 0.1 * x - (3 if (x - 48) ** 2 + (z - 48) ** 2 < 25 else 0)
+        h[48 * 97 + 50] -= 1
+        land = w.call("terrain.drainage")
+        assert land["pits"] == 1 and land["hollow_cells"] > 40 and land["trapped_share"] > 0.03, land
+
+
 @test
 def navigation_paths():
     with Tessera(size=65) as w:
@@ -1187,18 +1392,6 @@ def navigation_paths():
         assert r["found"] and r["length"] > 82 and max(p[2] for p in r["points"]) > 50, r["length"]
         depth, (n, _) = w.channel("hydro.depth")
         assert all(depth[int(p[2]) * n + int(p[0])] <= 0.08 for p in r["points"]), "path crossed the water"
-
-
-def glb_accessor(data, doc, index):
-    """Values of one glb accessor as a flat list."""
-    size = struct.unpack("<I", data[12:16])[0]
-    binary = data[20 + size + 8:]
-    a = doc["accessors"][index]
-    v = doc["bufferViews"][a["bufferView"]]
-    comps = {"SCALAR": 1, "VEC3": 3, "VEC4": 4, "MAT4": 16}[a["type"]]
-    fmt = {5126: "f", 5123: "H", 5125: "I"}[a["componentType"]]
-    count = a["count"] * comps
-    return struct.unpack_from("<%d%s" % (count, fmt), binary, v["byteOffset"])
 
 
 @test

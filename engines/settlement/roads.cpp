@@ -1,6 +1,8 @@
-// Roads: classes, line helpers, routing over the land, road beds and the road mesh.
+// Roads: classes, line helpers, routing over the land and road beds.
 #include <algorithm>
 #include <cmath>
+#include <numeric>
+#include <queue>
 
 #include "settlement.hpp"
 
@@ -15,6 +17,7 @@ int road_class(const std::string& id) {
 Json to_json(const Road& r) {
   Json o = Json::object(), p = Json::array();
   o["class"] = kRoads[r.cls].id, o["width"] = r.width, o["group"] = r.group;
+  o["surface"] = surface_of(r).id, o["age"] = r.age;
   for (const Vec2& v : r.path) p.push(Json::list(std::vector<double>{std::round(v.x * 100) / 100, std::round(v.z * 100) / 100}));
   o["path"] = p;
   return o;
@@ -24,6 +27,7 @@ Road road_from(const Json& o) {
   Road r;
   r.cls = std::max(0, road_class(o.text("class", "street")));
   r.width = o.num("width", kRoads[r.cls].width), r.group = o.integer("group", 0);
+  r.surface = surface_index(o.text("surface", "")), r.age = o.num("age", r.age);
   r.path = read_path(o.get("path"));
   return r;
 }
@@ -32,22 +36,6 @@ double length(const std::vector<Vec2>& p) {
   double l = 0;
   for (size_t i = 1; i < p.size(); ++i) l += std::hypot(p[i].x - p[i - 1].x, p[i].z - p[i - 1].z);
   return l;
-}
-
-// Points every `step` metres along the line, ends included.
-std::vector<Vec2> resample(const std::vector<Vec2>& p, double step) {
-  std::vector<Vec2> out;
-  if (p.empty()) return out;
-  out.push_back(p[0]);
-  double carry = 0;
-  for (size_t i = 1; i < p.size(); ++i) {
-    double dx = p[i].x - p[i - 1].x, dz = p[i].z - p[i - 1].z, l = std::hypot(dx, dz);
-    double t = step - carry;
-    for (; t <= l; t += step) out.push_back({p[i - 1].x + dx * t / l, p[i - 1].z + dz * t / l});
-    carry = l - (t - step);
-  }
-  if (std::hypot(out.back().x - p.back().x, out.back().z - p.back().z) > step * .3) out.push_back(p.back());
-  return out;
 }
 
 double segment_distance(Vec2 p, Vec2 a, Vec2 b) {
@@ -63,150 +51,142 @@ double road_distance(const Road& r, Vec2 p) {
   return best;
 }
 
-// Road over the land from a to b, avoiding deep water and steep climbs.
-std::vector<Vec2> route(const Context& ctx, Vec2 a, Vec2 b, double slope_cost) {
-  const int n = ctx.n;
-  std::vector<uint8_t> blocked(size_t(n) * n, 0);
-  if (const Channel* d = ctx.find("hydro.depth"))
-    for (size_t k = 0; k < blocked.size(); ++k) blocked[k] = d->data[k] > .6f;
-  int from = ctx.index(a.x, a.z), to = ctx.index(b.x, b.z);
-  blocked[size_t(from)] = blocked[size_t(to)] = 0;
-  auto cells = trace_path(grid_search(ctx, blocked, from, to, 3, true, slope_cost), from, to);
-  if (cells.size() < 2) return {a, b};
+// Shortest path over a lattice whose links reach several nodes away, so that
+// a road can take any of 32 headings. The state holds the heading as well:
+// turns cost, and the grade of every link is judged over its whole length.
+std::vector<Vec2> route(const Context& ctx, Vec2 a, Vec2 b, int cls, const std::vector<uint8_t>* taken) {
+  const RoadClass& rc = kRoads[cls];
+  const Channel* depth = ctx.find("hydro.depth");
+  const double cell = std::max(3.0, (ctx.n - 1) / 160.0);
+  const int m = int((ctx.n - 1) / cell) + 1;
+  struct Link {
+    int x, z;
+    double len, dx, dz;
+  };
+  static const std::vector<Link> links = [] {
+    std::vector<Link> v;
+    for (int z = -3; z <= 3; ++z)
+      for (int x = -3; x <= 3; ++x)
+        if (std::gcd(x, z) == 1) v.push_back({x, z, std::hypot(x, z), x / std::hypot(x, z), z / std::hypot(x, z)});
+    return v;
+  }();
+  const int L = int(links.size());
+  auto node = [&](Vec2 p) { return std::clamp(int(std::lround(p.z / cell)), 0, m - 1) * m + std::clamp(int(std::lround(p.x / cell)), 0, m - 1); };
+  const int from = node(a), to = node(b);
+  if (from == to) return {a, b};
+  // Land as the road would meet it, without bumps shorter than its width.
+  std::vector<double> y(size_t(m) * m);
+  std::vector<uint8_t> wet(y.size(), 0), used(y.size(), 0);
+  for (int k = 0; k < m * m; ++k) {
+    double x = k % m * cell, z = k / m * cell;
+    for (int j = -1; j <= 1; ++j)
+      for (int i = -1; i <= 1; ++i) y[size_t(k)] += ctx.height(x + i * cell / 2, z + j * cell / 2) / 9;
+    if (taken) used[size_t(k)] = (*taken)[size_t(ctx.index(x, z))];
+    wet[size_t(k)] = depth && depth->data[size_t(ctx.index(x, z))] > .3f;
+  }
+  auto at = [&](int x, int z) { return y[size_t(std::clamp(z, 0, m - 1)) * m + std::clamp(x, 0, m - 1)]; };
+  std::vector<float> cost(y.size() * L, 1e30f);
+  std::vector<int> prev(cost.size(), -1);
+  using Item = std::pair<float, int>;
+  std::priority_queue<Item, std::vector<Item>, std::greater<>> open;
+  auto guess = [&](int k) { return float(std::hypot(k % m - to % m, k / m - to / m) * cell); };
+  int goal = -1;
+  auto relax = [&](int k, int heading, float base, int state) {
+    int x = k % m, z = k / m;
+    for (int l = 0; l < L; ++l) {
+      const Link& e = links[size_t(l)];
+      int jx = x + e.x, jz = z + e.z;
+      if (jx < 0 || jz < 0 || jx >= m || jz >= m) continue;
+      double turn = 0;
+      if (heading >= 0) {
+        double c = e.dx * links[size_t(heading)].dx + e.dz * links[size_t(heading)].dz;
+        // No bend tighter than the road can take; neighbouring headings always pass.
+        if (std::acos(clamp(c, -1, 1)) > std::max(.34, e.len * cell / (1.2 * rc.width))) continue;
+        turn = (1 - c) * 4 * rc.width;
+      }
+      int j = jz * m + jx, mx = x + (e.x + (e.x > 0)) / 2, mz = z + (e.z + (e.z > 0)) / 2;
+      double run = e.len * cell, rise = std::fabs(y[size_t(j)] - y[size_t(k)]) / run / rc.grade;
+      double gx = (at(mx + 1, mz) - at(mx - 1, mz)) / (2 * cell), gz = (at(mx, mz + 1) - at(mx, mz - 1)) / (2 * cell);
+      double side = std::fabs(gz * e.dx - gx * e.dz);
+      double rate = 1 + rise * rise + (rise > .9 ? 40 * (rise - .9) : 0) + 3 * side * side * rc.width / 5;
+      if (wet[size_t(j)] || wet[size_t(std::clamp(mz, 0, m - 1)) * m + std::clamp(mx, 0, m - 1)]) rate += 15;
+      if (used[size_t(j)]) rate += 5;
+      float c = float(base + run * rate + turn);
+      size_t q = size_t(j) * L + l;
+      if (c >= cost[q]) continue;
+      cost[q] = c, prev[q] = state;
+      open.push({c + guess(j), int(q)});
+    }
+  };
+  relax(from, -1, 0, -1);
+  while (!open.empty()) {
+    auto [f, q] = open.top();
+    open.pop();
+    int k = q / L;
+    if (k == to) {
+      goal = q;
+      break;
+    }
+    if (f > cost[size_t(q)] + guess(k) + 1e-3f) continue;
+    relax(k, q % L, cost[size_t(q)], q);
+  }
   std::vector<Vec2> p;
-  for (int k : cells) p.push_back({double(k % n), double(k / n)});
-  p.front() = a, p.back() = b;
-  for (int pass = 0; pass < 3; ++pass) {  // smooth the grid steps away
+  for (int q = goal; q >= 0; q = prev[size_t(q)]) p.push_back({(q / L) % m * cell, (q / L) / m * cell});
+  p.push_back(a);
+  std::reverse(p.begin(), p.end());
+  p.back() = b;
+  p = resample(p, 2);
+  for (int pass = 0; pass < 6; ++pass) {  // round the corners of the lattice
     std::vector<Vec2> q = p;
-    for (size_t i = 2; i + 2 < p.size(); ++i) {
+    for (size_t i = 1; i + 1 < p.size(); ++i) {
+      int r = int(std::min({size_t(2), i, p.size() - 1 - i}));
       double sx = 0, sz = 0;
-      for (int j = -2; j <= 2; ++j) sx += p[i + j].x, sz += p[i + j].z;
-      q[i] = {sx / 5, sz / 5};
+      for (int j = -r; j <= r; ++j) sx += p[size_t(int(i) + j)].x, sz += p[size_t(int(i) + j)].z;
+      q[i] = {sx / (2 * r + 1), sz / (2 * r + 1)};
     }
     p = q;
   }
   return resample(p, 3);
 }
 
-// Even out the ground under roads (flat across, smoothed along) and
-// blend the shoulders back into the land.
-void level_roads(Context& ctx, const std::vector<Road>& roads, size_t from) {
-  Channel* hc = ctx.find("terrain.height");
-  if (!hc) return;
-  const Channel* dc = ctx.find("hydro.depth");
-  const int n = ctx.n;
-  auto& h = hc->data;
-  std::vector<float> core_sum(h.size(), 0), core_n(h.size(), 0), edge_w(h.size(), 0), edge_y(h.size(), 0);
-  for (size_t i = from; i < roads.size(); ++i) {
-    const Road& r = roads[i];
-    if (r.cls == kPath) continue;
-    auto pts = resample(r.path, 1);
-    std::vector<double> y(pts.size()), s(pts.size());
-    for (size_t j = 0; j < pts.size(); ++j) y[j] = ctx.height(pts[j].x, pts[j].z);
-    for (int pass = 0; pass < 2; ++pass) {
-      for (size_t j = 0; j < y.size(); ++j) {
-        double sum = 0;
-        int c = 0;
-        for (int o = -6; o <= 6; ++o)
-          if (int(j) + o >= 0 && size_t(int(j) + o) < y.size()) sum += y[size_t(int(j) + o)], ++c;
-        s[j] = sum / c;
-      }
-      y = s;
-    }
-    double core = r.width / 2 + .5, edge = core + 2.5;
-    for (size_t j = 0; j < pts.size(); ++j) {
-      int x0 = std::max(0, int(pts[j].x - edge)), x1 = std::min(n - 1, int(pts[j].x + edge) + 1);
-      int z0 = std::max(0, int(pts[j].z - edge)), z1 = std::min(n - 1, int(pts[j].z + edge) + 1);
-      for (int z = z0; z <= z1; ++z)
-        for (int x = x0; x <= x1; ++x) {
-          double dd = std::hypot(x - pts[j].x, z - pts[j].z);
-          size_t k = size_t(z) * n + x;
-          if (dd <= core) core_sum[k] += float(y[j]), core_n[k] += 1;
-          else if (dd < edge) {
-            float wgt = float((edge - dd) / (edge - core));
-            if (wgt > edge_w[k]) edge_w[k] = wgt, edge_y[k] = float(y[j]);
-          }
-        }
-    }
-  }
-  for (size_t k = 0; k < h.size(); ++k) {
-    if (dc && dc->data[k] > .05f) continue;
-    if (core_n[k] > 0) h[k] = core_sum[k] / core_n[k];
-    else if (edge_w[k] > 0) h[k] += (edge_y[k] - h[k]) * edge_w[k];
-  }
-  ctx.touch("terrain.height");
+std::vector<uint8_t> bed_mask(int n, const std::vector<Road>& roads) {
+  std::vector<uint8_t> mask(size_t(n) * n, 0);
+  for (const Road& r : roads)
+    for (const Area& a : fill_band(n, r.path, r.width / 2 + 1.45)) mask[size_t(a.k)] = 1;
+  return mask;
 }
 
-// ------------------------------------------------------------- roads mesh
-Mesh road_mesh(const Context& ctx, const std::vector<Road>& roads) {
-  const int n = ctx.n;
+RoadBedReport level_roads(Context& ctx, const std::vector<Road>& roads, size_t from, const std::vector<Site>& sites) {
+  Channel* hc = ctx.find("terrain.height");
+  if (!hc) return {};
   const Channel* dc = ctx.find("hydro.depth");
-  // Which road owns each cell, to keep markings out of crossings.
-  std::vector<int> owner(size_t(n) * n, -1);
-  for (size_t i = 0; i < roads.size(); ++i) {
-    if (roads[i].cls == kPath) continue;
-    for (const Area& a : fill_band(n, roads[i].path, kRoads[roads[i].cls].carriage / 2 + 1)) {
-      int& o = owner[size_t(a.k)];
-      o = o == -1 ? int(i) : -2;
-    }
+  auto fixed = bed_mask(ctx.n, {roads.begin(), roads.begin() + long(from)});
+  for (const Site& s : sites) {
+    if (s.type == "gate") continue;
+    double r = std::hypot(s.w, s.d) / 2 + 2;
+    for (int z = std::max(0, int(s.z - r)); z <= std::min(ctx.n - 1, int(s.z + r)); ++z)
+      for (int x = std::max(0, int(s.x - r)); x <= std::min(ctx.n - 1, int(s.x + r)); ++x)
+        if (occupies(s, x, z, .6)) fixed[size_t(z) * ctx.n + x] = 1;
   }
-  Kit kit;
-  auto Y = [&](double x, double z) {
-    double h = ctx.height(clamp(x, 0, n - 1), clamp(z, 0, n - 1));
-    double d = dc ? dc->data[size_t(ctx.index(clamp(x, 0, n - 1), clamp(z, 0, n - 1)))] : 0;
-    return d > .05 ? h + d + .5 : h;  // a plain deck over water
-  };
-  for (size_t i = 0; i < roads.size(); ++i) {
-    const Road& rd = roads[i];
-    const RoadClass& rc = kRoads[rd.cls];
-    auto pts = resample(rd.path, 2);
-    if (pts.size() < 2) continue;
-    std::vector<Vec2> nrm(pts.size());
-    for (size_t j = 0; j < pts.size(); ++j) {
-      const Vec2 &a = pts[j ? j - 1 : 0], &b = pts[std::min(pts.size() - 1, j + 1)];
-      double tx = b.x - a.x, tz = b.z - a.z, l = std::max(1e-9, std::hypot(tx, tz));
-      nrm[j] = {-tz / l, tx / l};
-    }
-    double lift = .05 + .012 * (kPath - rd.cls), carriage = std::min(rc.carriage, rd.width);
-    auto strip = [&](size_t j, double o0, double o1, double up, uint32_t col) {
-      auto P = [&](size_t q, double o) {
-        double x = pts[q].x + nrm[q].x * o, z = pts[q].z + nrm[q].z * o;
-        return P3{x, Y(x, z) + up, z};
-      };
-      kit.quad(P(j, o0), P(j, o1), P(j + 1, o1), P(j + 1, o0), col);
-    };
-    for (size_t j = 0; j + 1 < pts.size(); ++j) {
-      strip(j, -carriage / 2, carriage / 2, lift, rc.surface);
-      if (rd.width > carriage + .5) {  // pavements behind kerbs
-        for (int s : {-1, 1}) {
-          double mid = s * (carriage + rd.width) / 4;
-          int o = owner[size_t(ctx.index(pts[j].x + nrm[j].x * mid, pts[j].z + nrm[j].z * mid))];
-          if (o != -1 && o != int(i)) continue;  // the pavement stops at a crossing
-          strip(j, s * carriage / 2, s * rd.width / 2, lift + .15, 0xb8b3a9);
-          auto K = [&](size_t q, double up) {
-            double x = pts[q].x + nrm[q].x * s * carriage / 2, z = pts[q].z + nrm[q].z * s * carriage / 2;
-            return P3{x, Y(x, z) + up, z};
-          };
-          kit.quad(K(j, lift), K(j + 1, lift), K(j + 1, lift + .15), K(j, lift + .15), 0x9a968e);
-        }
-      }
-      if (!rc.lanes) continue;
-      int k0 = ctx.index(pts[j].x, pts[j].z), k1 = ctx.index(pts[j + 1].x, pts[j + 1].z);
-      if (owner[size_t(k0)] != int(i) || owner[size_t(k1)] != int(i)) continue;
-      double up = lift + .02;
-      bool dash = j % 3 == 0;
-      if (rc.lanes >= 4) {
-        for (int s : {-1, 1}) strip(j, s * .1, s * .25, up, 0xe2b53c);
-        if (dash)
-          for (int s : {-1, 1}) strip(j, s * carriage / 4 - .07, s * carriage / 4 + .07, up, 0xf2f2f0);
-      } else if (dash) strip(j, -.07, .07, up, 0xf2f2f0);
-      if (rc.edges)
-        for (int s : {-1, 1}) strip(j, s * (carriage / 2 - .35), s * (carriage / 2 - .22), up, 0xf2f2f0);
-    }
+  std::vector<const Road*> order;
+  for (size_t i = from; i < roads.size(); ++i) order.push_back(&roads[i]);
+  std::stable_sort(order.begin(), order.end(), [](const Road* a, const Road* b) { return a->cls < b->cls; });
+  std::vector<RoadBed> beds;
+  for (const Road* r : order) {
+    const RoadClass& c = kRoads[r->cls];
+    beds.push_back({r->path, r->width / 2, c.grade, c.crossfall, c.depth});
   }
-  Mesh m = kit.b.done("");
-  m.double_sided = true;
-  return m;
+  auto report = build_road_beds(ctx.n, hc->data, beds, std::move(fixed), dc ? &dc->data : nullptr);
+  ctx.touch("terrain.height");
+  return report;
+}
+
+Json to_json(const RoadBedReport& r) {
+  Json o = Json::object();
+  auto cents = [](double v) { return std::round(v * 100) / 100; };
+  o["cut"] = std::round(r.cut), o["fill"] = std::round(r.fill), o["max_grade"] = cents(r.grade);
+  o["steepest_side"] = cents(r.side), o["benched"] = std::round(r.benched);
+  return o;
 }
 
 }  // namespace tessera::settlement

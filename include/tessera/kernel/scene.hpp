@@ -87,8 +87,10 @@ struct MeshBuilder {
   // Lumpy ellipsoid; colour blends from low (bottom) to high (top).
   void lobe(double cx, double cy, double cz, double rx, double ry, double rz, uint32_t low, uint32_t high, Rng& r, int seg = 9);
   void cone(double cx, double y0, double cz, double r0, double r1, double h, uint32_t col, uint32_t tip, int seg = 9);
-  // Axis-aligned box from its centre and full sizes, flat shaded.
-  void box(double cx, double cy, double cz, double sx, double sy, double sz, uint32_t col);
+  // Axis-aligned box from its centre and full sizes, flat shaded. Ends that
+  // stand on or in something else can be left out.
+  enum Open { kClosed = 0, kNoTop = 1, kNoBottom = 2 };
+  void box(double cx, double cy, double cz, double sx, double sy, double sz, uint32_t col, int open = kClosed);
   Mesh done(const std::string& name);
 };
 

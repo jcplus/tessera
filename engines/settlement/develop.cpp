@@ -65,6 +65,8 @@ Json Settlement::develop(Context& ctx, const Json& a, std::vector<Site>& sites, 
   }
   int si = style_index(style);
   if (si < 0 || si > 5) throw Error("style must be auto, alpine, nordic, temperate, mediterranean, desert or tropical");
+  double age = a.num("age", Road().age);
+  if (!(age >= 0 && age <= 200)) throw Error("age must be 0..200");
   uint32_t seed = uint32_t(a.num("seed", ctx.seed * 7 + 11));
   Rng r(seed);
   auto rr = [&](double lo, double hi) { return lo + (hi - lo) * r(); };
@@ -120,7 +122,31 @@ Json Settlement::develop(Context& ctx, const Json& a, std::vector<Site>& sites, 
     }
   } else {
     // A main road across the place, then side roads off it.
+    // It runs through the gentlest ground of the area, the way that climbs least.
+    if (g.h) {
+      double best = 1e30;
+      Vec2 spot = c;
+      for (double z = 24; z < n - 24; z += 6)
+        for (double x = 24; x < n - 24; x += 6) {
+          if (std::hypot(x - c.x, z - c.z) > R * .6 || !g.inside[size_t(ctx.index(x, z))]) continue;
+          double steep = 0;
+          for (int j = -20; j <= 20; j += 5)
+            for (int i = -20; i <= 20; i += 5)
+              steep += std::hypot(ctx.height(x + i + 2, z + j) - ctx.height(x + i - 2, z + j), ctx.height(x + i, z + j + 2) - ctx.height(x + i, z + j - 2)) / 4;
+          steep = steep / 81 + .2 * std::hypot(x - c.x, z - c.z) / R + (g.dep && g.dep->data[size_t(ctx.index(x, z))] > .1f ? 1 : 0);
+          if (steep < best) best = steep, spot = {x, z};
+        }
+      c = spot;
+    }
     double phi = a.has("angle") ? a.num("angle", 0) * pi / 180 : r() * pi;
+    if (g.h && !a.has("angle")) {
+      double best = 1e30, from = phi;
+      for (int i = 0; i < 12; ++i) {
+        double th = from + i * pi / 12, climb = 0;
+        for (double t = -60; t <= 60; t += 6) climb += std::fabs(ctx.height(c.x + std::cos(th) * t, c.z + std::sin(th) * t) - ctx.height(c.x, c.z));
+        if (climb < best - .5) best = climb, phi = th;
+      }
+    }
     Vec2 dir{std::cos(phi), std::sin(phi)};
     auto edge = [&](double sgn) {
       double t = 1e9;
@@ -131,7 +157,7 @@ Json Settlement::develop(Context& ctx, const Json& a, std::vector<Site>& sites, 
       return Vec2{c.x + dir.x * sgn * t, c.z + dir.z * sgn * t};
     };
     int main_cls = kCountry;
-    add_runs(route(ctx, edge(-1), edge(1), 40), main_cls, 1e9, true);
+    add_runs(route(ctx, edge(-1), edge(1), main_cls), main_cls, 1e9, true);
     size_t mains_end = roads.size();
     double main_len = 0;
     for (size_t i = first_road; i < mains_end; ++i) main_len += length(roads[i].path);
@@ -158,14 +184,23 @@ Json Settlement::develop(Context& ctx, const Json& a, std::vector<Site>& sites, 
         tgt.x = clamp(tgt.x, 6, n - 7), tgt.z = clamp(tgt.z, 6, n - 7);
         if (std::hypot(tgt.x - p.x, tgt.z - p.z) < 20) continue;
         size_t before = roads.size();
-        add_runs(route(ctx, p, tgt, 40), village ? kLane : kTrack, 1e9, false);
+        int cls = village ? kLane : kTrack;
+        auto taken = bed_mask(n, roads);
+        auto way = route(ctx, p, tgt, cls, &taken);
+        if (length(way) > 1.8 * std::hypot(tgt.x - p.x, tgt.z - p.z)) continue;  // too steep a hillside to be worth a road
+        bool tangled = false;  // a bend too close to another leg to fit both beds
+        for (size_t i = 0; i < way.size(); ++i)
+          for (size_t j = i + 2 + size_t(kRoads[cls].width); j < way.size(); ++j) tangled |= std::hypot(way[i].x - way[j].x, way[i].z - way[j].z) < kRoads[cls].width * 1.6 + 2;
+        if (tangled) continue;
+        add_runs(way, cls, 1e9, false);
         made |= roads.size() > before;
       }
       if (made) used.push_back(p.x), used.push_back(p.z), ++s;
     }
   }
   if (roads.size() == first_road) throw Error("no room for roads here: the area is under water, too steep or too small");
-  if (level) level_roads(ctx, roads, first_road);
+  RoadBedReport beds;
+  if (level) beds = level_roads(ctx, roads, first_road, sites);
   for (size_t i = first_road; i < roads.size(); ++i) reserve(g, roads[i], 0);
   // Lots along both sides of every road that takes frontages.
   std::vector<Lot> lots;
@@ -198,7 +233,7 @@ Json Settlement::develop(Context& ctx, const Json& a, std::vector<Site>& sites, 
   // Buildings.
   std::string town_style = style;
   std::vector<std::string> specials;
-  if (density == "village") specials = {"inn", "shop", "chapel"};
+  if (density == "village") specials = {"chapel", "inn", "shop"};
   if (density == "town") specials = {"chapel", "inn"};
   std::vector<Site> added;
   std::map<std::string, int> rejects;
@@ -315,11 +350,18 @@ Json Settlement::develop(Context& ctx, const Json& a, std::vector<Site>& sites, 
   int unconnected = 0;
   for (const Site& s : added)
     if (door_reach(s, all) > .6) ++unconnected;
-  if (level)
-    for (const Site& s : added) level_site(ctx, s, g.reserved);
+  if (level) {
+    auto keep = bed_mask(n, roads);
+    std::vector<Site> all_sites = sites;
+    all_sites.insert(all_sites.end(), added.begin(), added.end());
+    for (const Site& s : added) level_site(ctx, s, keep, all_sites, door_reach(s, roads));
+  }
+  const size_t first_path = roads.size();
   roads.insert(roads.end(), paths.begin(), paths.end());
   int cut = clear_plants(ctx, added, roads, first_road);
   sites.insert(sites.end(), added.begin(), added.end());
+  if (level) level_roads(ctx, roads, first_path, sites);
+  for (size_t i = first_road; i < roads.size(); ++i) roads[i].age = age;
   write(ctx, sites, roads);
   Json out = Json::object();
   out["ok"] = !added.empty();
@@ -328,6 +370,7 @@ Json Settlement::develop(Context& ctx, const Json& a, std::vector<Site>& sites, 
   double total = 0;
   for (size_t i = first_road; i < roads.size(); ++i) total += length(roads[i].path);
   out["road_length"] = std::round(total);
+  if (level) out["earthwork"] = to_json(beds);
   std::map<std::string, int> types;
   int tallest = 0;
   for (const Site& s : added) ++types[s.type], tallest = std::max(tallest, s.floors);
