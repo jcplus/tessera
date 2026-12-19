@@ -17,7 +17,7 @@ struct Shader {
 };
 #include "pipelines.inc"
 
-constexpr uint32_t slots = 6, maxDispatches = 1024;
+constexpr uint32_t slots = 8, maxDispatches = 1024;
 void check(VkResult result, const char* op) {
   if (result != VK_SUCCESS) throw Error(std::string(op) + ": VkResult " + std::to_string(result));
 }
@@ -310,7 +310,7 @@ std::string selftest() {
 
 bool raster(Program& p, const char*, const char*, Buffer& vertices, Buffer& indices, uint32_t count,
             Buffer& uniforms, int width, int height, const float clear[4], std::vector<uint8_t>& rgba,
-            std::string* error) {
+            std::string* error, const std::vector<Buffer*>& extra) {
   try {
     size_t pixels = size_t(width)*height;
     auto hits     = buffer(pixels*8);
@@ -323,6 +323,7 @@ bool raster(Program& p, const char*, const char*, Buffer& vertices, Buffer& indi
     uint32_t params[] = {uint32_t(width),uint32_t(height),count/3,color};
     std::memcpy(frame->data,params,sizeof params);
     std::vector<Buffer*> bindings{&vertices,&indices,&uniforms,hits.get(),output.get(),frame.get()};
+    bindings.insert(bindings.end(),extra.begin(),extra.end());
     Batch batch;
     batch.dispatch(p,"depth",bindings,count/3);
     batch.dispatch(p,"winner",bindings,count/3);
@@ -330,6 +331,24 @@ bool raster(Program& p, const char*, const char*, Buffer& vertices, Buffer& indi
     batch.run();
     auto* data = static_cast<uint8_t*>(output->data);
     rgba.assign(data,data+output->bytes);
+    return true;
+  } catch (const std::exception& e) {
+    if (error) *error = e.what();
+    return false;
+  }
+}
+
+bool depth_map(Program& p, const char*, Buffer& vertices, Buffer& indices, uint32_t count, Buffer& uniforms,
+               int size, Buffer& out, std::string* error) {
+  try {
+    auto frame = buffer(16);
+    uint32_t params[] = {uint32_t(size),uint32_t(size),count/3,0};
+    std::memcpy(frame->data,params,sizeof params);
+    auto* depth = static_cast<float*>(out.data);
+    std::fill(depth,depth+size_t(size)*size,1.f);
+    Batch batch;
+    batch.dispatch(p,"map",{&vertices,&indices,&uniforms,&out,frame.get()},count/3);
+    batch.run();
     return true;
   } catch (const std::exception& e) {
     if (error) *error = e.what();

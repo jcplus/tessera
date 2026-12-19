@@ -125,6 +125,81 @@ def gpu_raster_matches_cpu():
     assert diff < 5, diff
 
 
+def lit_rows(half=0.5, **options):
+    """A 4 m post, 1 m thick and 2 x half wide along z, on flat ground, seen straight down."""
+    n = 41
+    with Tessera("render", size=n, **options.pop("world", {})) as r:
+        def box(x0, x1, y0, y1, z0, z1):
+            p = [[x, y, z] for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)]
+            faces = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+            v = [c for f in faces for i in f for c in p[i]]
+            return v, [k * 4 + j for k in range(6) for j in (0, 1, 2, 0, 2, 3)]
+        ground = {"name": "ground", "positions": [0, 0, 0, 0, 0, 40, 40, 0, 40, 40, 0, 0], "indices": [0, 1, 2, 0, 2, 3]}
+        v, i = box(19.5, 20.5, 0, 4, 20 - half, 20 + half)
+        r.call("submit", meshes=[ground, {"name": "post", "positions": v, "indices": i}])
+        img = r.call("image", width=410, height=410, pitch=90, yaw=0, target=[20, 0, 20], distance=60,
+                     projection="orthographic", supersample=1, encode="base64", ignore_weather=True, **options)
+    raw = png_ok(base64.b64decode(img["png_base64"]), pixels=True)
+    return img, [raw[y * (410 * 3 + 1) + 1:(y + 1) * (410 * 3 + 1)] for y in range(410)]
+
+
+@test
+def shadow_length_follows_the_sun():
+    # The fixed daylight comes from (-58, 92, 38): shadows fall towards +x, -z.
+    sun = (-58, 92, 38)
+    across = math.hypot(sun[0], sun[2])
+    ux, uz = -sun[0] / across, -sun[2] / across
+    _, rows = lit_rows(occlusion=0)
+    _, bare = lit_rows(occlusion=0, shadows=0)
+
+    def dark(d):
+        x, y = round(205 + ux * d * 10), round(205 + uz * d * 10)
+        return rows[y][x * 3] < bare[y][x * 3] * 0.85
+    reach = max(d / 10 for d in range(8, 120) if dark(d / 10))
+    edge = 0.5 / max(abs(ux), abs(uz))  # the post's own half width along the shadow
+    want = 4 * across / sun[1] + edge
+    assert abs(reach - want) < 0.35, (reach, want)
+    assert all(dark(d / 10) for d in range(10, int(want * 10) - 4))
+    assert not any(dark(-d / 10) for d in range(10, 100))  # the sunny side stays lit
+
+
+@test
+def sky_is_hidden_beside_a_wall():
+    _, rows = lit_rows(half=10, shadows=0)
+    _, bare = lit_rows(half=10, shadows=0, occlusion=0)
+    ratio = [rows[205][(205 + d * 10) * 3] / bare[205][(205 + d * 10) * 3] for d in (1, 3, 15)]
+    assert ratio[0] < ratio[1] < 1.001 and ratio[0] < 0.97 and ratio[2] > 0.99, ratio
+    for bad in ({"shadows": 100}, {"shadows": 9000}, {"occlusion": 2}, {"occlusion": -1}):
+        try:
+            lit_rows(**bad)
+        except TesseraError:
+            continue
+        raise AssertionError(bad)
+
+
+@test
+def shadows_come_from_outside_the_view():
+    # Zoomed in on the end of the shadow, the post itself is out of sight.
+    with Tessera(size=65) as w:
+        w.call("terrain.reset", height=0)
+        w.call("physics.add", position=[32, 5, 32], size=[2, 10, 2])
+        shots = [w.call("render.image", target=[36.6, 0, 29], distance=8, pitch=89, yaw=0, fov=20, width=64, height=64,
+                        ignore_weather=True, occlusion=0, shadows=s, encode="base64") for s in (2048, 0)]
+    a, b = (sum(png_ok(base64.b64decode(s["png_base64"]), pixels=True)) for s in shots)
+    assert a < b * 0.9, (a, b)
+
+
+@test
+def gpu_shadows_match_cpu():
+    with Tessera(size=33, device="auto") as probe:
+        if probe.call("devices")["in_use"] != "gpu":
+            return
+    (a, cpu), (b, gpu) = (lit_rows(world={"device": d}) for d in ("cpu", "gpu"))
+    assert (a["device"], b["device"]) == ("cpu", "gpu")
+    far = sum(abs(p - q) > 12 for x, y in zip(cpu, gpu) for p, q in zip(x, y))
+    assert far < 410 * 410 * 3 * 0.002, far
+
+
 @test
 def gpu_strict_mode():
     with Tessera(size=33, device="auto") as probe:

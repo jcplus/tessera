@@ -39,7 +39,11 @@ Batch::~Batch() {}
 void Batch::dispatch(Program&, const char*, const std::vector<Buffer*>&, size_t) { throw Error("gpu unavailable"); }
 void Batch::run() {}
 bool raster(Program&, const char*, const char*, Buffer&, Buffer&, uint32_t, Buffer&, int, int, const float[4],
-            std::vector<uint8_t>&, std::string* error) {
+            std::vector<uint8_t>&, std::string* error, const std::vector<Buffer*>&) {
+  if (error) *error = "gpu unavailable";
+  return false;
+}
+bool depth_map(Program&, const char*, Buffer&, Buffer&, uint32_t, Buffer&, int, Buffer&, std::string* error) {
   if (error) *error = "gpu unavailable";
   return false;
 }
