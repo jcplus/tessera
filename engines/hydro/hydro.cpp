@@ -124,7 +124,7 @@ class Hydro : public Engine {
     d["name"] = "hydro";
     d["version"] = kVersion;
     d["summary"] = "Shallow-water flow with momentum and bed friction: rivers from beyond the map, springs, pouring, outlets; the border is open. Realtime ticks or baked to rest.";
-    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.inflow", "weather.state", "planet.state"});
+    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.inflow", "weather.state", "weather.rain", "planet.state"});
     d["writes"] = Json::list(std::vector<std::string>{"hydro.depth", "hydro.spring", "hydro.bed", "hydro.ports", "hydro.edges", "hydro.sea", "hydro.current", "hydro.rivers", "terrain.height (river beds)"});
     d["presents"] = true;
     d["gpu"] = "Metal or Vulkan compute for transport";
@@ -243,19 +243,21 @@ class Hydro : public Engine {
 
   bool tick(Context& ctx, double dt) override {
     if (!ctx.find("terrain.height")) return false;
-    // Rain from the weather engine falls evenly and wakes the water.
+    // Rain and melting snow from the weather engine feed and wake the water.
     auto w = ctx.records.find("weather.state");
-    double rain = w != ctx.records.end() && w->second.is_object() ? w->second.num("rain_rate", 0) : 0;
-    if (rain > 0) {
+    const bool sky = w != ctx.records.end() && w->second.is_object();
+    const Channel* falls = sky ? ctx.find("weather.rain") : nullptr;
+    double rain = sky ? w->second.num("rain_rate", 0) : 0;
+    if (rain > 0 || (falls && std::any_of(falls->data.begin(), falls->data.end(), [](float v) { return v > 0; }))) {
       prepare(ctx);
-      float add = float(rain * std::min(dt, .25));
-      // Thin films soak in: most of the rain, and at least 8 mm per game
-      // hour, so only runoff that collects into streams and ponds stays.
-      double scale = w->second.num("time_scale", 60);
-      float soak = float(std::max(rain * .8, .008 / 3600 * scale) * std::min(dt, .25));
-      for (float& v : ctx.channel("hydro.depth").data) {
-        v += add;
-        if (v < .03f) v = std::max(0.f, v - soak);
+      const double scale = w->second.num("time_scale", 60), step = std::min(dt, .25);
+      auto& d = ctx.channel("hydro.depth").data;
+      for (size_t k = 0; k < d.size(); ++k) {
+        const double add = (falls ? falls->data[k] / 3.6e6 * scale : rain) * step;
+        // Thin films soak in: most of the rain, and at least 8 mm per game
+        // hour, so only runoff that collects into streams and ponds stays.
+        d[k] += float(add);
+        if (d[k] < .03f) d[k] = float(std::max(0.0, d[k] - std::max(add * .8, .008 / 3600 * scale * step)));
       }
       awake_ = true;
     }

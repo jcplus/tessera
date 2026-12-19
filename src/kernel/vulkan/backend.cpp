@@ -17,7 +17,7 @@ struct Shader {
 };
 #include "pipelines.inc"
 
-constexpr uint32_t slots = 8, maxDispatches = 1024;
+constexpr uint32_t slots = 9, maxDispatches = 1024;
 void check(VkResult result, const char* op) {
   if (result != VK_SUCCESS) throw Error(std::string(op) + ": VkResult " + std::to_string(result));
 }
@@ -71,7 +71,7 @@ struct Device {
       vkGetDeviceQueue(dev,family,0,&queue);
       break;
     }
-    if (!queue) throw Error("no Vulkan compute device with six storage bindings");
+    if (!queue) throw Error("no Vulkan compute device with enough storage bindings");
     VkDescriptorSetLayoutBinding entries[slots]{};
     for (uint32_t i = 0; i < slots; ++i)
       entries[i] = {i,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};

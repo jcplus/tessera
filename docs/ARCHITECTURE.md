@@ -45,7 +45,15 @@ Kernel：Json、Channel、Record、Mesh/Instance/Scene、Skin/Clip、MeshBuilder
 - **阴影图**：沿太阳方向的正交深度图，范围贴合镜头看到的部分。镜头外的物体若能把影子投进画面，也画入图中。边缘按三个采样宽度柔化。`shadows` 设边长，默认 4096，0 为关闭。
 - **天空图**：从正上方看的 2048 深度图。每个点在八个方向、8 米以内找地平线，天空被挡得越多，半球光越暗。它不依赖镜头，所以转动视角时明暗不变。`occlusion` 设强度，默认 0.75，0 为关闭。
 
-雨、雪、云不投影（`Mesh::casts_shadow`）；云层的减光已计入天气光照。法线是否翻向镜头由三角形所在平面判断，不由平滑法线判断，否则山脊轮廓会出现黑色碎片。
+雨、雪不投影（`Mesh::casts_shadow`）。法线是否翻向镜头由三角形所在平面判断，不由平滑法线判断，否则山脊轮廓会出现黑色碎片。
+
+**体积云**（`clouds.cpp`、`march.inl`）按 `weather.state.clouds` 的云型、底高、厚度、覆盖率、种子和漂移绘制：
+
+- 一块可平铺的云存成 192×192×40 的体素，每格存密度、沿太阳方向的光学厚度、上方的光学厚度、到最近云的格数，各一字节。云型、覆盖率或太阳方向变化时才重建。
+- 视线按 `cloud_scale`（默认 2，即半分辨率）步进，用最近云的格数跳过空白，碰到云后用三维噪声侵蚀边缘，透过率低于 2% 时停止，再放大合成到天空。被地面完全挡住的像素不步进。
+- 地面上的点沿太阳方向查云的光学厚度，得到直射光的透过率。有云时，直射光改用 `light.sun_between_clouds`（未按云量调暗），减光只由云影计算一次。没有使用 `render` 云层的宿主仍读 `light.sun_color`（已按云量调暗）。
+- `march.inl` 一份代码同时供 CPU 与 Metal 编译；`clouds.comp` 是 Vulkan 的对应版本，未编译。结果中的 `cloud_device` 说明云实际由谁绘制。
+- 限制：云只出现在天空像素里，不会遮住伸进云中的山；镜头高于云底时，看不到下方的云；正交视图不画云，但有云影。
 
 ## 地形与路基
 
@@ -88,7 +96,7 @@ Kernel：Json、Channel、Record、Mesh/Instance/Scene、Skin/Clip、MeshBuilder
 当前 GPU 覆盖：
 
 - `hydro.simulate` / tick：输运分为 sources、momentum、flow、apply、outlets、boundary 六个计算核。测试 `gpu_matches_cpu` 对比水量和湿格数。
-- `render.image`：Metal 或 Vulkan。测试 `gpu_raster_matches_cpu` 对比解压后的图像与 CPU 输出。
+- `render.image`：Metal 或 Vulkan。测试 `gpu_raster_matches_cpu` 对比解压后的图像与 CPU 输出，`gpu_clouds_match_cpu` 对比云。
 
 ## 语言与框架
 
@@ -213,12 +221,12 @@ Kernel：Json、Channel、Record、Mesh/Instance/Scene、Skin/Clip、MeshBuilder
 ## 阶段
 
 1. **已完成**：内核、C ABI、world 与六个分支引擎、Metal GPU（水体、渲染）、九种导出配置、Python/C# 绑定、命令行、外部引擎接口、测试。
-1.5 **v1 已完成**：世界核心引擎补齐为地形、水、建筑、植被、天气、动物、人。world 顺序为 terrain → weather → hydro → flora → settlement → navigation → fauna → people → physics → render。耦合只经由通道与记录：`weather.state` 驱动水体降雨、风浪、渲染光照、动物与居民的作息；`weather.snow` 让地形变白；`people.agents` 让动物逃跑。效果为可用级别，未做精调（云是网格团块；动物与人后来改为身体大类，见下文）。
+1.5 **v1 已完成**：世界核心引擎补齐为地形、水、建筑、植被、天气、动物、人。world 顺序为 terrain → weather → hydro → flora → settlement → navigation → fauna → people → physics → render。耦合只经由通道与记录：`weather.state` 驱动水体降雨、风浪、渲染光照、动物与居民的作息；`weather.snow` 让地形变白；`people.agents` 让动物逃跑。效果为可用级别，未做精调（动物与人后来改为身体大类，见下文）。
 1.6 **星球虚拟模式已完成**：`planet` 引擎随 world 自动加载，默认 1:1 地球，地图中心锚定在某个经纬度（可按气候带自动选纬度）。星球不产生网格，只发布 `planet.state`：日月方向、昼长、潮汐与海平面、重力、气候带、弧度。游戏时钟上移到内核（`Context::clock`，宿主操作 `clock`），天文计算上移到内核（`sky_at`），天气只读取它们。水体的地图边界默认开放，水会流出图外；也可设为海、湖、上游入口或墙（`hydro.edge`），海面随潮汐升降，重力来自星球。world 在 present 末尾按星球半径统一弯曲地面与实例。真实模式（星球或星系做成几何）尚未实现，`mode:"real"` 会报错。虚拟海洋：`planet.state.ocean` 给出外海漂流（按纬度带，可覆盖）、涨落潮、海温和鱼群丰度；水体输出 `hydro.sea`（与外海连通的水域）和 `hydro.current`（流速场，外海漂流叠加在海域上）；海鱼（`sea_fish`）只在海域里活动，成群从海边界游入、随洋流漂移、停留一段时间后游出（`fauna.ocean` 控制数量与停留时间）。地形工具与区域填充现在覆盖地图最外圈，海岸和河谷可以挖到边界。
 2. **下一步：核心引擎初步细化**。星球、海洋等辅助系统停在粗糙可用的程度。每个核心引擎做一轮初步细化，可用即转下一个：
    - 地形（已完成初步）：`generate` 预设 plains / hills / mountains / coast 由河流下切生成（见"地形与路基"），液滴侵蚀 `erode` 供细节使用，`paint` 按坡度、水边、雪线自动铺岩石、碎土、沙、雪。
    - 水（已完成初步）：`river` 用优先洪泛找到下坡路线，挖河床、填沿途湖泊、加水源与出口。
-   - 天气（已完成初步）：雨丝与雪花粒子、雾（晨间潮湿无风时自然出现，可固定）、植被随季节变色并在积雪处变白。
+   - 天气（已完成初步）：雨丝与雪花粒子、雾（晨间潮湿无风时自然出现，可固定）、植被随季节变色并在积雪处变白。逐日天气改为由气候表生成，雨、风、雪受地形影响，云由 render 绘制，见 `docs/V2.md`。
    - 建筑（含道路，已完成初步）：道路分 arterial、street、road、lane、alley、track、path 七级，绘制车道线、人行道与路缘；铺路时修筑路基，路口按材质自然交汇，路面随年限磨损（见"地形与路基"）。`develop` 先铺路，再沿路两侧切地块，建筑正面朝路，退让时从门口铺一条小路接到路上；接不上路的建筑不放。密度（rural、village、town、city）取自 `planet.state.population`（星球按经纬度生成人口分布，可用 `planet.anchor population` 固定），风格（alpine、nordic、temperate、mediterranean、desert、tropical）取自气候带与海拔。农庄是一条乡道加几条土路、农舍带谷仓；村庄是主路加支路、独栋房、教堂、旅店、商店；城镇是方格街道、联排房、沿干道的商店；城市是方格街区、四车道干道、后巷、写字楼与公寓，越靠中心越高。立面由同一份计划生成几何与记录：每层一排窗，门单占一个开间，门窗间距不小于 0.6 米，联排房侧墙无窗。
    - 生物（人与动物，已完成初步）：四个大类 biped、quadruped、winged、finned 各有一套标准骨骼、一套形体算法和一组标准动作，物种与体型只是参数。形体是沿骨骼的锥段做平滑并集，再用 surface nets 取出一张连续闭合的低面网格（平面着色），没有球体或六面体拼装；蒙皮权重按到最近骨骼及其骨架相邻骨骼的距离计算，所以左腿不会带动右腿。两足参数：身高、肌肉、脂肪、男女体态、驼背、头身比、腿长、发量、袖长；四足参数：体长、肩高、围度、腿粗、颈长与角度、头长、吻长、耳长与下垂、尾长与尾粗、羊毛、角、鹿角、蹄或爪；有翼：翼展、体长、翼宽、颈、头、喙长与喙厚、尾、腿；有鳍：体长、体高、体宽、头长、尾鳍、鳍。颜色按部位（皮肤、头发、上衣、裤子、鞋；体色、腹色、斑纹色、脸、腿、蹄、鼻、角），花纹 stripes、spots、patches。标准动作：两足 idle、walk、run、work、wave、sit；四足 idle、walk、trot、run、graze；有翼 idle、hop、fly、glide；有鳍 idle、swim、dart；动作时长随体型缩放。预设：man、woman、strong_man、heavy_man、old_man、old_woman、child、deer、sheep、fox、dog、cat、horse、cow、bird、gull、crow、fish、sea_fish、carp。glTF 中第二个场景 `rigs` 放每种外观的骨骼、蒙皮网格与动画，世界场景里是静止姿态，`instances.json` 给出每个实例的动作与时间。各编辑器对第二个场景与动画的导入未验证。
    - 植被（第二轮细化已完成）：六个大类各一个标准生长算法，物种只是参数。

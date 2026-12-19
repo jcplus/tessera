@@ -11,12 +11,15 @@
 #include <map>
 #include <tuple>
 
+#include "clouds.hpp"
 #include "tessera/body/body.hpp"
 #include "tessera/plant/plant.hpp"
 #include "tessera/kernel.hpp"
 
 namespace tessera {
 namespace {
+
+using render::Clouds;
 
 using M4 = std::array<double, 16>;  // column-major
 
@@ -75,7 +78,7 @@ const char* kMetal = R"(
 #include <metal_stdlib>
 using namespace metal;
 struct Map { float4 x, y, z, info; };
-struct U { float4x4 vp; float4 eye; float4 sun; float4 sky; float4 ground; float4 sunc; float4 fog; Map shadow; Map open; };
+struct U { float4x4 vp; float4 eye; float4 sun; float4 sky; float4 ground; float4 sunc; float4 fog; Map shadow; Map open; float4 window; float4 slant; };
 struct V { float4 pos [[position]]; float3 n; float3 c; float3 w; float3 face [[flat]]; };
 static float3 at(device const float* v, uint id) { return float3(v[id * 9], v[id * 9 + 1], v[id * 9 + 2]); }
 static float3 project(constant Map& m, float3 p) { return float3(dot(m.x.xyz, p) + m.x.w, dot(m.y.xyz, p) + m.y.w, dot(m.z.xyz, p) + m.z.w); }
@@ -126,13 +129,22 @@ static float skylit(constant Map& m, device const float* depth, float3 p, float3
   }
   return 1 - m.info.z * hidden / 8;
 }
+static float cloudlit(constant U& u, device const float* light, float3 p) {
+  int n = int(u.window.w);
+  if (n == 0) return 1;
+  float2 q = clamp((p.xz + u.slant.yz * max(0.0, u.slant.x - p.y) - u.window.xy) / u.window.z, 0.0, n - 1.001);
+  int2 c = int2(q);
+  float2 t = q - float2(c);
+  int k = c.y * n + c.x;
+  return mix(mix(light[k], light[k + 1], t.x), mix(light[k + n], light[k + n + 1], t.x), t.y);
+}
 fragment float4 fs(V i [[stage_in]], constant U& u [[buffer(1)]], device const float* shadow [[buffer(2)]],
-                   device const float* open [[buffer(3)]]) {
+                   device const float* open [[buffer(3)]], device const float* clouds [[buffer(4)]]) {
   float3 n = normalize(i.n), toEye = u.eye.xyz - i.w;
   if (dot(n, i.face) * dot(i.face, toEye) < 0) n = -n;
   float3 hemi = mix(u.ground.rgb, u.sky.rgb, n.y * .5 + .5);
   float sun = max(0.0, dot(n, u.sun.xyz)) * .95;
-  if (sun > 0) sun *= sunlit(u.shadow, shadow, i.w, n);
+  if (sun > 0) sun *= sunlit(u.shadow, shadow, i.w, n) * cloudlit(u, clouds, i.w);
   float3 c = i.c * (hemi * .62 * skylit(u.open, open, i.w, n) + u.sunc.rgb * sun);
   float d = length(toEye) * u.fog.w, f = 1 - exp(-d * d);
   c = mix(c, u.fog.rgb, f);
@@ -160,7 +172,7 @@ class Render : public Engine {
       "pitch":"degrees above the horizon, default 38","distance":"metres, default 1.2 x size",
       "target":"[x,y,z], default world centre","fov":"degrees, default 37","projection":"perspective|orthographic",
       "supersample":"cpu antialiasing factor 1..4, default 2","path":"write a PNG here",
-      "encode":"base64 to return the PNG inline","fog":"exp2 density, default 0.55/distance, scaled by weather","shadows":"shadow map samples per side, 256..8192, 0 for none, default 4096","occlusion":"0..1 darkening where the sky is hidden, default 0.75","ignore_weather":"use the fixed daylight instead of weather.state, default false"})"));
+      "encode":"base64 to return the PNG inline","fog":"exp2 density, default 0.55/distance, scaled by weather","shadows":"shadow map samples per side, 256..8192, 0 for none, default 4096","occlusion":"0..1 darkening where the sky is hidden, default 0.75","cloud_scale":"pixels to a ray through the clouds, each way, 1..8, default 2","ignore_weather":"use the fixed daylight instead of weather.state, default false"})"));
     o["submit"] = op_spec("Add meshes or posed bodies for standalone use (no other engines needed).", Json::parse(R"J({"meshes":"[{name, positions[], colors[], indices[]}]","bodies":"[{body: preset name or {preset|archetype, params, colors, pattern}, x, y, z, yaw (degrees), clip, time (seconds)}]","plants":"[{plant: preset name or {preset|archetype, params, colors}, variant, x, y, z, yaw (degrees), clip: calm|breeze|gale (sway, not for succulents), time (seconds)}]"})J"));
     o["clear"] = op_spec("Drop submitted meshes.", Json());
     return d;
@@ -230,12 +242,14 @@ class Render : public Engine {
 
  private:
   Scene extra_;
+  Clouds clouds_;
 
   struct Frame {
     int w, h;
     M4 vp;
     Light light;
     Map shadow, open;
+    Clouds::Shade clouds;
   };
 
   // World-space triangles, pos3 normal3 colour3 per vertex, in three runs:
@@ -488,7 +502,7 @@ class Render : public Engine {
     auto dot = [](const float* x, const float* y) { return x[0] * y[0] + x[1] * y[1] + x[2] * y[2]; };
     if (dot(n, face) * dot(face, eye) < 0) n[0] = -n[0], n[1] = -n[1], n[2] = -n[2];
     float up = n[1] * .5f + .5f, sun = std::max(0.f, dot(n, L.sun)) * .95f;
-    if (sun > 0) sun *= sunlit(fr.shadow, shadow, p, n);
+    if (sun > 0) sun *= sunlit(fr.shadow, shadow, p, n) * fr.clouds.at(p);
     float sky = .62f * skylit(fr.open, open, p, n);
     float d = std::sqrt(dot(eye, eye)) * L.density, f = 1 - std::exp(-d * d);
     for (int i = 0; i < 3; ++i) {
@@ -582,7 +596,7 @@ class Render : public Engine {
       return out;
     };
     auto shadow = draw(fr.shadow), open = draw(fr.open);
-    auto ub = gpu::buffer(16 * 4 + 6 * 16 + 2 * sizeof(Map));
+    auto ub = gpu::buffer(16 * 4 + 6 * 16 + 2 * sizeof(Map) + 2 * 16);
     float* u = static_cast<float*>(ub->data);
     for (int i = 0; i < 16; ++i) u[i] = float(fr.vp[i]);
     const Light& L = fr.light;
@@ -592,9 +606,12 @@ class Render : public Engine {
     std::memcpy(u + 16, rows, sizeof rows);
     std::memcpy(u + 40, &fr.shadow, sizeof(Map));
     std::memcpy(u + 56, &fr.open, sizeof(Map));
+    std::memcpy(u + 72, fr.clouds.window, 16), std::memcpy(u + 76, fr.clouds.slant, 16);
+    auto shade = gpu::buffer(std::max<size_t>(fr.clouds.light.size() * 4, 64));
+    std::memcpy(shade->data, fr.clouds.light.data(), fr.clouds.light.size() * 4);
     const float clear[4] = {0, 0, 0, 0};
     std::vector<uint8_t> px;
-    if (!gpu::raster(*program, "vs", "fs", *vb, *ib, uint32_t(seen), *ub, fr.w, fr.h, clear, px, &err, {shadow.get(), open.get()})) {
+    if (!gpu::raster(*program, "vs", "fs", *vb, *ib, uint32_t(seen), *ub, fr.w, fr.h, clear, px, &err, {shadow.get(), open.get(), shade.get()})) {
       ctx.notes.push_back("render gpu failed: " + err);
       return false;
     }
@@ -612,6 +629,8 @@ class Render : public Engine {
     int ss = std::clamp(a.integer("supersample", 2), 1, 4);
     int shadow_size = a.integer("shadows", 4096);
     if (shadow_size && (shadow_size < 256 || shadow_size > 8192)) throw Error("shadows must be 0 or 256..8192");
+    int cloud_scale = a.integer("cloud_scale", 2);
+    if (cloud_scale < 1 || cloud_scale > 8) throw Error("cloud_scale must be 1..8");
     double occlusion = a.num("occlusion", .75);
     if (!(occlusion >= 0 && occlusion <= 1)) throw Error("occlusion must be 0..1");
     Scene scene;
@@ -645,6 +664,7 @@ class Render : public Engine {
     L.sun[0] = float(-58 / sl), L.sun[1] = float(92 / sl), L.sun[2] = float(38 / sl);
     srgb(0xcce3ff, 1.1f, L.sky), srgb(0xb0ae9c, 1.1f, L.ground), srgb(0xffedcf, 1.05f, L.sun_color), srgb(0xd6ebec, 1, L.fog);
     L.density = float(ortho_view ? 0 : a.num("fog", .55 / dist));
+    bool cloudy = false;
     double bg_top[3] = {.22, .63, .93}, bg_low[3] = {.89, .95, .90};
     auto ws = ctx.records.find("weather.state");
     if (ws != ctx.records.end() && ws->second.is_object() && ws->second.get("light").is_object() && !a.flag("ignore_weather", false)) {
@@ -657,9 +677,25 @@ class Render : public Engine {
       read3("sun", L.sun), read3("sun_color", L.sun_color), read3("sky", L.sky), read3("ground", L.ground), read3("fog", L.fog);
       if (!a.has("fog")) L.density = float(L.density * lt.num("fog_scale", 1));
       for (int i = 0; i < 3; ++i) bg_top[i] = std::pow(L.sky[i] / 1.1, 1 / 2.2), bg_low[i] = std::pow(std::min(1.f, L.fog[i]), 1 / 2.2);
+      // Between the clouds the sky is blue, as bright as the light it gives.
+      const double blue[3] = {.28, .56, .92}, open = .85 * (1 - ws->second.num("fog", 0)) * (1 - eased((ws->second.num("cloud", 0) - .6) / .4));
+      const double bright = std::pow(clamp((L.sky[0] + L.sky[1] + L.sky[2]) / 3 / .85, 0, 1), 1 / 2.2);
+      for (int i = 0; i < 3; ++i) bg_top[i] += (blue[i] * bright - bg_top[i]) * open;
+      // Where there are clouds to cast shadows, the sun between them is bright.
+      float between[3] = {L.sun_color[0], L.sun_color[1], L.sun_color[2]};
+      read3("sun_between_clouds", between);
+      clouds_.prepare(ctx, L.sun, between, L.sky, L.ground);
+      cloudy = clouds_.on();
+      if (cloudy) std::copy(between, between + 3, L.sun_color);
     }
     for (int i = 0; i < 3; ++i) L.eye[i] = float(eye[i]);
     Triangles tris(scene, fr.vp);
+    if (cloudy) {
+      double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
+      for (size_t k = 0; k + 9 <= tris.seen; k += 9)
+        for (int i = 0; i < 3; ++i) lo[i] = std::min<double>(lo[i], tris.data[k + i]), hi[i] = std::max<double>(hi[i], tris.data[k + i]);
+      fr.clouds = clouds_.shade(lo, hi);
+    }
     place_maps(fr, tris, shadow_size, occlusion);
     std::vector<float> rgba;
     std::string device = "cpu";
@@ -673,20 +709,46 @@ class Render : public Engine {
       }
     }
     if (device == "cpu") cpu(fr, tris, ss, rgba);
-    // Sky behind uncovered pixels, composited with premultiplied coverage.
-    std::vector<uint8_t> px(size_t(fr.w) * fr.h * 3);
+    // Sky behind uncovered pixels, in linear light while clouds are laid over it.
+    std::vector<float> behind(size_t(fr.w) * fr.h * 3);
     for (int y = 0; y < fr.h; ++y) {
-      double t = eased(1 - double(y) / fr.h * 1.6);
-      double bg[3] = {bg_low[0] + (bg_top[0] - bg_low[0]) * t, bg_low[1] + (bg_top[1] - bg_low[1]) * t, bg_low[2] + (bg_top[2] - bg_low[2]) * t};
-      if (ortho_view) bg[0] = .2, bg[1] = .22, bg[2] = .2;
-      for (int x = 0; x < fr.w; ++x) {
-        const float* c = &rgba[(size_t(y) * fr.w + x) * 4];
-        for (int i = 0; i < 3; ++i) px[(size_t(y) * fr.w + x) * 3 + i] = uint8_t(std::lround(clamp(c[i] + bg[i] * (1 - c[3]), 0, 1) * 255));
+      const double t = eased(1 - double(y) / fr.h * 1.6), plain[3] = {.2, .22, .2};
+      float bg[3];
+      for (int i = 0; i < 3; ++i) bg[i] = float(std::pow(ortho_view ? plain[i] : bg_low[i] + (bg_top[i] - bg_low[i]) * t, 2.2));
+      for (int x = 0; x < fr.w; ++x) std::copy(bg, bg + 3, &behind[(size_t(y) * fr.w + x) * 3]);
+    }
+    size_t rays = 0;
+    bool cloud_gpu = false;
+    if (cloudy && !ortho_view) {
+      const double tall = std::tan(a.num("fov", 37) * M_PI / 360);
+      double look[3], side[3], rise[3];  // the rows of the view matrix
+      for (int i = 0; i < 3; ++i) look[i] = -view[i * 4 + 2], side[i] = view[i * 4] * tall * aspect, rise[i] = view[i * 4 + 1] * tall;
+      const Clouds::View from{eye, look, side, rise, fr.w, fr.h, cloud_scale};
+      cloud_gpu = device == "gpu";
+      if (cloud_gpu) {
+        try {
+          rays = clouds_.over(from, rgba, behind, true);
+        } catch (const std::exception& e) {
+          if (ctx.gpu_required) throw Error(std::string("cloud gpu failed: ") + e.what());
+          ctx.notes.push_back(std::string("cloud gpu unavailable: ") + e.what());
+          cloud_gpu = false;
+        }
+      }
+      if (!cloud_gpu) rays = clouds_.over(from, rgba, behind, false);
+    }
+    // Composited with premultiplied coverage.
+    std::vector<uint8_t> px(size_t(fr.w) * fr.h * 3);
+    for (size_t k = 0; k < px.size() / 3; ++k) {
+      const float* c = &rgba[k * 4];
+      for (int i = 0; i < 3; ++i) {
+        const double bg = c[3] < 1 ? std::pow(clamp(behind[k * 3 + i], 0, 1), 1 / 2.2) : 0;
+        px[k * 3 + i] = uint8_t(std::lround(clamp(c[i] + bg * (1 - c[3]), 0, 1) * 255));
       }
     }
     auto png = io::png(fr.w, fr.h, 3, 8, px);
     Json r = Json::object();
-    r["width"] = fr.w, r["height"] = fr.h, r["device"] = device, r["triangles"] = tris.seen / 27;
+    r["width"] = fr.w, r["height"] = fr.h, r["device"] = device, r["triangles"] = tris.seen / 27, r["cloud_rays"] = double(rays);
+    if (rays) r["cloud_device"] = cloud_gpu ? "gpu" : "cpu";
     if (a.has("path")) {
       std::string path = a.text("path", "");
       std::ofstream f(path, std::ios::binary);

@@ -79,7 +79,7 @@ Vegetation placement by species mix, density, clustering and site rules.
 
 Shallow-water flow with momentum and bed friction: rivers from beyond the map, springs, pouring, outlets; the border is open. Realtime ticks or baked to rest.
 
-- 读取：`terrain.height`, `terrain.inflow`, `weather.state`, `planet.state`
+- 读取：`terrain.height`, `terrain.inflow`, `weather.state`, `weather.rain`, `planet.state`
 - 写入：`hydro.depth`, `hydro.spring`, `hydro.bed`, `hydro.ports`, `hydro.edges`, `hydro.sea`, `hydro.current`, `hydro.rivers`, `terrain.height (river beds)`
 - 自带 present（渲染数据包）：是
 - GPU：Metal or Vulkan compute for transport
@@ -180,7 +180,7 @@ Shared renderer: draws render packets from all engines to PNG, CPU or GPU.
 
 | 操作 | 说明 | 参数 |
 | --- | --- | --- |
-| `render.image` | Render the current world (or submitted meshes) to an image. | `width`: default 1280<br>`height`: default 800<br>`yaw`: degrees around the target, default 20<br>`pitch`: degrees above the horizon, default 38<br>`distance`: metres, default 1.2 x size<br>`target`: [x,y,z], default world centre<br>`fov`: degrees, default 37<br>`projection`: perspective\|orthographic<br>`supersample`: cpu antialiasing factor 1..4, default 2<br>`path`: write a PNG here<br>`encode`: base64 to return the PNG inline<br>`fog`: exp2 density, default 0.55/distance, scaled by weather<br>`shadows`: shadow map samples per side, 256..8192, 0 for none, default 4096<br>`occlusion`: 0..1 darkening where the sky is hidden, default 0.75<br>`ignore_weather`: use the fixed daylight instead of weather.state, default false |
+| `render.image` | Render the current world (or submitted meshes) to an image. | `width`: default 1280<br>`height`: default 800<br>`yaw`: degrees around the target, default 20<br>`pitch`: degrees above the horizon, default 38<br>`distance`: metres, default 1.2 x size<br>`target`: [x,y,z], default world centre<br>`fov`: degrees, default 37<br>`projection`: perspective\|orthographic<br>`supersample`: cpu antialiasing factor 1..4, default 2<br>`path`: write a PNG here<br>`encode`: base64 to return the PNG inline<br>`fog`: exp2 density, default 0.55/distance, scaled by weather<br>`shadows`: shadow map samples per side, 256..8192, 0 for none, default 4096<br>`occlusion`: 0..1 darkening where the sky is hidden, default 0.75<br>`cloud_scale`: pixels to a ray through the clouds, each way, 1..8, default 2<br>`ignore_weather`: use the fixed daylight instead of weather.state, default false |
 | `render.submit` | Add meshes or posed bodies for standalone use (no other engines needed). | `meshes`: [{name, positions[], colors[], indices[]}]<br>`bodies`: [{body: preset name or {preset\|archetype, params, colors, pattern}, x, y, z, yaw (degrees), clip, time (seconds)}]<br>`plants`: [{plant: preset name or {preset\|archetype, params, colors}, variant, x, y, z, yaw (degrees), clip: calm\|breeze\|gale (sway, not for succulents), time (seconds)}] |
 | `render.clear` | Drop submitted meshes. | — |
 
@@ -230,16 +230,17 @@ Height field and surface cover: brushes, regions, routes, generation and import.
 
 ## weather
 
-Day and season clock, sun light, clouds, wind, rain, snow cover and temperature.
+Weather that follows the climate of the place: dry and wet spells, drizzle, steady rain, showers, thunder, snow, fog, wind shaped by the land, snow cover, light.
 
 - 读取：`terrain.height`, `planet.state`, `game clock`
-- 写入：`weather.state`, `weather.temperature`, `weather.snow`
+- 写入：`weather.state`, `weather.temperature`, `weather.snow`, `weather.rain`, `weather.wind`
 - 自带 present（渲染数据包）：是
 
 | 操作 | 说明 | 参数 |
 | --- | --- | --- |
-| `weather.reset` | Restart the clock and the sky. | `hour`: 0..24, default 9<br>`day_of_year`: 1..365, default 120<br>`time_scale`: game seconds per simulated second, default 60<br>`seed`: front seed, default world seed |
-| `weather.set` | Pin fields; give a field the value "auto" to release it. Also sets time_scale and clouds_visible. | `hour`: 0..24<br>`day_of_year`: 1..365<br>`cloud`: 0..1<br>`rain`: precipitation 0..1<br>`temperature`: deg C at height 0<br>`wind_speed`: m/s<br>`wind_dir`: radians, direction the wind blows towards<br>`humidity`: 0..1<br>`fog`: 0..1<br>`time_scale`: game seconds per simulated second<br>`clouds_visible`: bool |
+| `weather.reset` | Restart the clock and the weather; clears snow and pinned fields. | `hour`: 0..24, default 9<br>`day_of_year`: 1..365, default 120<br>`time_scale`: game seconds per simulated second, default 60<br>`seed`: weather seed, default world seed |
+| `weather.set` | Pin fields; give a field the value "auto" to release it. Also sets time_scale and clouds_visible. | `hour`: 0..24<br>`day_of_year`: 1..365<br>`cloud`: 0..1<br>`rain`: precipitation 0..1; 1 is 12 mm per hour<br>`temperature`: deg C at height 0<br>`wind_speed`: m/s<br>`wind_dir`: radians, direction the wind blows towards<br>`humidity`: 0..1<br>`fog`: 0..1<br>`time_scale`: game seconds per simulated second<br>`clouds_visible`: bool |
 | `weather.advance` | Advance the clock in coarse steps, also snow cover. | `hours`: game hours, default 1 |
-| `weather.forecast` | Predict the coming hours without changing the state. | `hours`: default 24<br>`step`: hours between entries, default 3 |
+| `weather.forecast` | The coming hours, as they will be unless fields are pinned or the place changes. | `hours`: default 24<br>`step`: hours between entries, default 3 |
+| `weather.climate` | Monthly means of the place: temperatures, rain in mm, wet days, cloud, humidity, wind. With years, the same counted from that many generated years. | `years`: 0..200, default 0 |
 | `weather.state` | Current weather. | — |

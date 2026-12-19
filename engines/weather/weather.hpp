@@ -1,0 +1,93 @@
+// Weather engine, private declarations.
+// Files: climate.cpp (monthly means of each climate), days.cpp (daily weather
+// drawn from them and its course through the day), ground.cpp (what the land
+// does to wind, rain and snow), weather.cpp (ops, records, presentation).
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "tessera/kernel.hpp"
+
+namespace tessera::weather {
+
+// Monthly means, January first, for the northern hemisphere.
+struct Climate {
+  double low[12], high[12];       // daily lowest and highest temperature, deg C
+  double rain[12], days[12];      // mm of water and wet days in the month
+  double cloud[12], humidity[12]; // percent
+  double wind[12], from[12];      // m/s; degrees from north the wind comes from
+  double start;                   // chance that rain starts after a dry day, over the share of wet days
+  double swing_winter, swing_summer;  // deg C that single days stray from the mean
+};
+
+// Where the map lies.
+struct Place {
+  double latitude = 45, elevation = 0, heading = 0;
+  std::string band;
+};
+Climate climate_at(const Place& p);
+// Month 0..11 of the table for a day of the year; turned half a year round in
+// the south.
+int month_of(double day_of_year, double year_days, bool south);
+double days_in(int month);
+
+enum class Rain { none, drizzle, steady, shower };
+struct Day {
+  bool wet = false;
+  Rain kind = Rain::none;
+  double amount = 0;               // mm over the day
+  double start = 0, length = 0;    // hours
+  double low = 0, high = 0;        // deg C at map height 0
+  double cloud = 0, humidity = 0;  // 0..1
+  double wind = 0, toward = 0;     // m/s; radians in map axes
+  double wind_x = 0, wind_z = 0;
+  double fog = 0;                  // thickest fog of the morning, 0..1
+};
+
+// The weather of any day follows from the seed, the place and the date alone,
+// so a forecast is what will happen and the clock can jump.
+class Days {
+ public:
+  void place(uint32_t seed, const Place& p, double year_days);
+  const Day& at(long day);
+  const Climate& climate() const { return climate_; }
+
+ private:
+  Day make(long day) const;
+  uint32_t seed_ = 1;
+  Place place_;
+  double year_ = 365;
+  bool ready_ = false;
+  Climate climate_{};
+  double low_[12] = {}, high_[12] = {};
+  std::vector<std::pair<long, Day>> kept_;
+};
+
+struct Moment {
+  double temperature = 12, cloud = 0, humidity = .5, fog = 0, wind = 3, toward = 0;
+  double mm_per_hour = 0;  // water falling, as rain or snow
+  Rain kind = Rain::none;
+};
+Moment moment(Days& days, double when);           // `when` in days, fractions are hours
+double fallen(Days& days, double from, double to);  // mm between two moments
+
+// What the land does: wind speeds up over crests and slopes that face it and
+// slackens in hollows; slanting rain favours the slopes that face the wind.
+class Ground {
+ public:
+  // `wind` is for a unit wind towards `toward`; kept until either changes.
+  void shape(const Context& ctx, double toward);
+  std::vector<float> slope_x, slope_z, hollow;  // hollow: -.5 crest .. .5 valley
+  std::vector<float> wind, turn, along;         // speed factor, change of direction, slope met by the wind
+  // Share of rain or snow each cell receives; the mean over the map is 1.
+  void share(double speed, bool snow, std::vector<float>& out) const;
+
+ private:
+  double toward_ = 1e9;
+  int n_ = 0;
+  std::vector<float> land_;
+};
+
+}  // namespace tessera::weather
