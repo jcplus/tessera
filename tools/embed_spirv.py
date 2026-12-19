@@ -10,6 +10,7 @@ jobs = {
     "probe":  ("src/kernel/vulkan/probe.comp", ["twice"]),
     "hydro":  ("engines/hydro/transport.comp", ["sources", "outlets", "momentum", "flow", "apply", "boundary"]),
     "render": ("engines/render/raster.comp", ["map", "depth", "winner", "shade"]),
+    "clouds": ("engines/render/clouds.comp", ["march_clouds"]),
 }
 
 

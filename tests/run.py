@@ -213,6 +213,106 @@ def gpu_shadows_match_cpu():
     assert far < 410 * 410 * 3 * 0.002, far
 
 
+def sky_shot(w, **options):
+    """Pixels of a picture as rows of (r, g, b), and what render.image said."""
+    view = dict(width=160, height=100, pitch=-60, target=[16, 60, 16], distance=10, fov=100, encode="base64")
+    view.update(options)
+    r = w.call("render.image", **view)
+    raw, wide = png_ok(base64.b64decode(r["png_base64"]), pixels=True), view["width"] * 3 + 1
+    rows = [raw[y * wide + 1:(y + 1) * wide] for y in range(view["height"])]
+    return [[tuple(row[x:x + 3]) for x in range(0, len(row), 3)] for row in rows], r
+
+
+def fair_sky(w, **pins):
+    w.call("weather.reset", hour=12, day_of_year=170, time_scale=1)
+    fields = dict(cloud=.45, humidity=.6, temperature=15, rain=0, fog=0, wind_speed=5, wind_dir=0)
+    fields.update(pins)
+    return w.call("weather.set", **fields)["clouds"]
+
+
+@test
+def clouds_cover_their_share_of_the_sky():
+    with Tessera(size=33, seed=3, device="auto") as w:
+        for cloud, humidity, kind in ((.2, .6, "cumulus"), (.7, .7, "stratocumulus"), (1, .95, "stratus")):
+            assert fair_sky(w, cloud=cloud, humidity=humidity)["type"] == kind
+            w.call("weather.set", clouds_visible=False)
+            bare, r = sky_shot(w)
+            assert r["cloud_rays"] == 0
+            w.call("weather.set", clouds_visible=True)
+            hidden = 0
+            for _ in range(5):
+                seen, r = sky_shot(w)
+                hidden += sum(max(abs(a - b) for a, b in zip(p, q)) > 12 for x, y in zip(seen, bare) for p, q in zip(x, y))
+                w.call("weather.advance", hours=.06)
+            assert r["cloud_rays"] > 0
+            share = hidden / (5 * 160 * 100)
+            assert abs(share - cloud) < .2, (kind, cloud, share)
+        try:
+            w.call("render.image", cloud_scale=9)
+        except TesseraError:
+            return
+        raise AssertionError("cloud_scale 9 must be refused")
+
+
+@test
+def cloud_shadows_sail_with_the_wind():
+    # Straight down on flat ground, 4 m to a pixel.
+    down = dict(width=128, height=128, pitch=90, yaw=0, projection="orthographic", distance=300, target=[256, 0, 256], occlusion=0)
+    with Tessera(size=513, seed=3, device="auto") as w:
+        w.call("terrain.reset", height=0)
+        fair_sky(w)
+        light = lambda: [[sum(p) for p in row[4:124]] for row in sky_shot(w, **down)[0][4:124]]
+        frames = [light()]
+        for _ in range(40):
+            w.call("weather.advance", hours=256 / 10 / 3600)  # twice the wind at the ground: 64 pixels
+            frames.append(light())
+        best = [max(f[y][x] for f in frames) for y in range(120) for x in range(120)]
+        shade = [[f[y][x] / best[y * 120 + x] for y in range(120) for x in range(120)] for f in frames]
+        # The shade at a place is, a step later, 64 pixels down wind.
+        off = [abs(a[y * 120 + x] - b[y * 120 + x + 64]) for a, b in zip(shade, shade[1:]) for y in range(0, 120, 8) for x in range(0, 56, 8)]
+        assert min(min(f) for f in shade) < .8 and sum(off) / len(off) < .02, sum(off) / len(off)
+        # Over many places, the shaded share of the ground is the cover.
+        w.call("weather.set", wind_dir=1.2, wind_speed=50)  # fast, so that the sun hardly moves
+        shots = []
+        for _ in range(80):
+            w.call("weather.advance", hours=1700 / 100 / 3600)
+            shots.append([sum(p) for row in sky_shot(w, **{**down, "width": 24, "height": 24, "shadows": 0})[0] for p in row])
+        full = [max(column) for column in zip(*shots)]
+        dark = sum(v < .95 * b for f in shots for v, b in zip(f, full)) / (80 * 24 * 24)
+        assert abs(dark - .45) < .15, dark
+        # The fixed daylight knows no clouds.
+        a, _ = sky_shot(w, ignore_weather=True, **down)
+        w.call("weather.set", clouds_visible=False)
+        b, _ = sky_shot(w, ignore_weather=True, **down)
+        assert a == b
+
+
+@test
+def light_follows_the_clock_after_a_picture():
+    # A picture makes the planet publish its sky; the weather must not keep it.
+    with Tessera(size=33) as w:
+        day = fair_sky(w) and w.call("weather.state")["light"]["sky"]
+        sky_shot(w, width=32, height=20)
+        night = w.call("weather.set", hour=0)["light"]["sky"]
+        assert sum(night) < .3 * sum(day), (day, night)
+
+
+@test
+def gpu_clouds_match_cpu():
+    with Tessera(size=33, device="auto") as probe:
+        if probe.call("devices")["in_use"] != "gpu":
+            return
+    shots = []
+    for device in ("cpu", "gpu"):
+        with Tessera(size=33, seed=3, device=device) as w:
+            fair_sky(w)
+            seen, r = sky_shot(w, pitch=-30)
+            assert r["cloud_device"] == device, r
+            shots.append([c for row in seen for p in row for c in p])
+    off = [abs(a - b) for a, b in zip(*shots)]
+    assert sum(off) / len(off) < .5 and sum(v > 12 for v in off) < .005 * len(off), (sum(off) / len(off), max(off))
+
+
 @test
 def gpu_strict_mode():
     with Tessera(size=33, device="auto") as probe:
@@ -626,6 +726,75 @@ def weather_cycles_and_feeds_water():
         assert st["volume"] > 1 and depth[24 * n + 24] > depth[24 * n + 2], st
 
 
+@test
+def weather_follows_the_climate():
+    rain = {}
+    for climate in ("equatorial", "tropical", "desert", "subtropical", "mediterranean", "temperate", "boreal", "snowy", "subarctic", "polar"):
+        with Tessera(size=17) as w:
+            w.call("planet.anchor", climate=climate)
+            r = w.call("weather.climate", years=30)
+            want, got = r["months"], r["generated"]
+            total = lambda rows, key: sum(m[key] for m in rows)
+            for key in ("rain_mm", "wet_days"):
+                assert abs(total(got, key) / total(want, key) - 1) < .1, (climate, key, total(got, key), total(want, key))
+            rain[climate] = total(got, "rain_mm")
+            # Single months need more years before chance evens out.
+            got = w.call("weather.climate", years=200)["generated"]
+            for a, b in zip(want, got):
+                if a["wet_days"] >= 5:
+                    assert abs(b["rain_mm"] / a["rain_mm"] - 1) < .1 and abs(b["wet_days"] / a["wet_days"] - 1) < .1, (climate, a, b)
+                assert abs(b["low"] + b["high"] - a["low"] - a["high"]) < 2, (climate, a, b)
+    assert rain["desert"] * 3 < rain["mediterranean"] < rain["temperate"] < rain["equatorial"] / 3, rain
+    with Tessera(size=17) as w:  # seasons turn round in the south
+        w.call("planet.anchor", latitude=-47, longitude=0)
+        m = w.call("weather.climate")["months"]
+        assert m[6]["high"] < 5 < 20 < m[0]["high"], m
+
+
+@test
+def weather_forecast_comes_true():
+    with Tessera(size=33) as w:
+        w.call("weather.reset", day_of_year=180, hour=0)
+        for e in w.call("weather.forecast", hours=240, step=6)["entries"][1:]:
+            s = w.call("weather.advance", hours=6)
+            for key in ("temperature", "rain", "cloud", "wind_speed"):
+                assert abs(s[key] - e[key]) < 1e-5, (key, s, e)
+            assert s["kind"] == e["kind"]
+        state = w.call("save")
+        before = w.call("weather.advance", hours=30)
+        w.call("load", data=state)
+        after = w.call("weather.advance", hours=30)
+        assert abs(before["temperature"] - after["temperature"]) < 1e-5 and before["kind"] == after["kind"]
+
+
+@test
+def weather_meets_the_land():
+    n = 97
+    ridge = lambda along: [20 * math.exp(-((((k % n) if along == "x" else (k // n)) - 48) / 12) ** 2) for k in range(n * n)]
+    with Tessera(size=n) as w:  # a ridge across the wind
+        w.call("channel", name="terrain.height", values=ridge("x"))
+        w.call("weather.reset", hour=12)
+        w.call("weather.set", wind_dir=0, wind_speed=10, rain=.6, temperature=15)
+        rain, _ = w.channel("weather.rain")
+        wind, _ = w.channel("weather.wind")
+        row = 48 * n
+        assert rain[row + 40] > 1.5 * rain[row + 56], "more rain on the side that faces the wind"
+        assert abs(sum(rain) / n / n / w.call("weather.state")["rain_mm_per_hour"] - 1) < .25, "what one side gains the other loses"
+        assert wind[2 * (row + 48)] > 1.1 * wind[2 * (row + 4)] > 1.1 * wind[2 * (row + 64)], "windy crest, sheltered lee"
+    with Tessera(size=n) as w:  # a ridge with a north and a south side
+        w.call("channel", name="terrain.height", values=ridge("z"))
+        w.call("weather.reset", hour=0, day_of_year=60)
+        w.call("weather.set", wind_speed=0, rain=.5, temperature=-3)
+        w.call("weather.advance", hours=24)
+        w.call("weather.set", rain=0, temperature=4, cloud=0)
+        w.call("weather.advance", hours=96)
+        snow, _ = w.channel("weather.snow")
+        assert snow[40 * n + 48] > 1.5 * snow[56 * n + 48] > 0, "snow lasts on the shaded side"
+        water, _ = w.channel("weather.rain")
+        w.call("weather.advance", hours=13)
+        assert max(w.channel("weather.rain")[0]) > 0, "melting snow gives water"
+
+
 def obj_heights(w):
     import base64
     files = {f["path"]: f for f in w.export(formats=["obj"])["files"]}
@@ -642,12 +811,13 @@ def planet_places_the_map():
         # Climate picks the latitude; snowy winters, flipped seasons in the south.
         assert abs(w.call("planet.anchor", climate="snowy")["latitude"] - 64) < 1e-9
         w.call("weather.reset", hour=12, day_of_year=20)
-        w.call("weather.set", rain=1)
+        assert w.call("weather.climate")["months"][0]["high"] < 0
+        w.call("weather.set", rain=1, temperature=-8)
         w.call("weather.advance", hours=6)
         cold = w.call("weather.state")
-        assert cold["snowing"] and cold["temperature"] < -5, cold
+        assert cold["snowing"] and cold["snow_cover"] == 1, cold
         w.call("planet.anchor", latitude=-45)
-        w.call("weather.set", day_of_year=200, rain="auto")
+        w.call("weather.set", day_of_year=200, rain="auto", temperature="auto")
         assert w.call("weather.state")["season"] == "winter"
         # Sun: overhead at an equinox noon on the equator, due south at 45 N.
         w.call("planet.anchor", latitude=0, longitude=10, heading=0)

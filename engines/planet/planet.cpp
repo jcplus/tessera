@@ -294,7 +294,7 @@ class Planet : public Engine {
     SkyState sky = sky_at(ctx.clock, p_.latitude, p_.heading, orbit());
     Json s = sky_json(sky);
     s["mode"] = "virtual";
-    s["radius"] = c_.radius, s["gravity"] = c_.gravity, s["tilt"] = c_.tilt, s["moon_enabled"] = c_.moon;
+    s["radius"] = c_.radius, s["gravity"] = c_.gravity, s["tilt"] = c_.tilt, s["moon_enabled"] = c_.moon, s["moon_days"] = c_.moon_days;
     s["latitude"] = p_.latitude, s["longitude"] = p_.longitude, s["heading"] = p_.heading, s["elevation"] = p_.elevation;
     s["climate"] = climate();
     double pop = population();
