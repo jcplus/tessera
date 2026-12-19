@@ -1,0 +1,1917 @@
+{
+ "archetype": "biped",
+ "units": "degrees",
+ "stiffness_units": "N*m/rad",
+ "default_pose": "Upright stance facing +Z; arms at the sides with palms facing the thighs; fingers straight and together; thumb beside the index finger in the plane of the palm; feet parallel; head level. Every angle is relative to this pose, which is the zero position of each joint.",
+ "joints": [
+  {
+   "name": "pelvis",
+   "parent": null,
+   "sided": false,
+   "dof": [
+    {
+     "axis": "translate_x",
+     "negative": "left",
+     "positive": "right",
+     "range": null,
+     "comfort": null,
+     "stiffness": null
+    },
+    {
+     "axis": "translate_y",
+     "negative": "down",
+     "positive": "up",
+     "range": null,
+     "comfort": null,
+     "stiffness": null
+    },
+    {
+     "axis": "translate_z",
+     "negative": "back",
+     "positive": "forward",
+     "range": null,
+     "comfort": null,
+     "stiffness": null
+    },
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": null,
+     "comfort": null,
+     "stiffness": null
+    },
+    {
+     "axis": "lateral",
+     "negative": "left",
+     "positive": "right",
+     "range": null,
+     "comfort": null,
+     "stiffness": null
+    },
+    {
+     "axis": "rotation",
+     "negative": "left",
+     "positive": "right",
+     "range": null,
+     "comfort": null,
+     "stiffness": null
+    }
+   ],
+   "free": true
+  },
+  {
+   "name": "l5_s1",
+   "parent": "pelvis",
+   "sided": false,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -5.1,
+      9.17
+     ],
+     "comfort": 0,
+     "stiffness": 123.19
+    },
+    {
+     "axis": "lateral",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -4.28,
+      4.28
+     ],
+     "comfort": null,
+     "stiffness": 88.81
+    },
+    {
+     "axis": "rotation",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -4.01,
+      4.01
+     ],
+     "comfort": null,
+     "stiffness": 397.63
+    }
+   ]
+  },
+  {
+   "name": "l4_l5",
+   "parent": "l5_s1",
+   "sided": false,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -1.34,
+      8.74
+     ],
+     "comfort": 0,
+     "stiffness": 123.19
+    },
+    {
+     "axis": "lateral",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -4.42,
+      4.42
+     ],
+     "comfort": null,
+     "stiffness": 88.81
+    },
+    {
+     "axis": "rotation",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -7.99,
+      7.99
+     ],
+     "comfort": null,
+     "stiffness": 397.63
+    }
+   ]
+  },
+  {
+   "name": "l3_l4",
+   "parent": "l4_l5",
+   "sided": false,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -0.86,
+      10.35
+     ],
+     "comfort": 0,
+     "stiffness": 123.19
+    },
+    {
+     "axis": "lateral",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -4.39,
+      4.39
+     ],
+     "comfort": null,
+     "stiffness": 88.81
+    },
+    {
+     "axis": "rotation",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -8.44,
+      8.44
+     ],
+     "comfort": null,
+     "stiffness": 397.63
+    }
+   ]
+  },
+  {
+   "name": "l2_l3",
+   "parent": "l3_l4",
+   "sided": false,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -1.83,
+      6.09
+     ],
+     "comfort": 0,
+     "stiffness": 123.19
+    },
+    {
+     "axis": "lateral",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -3.74,
+      3.74
+     ],
+     "comfort": null,
+     "stiffness": 88.81
+    },
+    {
+     "axis": "rotation",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -7.78,
+      7.78
+     ],
+     "comfort": null,
+     "stiffness": 397.63
+    }
+   ]
+  },
+  {
+   "name": "l1_l2",
+   "parent": "l2_l3",
+   "sided": false,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -3.67,
+      5.87
+     ],
+     "comfort": 0,
+     "stiffness": 123.19
+    },
+    {
+     "axis": "lateral",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -5.67,
+      5.67
+     ],
+     "comfort": null,
+     "stiffness": 88.81
+    },
+    {
+     "axis": "rotation",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -7.58,
+      7.58
+     ],
+     "comfort": null,
+     "stiffness": 397.63
+    }
+   ]
+  },
+  {
+   "name": "t12_l1",
+   "parent": "l1_l2",
+   "sided": false,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -1.43,
+      1.43
+     ],
+     "comfort": 0,
+     "stiffness": 123.19
+    },
+    {
+     "axis": "lateral",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -1.62,
+      1.62
+     ],
+     "comfort": null,
+     "stiffness": 88.81
+    },
+    {
+     "axis": "rotation",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -1.9,
+      1.9
+     ],
+     "comfort": null,
+     "stiffness": 397.63
+    }
+   ]
+  },
+  {
+   "name": "t11_t12",
+   "parent": "t12_l1",
+   "sided": false,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -1.43,
+      1.43
+     ],
+     "comfort": 0,
+     "stiffness": 169.02
+    },
+    {
+     "axis": "lateral",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -1.62,
+      1.62
+     ],
+     "comfort": null,
+     "stiffness": 171.89
+    },
+    {
+     "axis": "rotation",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -1.9,
+      1.9
+     ],
+     "comfort": null,
+     "stiffness": 148.97
+    }
+   ]
+  },
+  {
+   "name": "t10_t11",
+   "parent": "t11_t12",
+   "sided": false,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -1.43,
+      1.43
+     ],
+     "comfort": 0,
+     "stiffness": 169.02
+    },
+    {
+     "axis": "lateral",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -1.62,
+      1.62
+     ],
+     "comfort": null,
+     "stiffness": 171.89
+    },
+    {
+     "axis": "rotation",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -1.9,
+      1.9
+     ],
+     "comfort": null,
+     "stiffness": 148.97
+    }
+   ]
+  },
+  {
+   "name": "t9_t10",
+   "parent": "t10_t11",
+   "sided": false,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -1.43,
+      1.43
+     ],
+     "comfort": 0,
+     "stiffness": 169.02
+    },
+    {
+     "axis": "lateral",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -1.62,
+      1.62
+     ],
+     "comfort": null,
+     "stiffness": 171.89
+    },
+    {
+     "axis": "rotation",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -1.9,
+      1.9
+     ],
+     "comfort": null,
+     "stiffness": 148.97
+    }
+   ]
+  },
+  {
+   "name": "t8_t9",
+   "parent": "t9_t10",
+   "sided": false,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -1.43,
+      1.43
+     ],
+     "comfort": 0,
+     "stiffness": 169.02
+    },
+    {
+     "axis": "lateral",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -1.62,
+      1.62
+     ],
+     "comfort": null,
+     "stiffness": 171.89
+    },
+    {
+     "axis": "rotation",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -1.9,
+      1.9
+     ],
+     "comfort": null,
+     "stiffness": 148.97
+    }
+   ]
+  },
+  {
+   "name": "t7_t8",
+   "parent": "t8_t9",
+   "sided": false,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -1.43,
+      1.43
+     ],
+     "comfort": 0,
+     "stiffness": 169.02
+    },
+    {
+     "axis": "lateral",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -1.62,
+      1.62
+     ],
+     "comfort": null,
+     "stiffness": 171.89
+    },
+    {
+     "axis": "rotation",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -1.9,
+      1.9
+     ],
+     "comfort": null,
+     "stiffness": 148.97
+    }
+   ]
+  },
+  {
+   "name": "t6_t7",
+   "parent": "t7_t8",
+   "sided": false,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -1.43,
+      1.43
+     ],
+     "comfort": 0,
+     "stiffness": 169.02
+    },
+    {
+     "axis": "lateral",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -1.62,
+      1.62
+     ],
+     "comfort": null,
+     "stiffness": 171.89
+    },
+    {
+     "axis": "rotation",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -1.9,
+      1.9
+     ],
+     "comfort": null,
+     "stiffness": 148.97
+    }
+   ]
+  },
+  {
+   "name": "t5_t6",
+   "parent": "t6_t7",
+   "sided": false,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -1.43,
+      1.43
+     ],
+     "comfort": 0,
+     "stiffness": 169.02
+    },
+    {
+     "axis": "lateral",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -1.62,
+      1.62
+     ],
+     "comfort": null,
+     "stiffness": 171.89
+    },
+    {
+     "axis": "rotation",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -1.9,
+      1.9
+     ],
+     "comfort": null,
+     "stiffness": 148.97
+    }
+   ]
+  },
+  {
+   "name": "t4_t5",
+   "parent": "t5_t6",
+   "sided": false,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -1.43,
+      1.43
+     ],
+     "comfort": 0,
+     "stiffness": 169.02
+    },
+    {
+     "axis": "lateral",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -1.62,
+      1.62
+     ],
+     "comfort": null,
+     "stiffness": 171.89
+    },
+    {
+     "axis": "rotation",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -1.9,
+      1.9
+     ],
+     "comfort": null,
+     "stiffness": 148.97
+    }
+   ]
+  },
+  {
+   "name": "t3_t4",
+   "parent": "t4_t5",
+   "sided": false,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -1.43,
+      1.43
+     ],
+     "comfort": 0,
+     "stiffness": 169.02
+    },
+    {
+     "axis": "lateral",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -1.62,
+      1.62
+     ],
+     "comfort": null,
+     "stiffness": 171.89
+    },
+    {
+     "axis": "rotation",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -1.9,
+      1.9
+     ],
+     "comfort": null,
+     "stiffness": 148.97
+    }
+   ]
+  },
+  {
+   "name": "t2_t3",
+   "parent": "t3_t4",
+   "sided": false,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -1.43,
+      1.43
+     ],
+     "comfort": 0,
+     "stiffness": 169.02
+    },
+    {
+     "axis": "lateral",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -1.62,
+      1.62
+     ],
+     "comfort": null,
+     "stiffness": 171.89
+    },
+    {
+     "axis": "rotation",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -1.9,
+      1.9
+     ],
+     "comfort": null,
+     "stiffness": 148.97
+    }
+   ]
+  },
+  {
+   "name": "t1_t2",
+   "parent": "t2_t3",
+   "sided": false,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -1.43,
+      1.43
+     ],
+     "comfort": 0,
+     "stiffness": 169.02
+    },
+    {
+     "axis": "lateral",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -1.62,
+      1.62
+     ],
+     "comfort": null,
+     "stiffness": 171.89
+    },
+    {
+     "axis": "rotation",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -1.9,
+      1.9
+     ],
+     "comfort": null,
+     "stiffness": 148.97
+    }
+   ]
+  },
+  {
+   "name": "c7_t1",
+   "parent": "t1_t2",
+   "sided": false,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -5.42,
+      5.42
+     ],
+     "comfort": 2.89,
+     "stiffness": 33.23
+    },
+    {
+     "axis": "lateral",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -6.67,
+      6.67
+     ],
+     "comfort": 0,
+     "stiffness": 38.96
+    },
+    {
+     "axis": "rotation",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -2.33,
+      2.33
+     ],
+     "comfort": null,
+     "stiffness": 66.46
+    }
+   ]
+  },
+  {
+   "name": "c6_c7",
+   "parent": "c7_t1",
+   "sided": false,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -5.42,
+      5.42
+     ],
+     "comfort": 2.89,
+     "stiffness": 33.23
+    },
+    {
+     "axis": "lateral",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -6.67,
+      6.67
+     ],
+     "comfort": 0,
+     "stiffness": 38.96
+    },
+    {
+     "axis": "rotation",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -2.33,
+      2.33
+     ],
+     "comfort": null,
+     "stiffness": 66.46
+    }
+   ]
+  },
+  {
+   "name": "c5_c6",
+   "parent": "c6_c7",
+   "sided": false,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -5.42,
+      5.42
+     ],
+     "comfort": 2.89,
+     "stiffness": 33.23
+    },
+    {
+     "axis": "lateral",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -6.67,
+      6.67
+     ],
+     "comfort": 0,
+     "stiffness": 38.96
+    },
+    {
+     "axis": "rotation",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -2.33,
+      2.33
+     ],
+     "comfort": null,
+     "stiffness": 66.46
+    }
+   ]
+  },
+  {
+   "name": "c4_c5",
+   "parent": "c5_c6",
+   "sided": false,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -5.42,
+      5.42
+     ],
+     "comfort": 2.89,
+     "stiffness": 33.23
+    },
+    {
+     "axis": "lateral",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -6.67,
+      6.67
+     ],
+     "comfort": 0,
+     "stiffness": 38.96
+    },
+    {
+     "axis": "rotation",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -2.33,
+      2.33
+     ],
+     "comfort": null,
+     "stiffness": 66.46
+    }
+   ]
+  },
+  {
+   "name": "c3_c4",
+   "parent": "c4_c5",
+   "sided": false,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -5.42,
+      5.42
+     ],
+     "comfort": 2.89,
+     "stiffness": 33.23
+    },
+    {
+     "axis": "lateral",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -6.67,
+      6.67
+     ],
+     "comfort": 0,
+     "stiffness": 38.96
+    },
+    {
+     "axis": "rotation",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -2.33,
+      2.33
+     ],
+     "comfort": null,
+     "stiffness": 66.46
+    }
+   ]
+  },
+  {
+   "name": "c2_c3",
+   "parent": "c3_c4",
+   "sided": false,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -5.42,
+      5.42
+     ],
+     "comfort": 2.89,
+     "stiffness": 33.23
+    },
+    {
+     "axis": "lateral",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -6.67,
+      6.67
+     ],
+     "comfort": 0,
+     "stiffness": 38.96
+    },
+    {
+     "axis": "rotation",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -2.33,
+      2.33
+     ],
+     "comfort": null,
+     "stiffness": 66.46
+    }
+   ]
+  },
+  {
+   "name": "c1_c2",
+   "parent": "c2_c3",
+   "sided": false,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": null,
+     "comfort": null,
+     "stiffness": null
+    },
+    {
+     "axis": "lateral",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -5,
+      5
+     ],
+     "comfort": 0,
+     "stiffness": null
+    },
+    {
+     "axis": "rotation",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -40,
+      40
+     ],
+     "comfort": null,
+     "stiffness": null
+    }
+   ]
+  },
+  {
+   "name": "c0_c1",
+   "parent": "c1_c2",
+   "sided": false,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -12.5,
+      12.5
+     ],
+     "comfort": 6.67,
+     "stiffness": null
+    },
+    {
+     "axis": "lateral",
+     "negative": "left",
+     "positive": "right",
+     "range": null,
+     "comfort": null,
+     "stiffness": null
+    },
+    {
+     "axis": "rotation",
+     "negative": "left",
+     "positive": "right",
+     "range": [
+      -6,
+      6
+     ],
+     "comfort": null,
+     "stiffness": null
+    }
+   ]
+  },
+  {
+   "name": "clavicle",
+   "parent": "t1_t2",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "elevation",
+     "negative": "depression",
+     "positive": "elevation",
+     "range": [
+      0,
+      11.1
+     ],
+     "comfort": null,
+     "stiffness": null
+    },
+    {
+     "axis": "retraction",
+     "negative": "protraction",
+     "positive": "retraction",
+     "range": [
+      0,
+      19.8
+     ],
+     "comfort": null,
+     "stiffness": null
+    },
+    {
+     "axis": "posterior_rotation",
+     "negative": "anterior_rotation",
+     "positive": "posterior_rotation",
+     "range": [
+      0,
+      31
+     ],
+     "comfort": null,
+     "stiffness": null
+    }
+   ]
+  },
+  {
+   "name": "scapula",
+   "parent": "clavicle",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "upward_rotation",
+     "negative": "downward_rotation",
+     "positive": "upward_rotation",
+     "range": [
+      0,
+      44.6
+     ],
+     "comfort": null,
+     "stiffness": null
+    },
+    {
+     "axis": "posterior_tilt",
+     "negative": "anterior_tilt",
+     "positive": "posterior_tilt",
+     "range": [
+      0,
+      21.5
+     ],
+     "comfort": null,
+     "stiffness": null
+    },
+    {
+     "axis": "internal_rotation",
+     "negative": "external_rotation",
+     "positive": "internal_rotation",
+     "range": [
+      -6.1,
+      0
+     ],
+     "comfort": null,
+     "stiffness": null
+    }
+   ]
+  },
+  {
+   "name": "shoulder",
+   "parent": "scapula",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -40,
+      127.06
+     ],
+     "comfort": 25.41,
+     "stiffness": null
+    },
+    {
+     "axis": "abduction",
+     "negative": "adduction",
+     "positive": "abduction",
+     "range": [
+      0,
+      121.94
+     ],
+     "comfort": 33.87,
+     "stiffness": null
+    },
+    {
+     "axis": "rotation",
+     "negative": "external_rotation",
+     "positive": "internal_rotation",
+     "range": [
+      -90,
+      80
+     ],
+     "comfort": 54.33,
+     "stiffness": null
+    }
+   ]
+  },
+  {
+   "name": "elbow",
+   "parent": "shoulder",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      0,
+      150
+     ],
+     "comfort": 90,
+     "stiffness": 2.44
+    }
+   ]
+  },
+  {
+   "name": "forearm",
+   "parent": "elbow",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "pronation",
+     "negative": "supination",
+     "positive": "pronation",
+     "range": [
+      -80,
+      80
+     ],
+     "comfort": -30,
+     "stiffness": null
+    }
+   ]
+  },
+  {
+   "name": "wrist",
+   "parent": "forearm",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -60,
+      60
+     ],
+     "comfort": 0,
+     "stiffness": 1.28
+    },
+    {
+     "axis": "deviation",
+     "negative": "radial",
+     "positive": "ulnar",
+     "range": [
+      -20,
+      30
+     ],
+     "comfort": 0,
+     "stiffness": 1.74
+    }
+   ]
+  },
+  {
+   "name": "thumb_cmc",
+   "parent": "wrist",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "radial_abduction",
+     "positive": "flexion",
+     "range": [
+      -60,
+      50
+     ],
+     "comfort": null,
+     "stiffness": null
+    },
+    {
+     "axis": "abduction",
+     "negative": "adduction",
+     "positive": "palmar_abduction",
+     "range": [
+      0,
+      70
+     ],
+     "comfort": null,
+     "stiffness": null
+    }
+   ]
+  },
+  {
+   "name": "thumb_mcp",
+   "parent": "thumb_cmc",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "hyperextension",
+     "positive": "flexion",
+     "range": [
+      -10,
+      55
+     ],
+     "comfort": null,
+     "stiffness": null
+    }
+   ]
+  },
+  {
+   "name": "thumb_ip",
+   "parent": "thumb_mcp",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "hyperextension",
+     "positive": "flexion",
+     "range": [
+      -5,
+      90
+     ],
+     "comfort": null,
+     "stiffness": null
+    }
+   ]
+  },
+  {
+   "name": "index_mcp",
+   "parent": "wrist",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "hyperextension",
+     "positive": "flexion",
+     "range": [
+      -45,
+      90
+     ],
+     "comfort": 0,
+     "stiffness": null
+    },
+    {
+     "axis": "abduction",
+     "negative": "adduction",
+     "positive": "abduction",
+     "range": [
+      0,
+      30
+     ],
+     "comfort": 0,
+     "stiffness": null
+    }
+   ]
+  },
+  {
+   "name": "index_pip",
+   "parent": "index_mcp",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      0,
+      115
+     ],
+     "comfort": 0,
+     "stiffness": null
+    }
+   ]
+  },
+  {
+   "name": "index_dip",
+   "parent": "index_pip",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "hyperextension",
+     "positive": "flexion",
+     "range": [
+      -20,
+      90
+     ],
+     "comfort": 0,
+     "stiffness": null
+    }
+   ]
+  },
+  {
+   "name": "middle_mcp",
+   "parent": "wrist",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "hyperextension",
+     "positive": "flexion",
+     "range": [
+      -45,
+      90
+     ],
+     "comfort": 0,
+     "stiffness": null
+    },
+    {
+     "axis": "abduction",
+     "negative": "adduction",
+     "positive": "abduction",
+     "range": [
+      -30,
+      30
+     ],
+     "comfort": 0,
+     "stiffness": null
+    }
+   ]
+  },
+  {
+   "name": "middle_pip",
+   "parent": "middle_mcp",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      0,
+      115
+     ],
+     "comfort": 0,
+     "stiffness": null
+    }
+   ]
+  },
+  {
+   "name": "middle_dip",
+   "parent": "middle_pip",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "hyperextension",
+     "positive": "flexion",
+     "range": [
+      -20,
+      90
+     ],
+     "comfort": 0,
+     "stiffness": null
+    }
+   ]
+  },
+  {
+   "name": "ring_mcp",
+   "parent": "wrist",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "hyperextension",
+     "positive": "flexion",
+     "range": [
+      -45,
+      90
+     ],
+     "comfort": 0,
+     "stiffness": null
+    },
+    {
+     "axis": "abduction",
+     "negative": "adduction",
+     "positive": "abduction",
+     "range": [
+      0,
+      30
+     ],
+     "comfort": 0,
+     "stiffness": null
+    }
+   ]
+  },
+  {
+   "name": "ring_pip",
+   "parent": "ring_mcp",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      0,
+      115
+     ],
+     "comfort": 0,
+     "stiffness": null
+    }
+   ]
+  },
+  {
+   "name": "ring_dip",
+   "parent": "ring_pip",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "hyperextension",
+     "positive": "flexion",
+     "range": [
+      -20,
+      90
+     ],
+     "comfort": 0,
+     "stiffness": null
+    }
+   ]
+  },
+  {
+   "name": "little_mcp",
+   "parent": "wrist",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "hyperextension",
+     "positive": "flexion",
+     "range": [
+      -45,
+      90
+     ],
+     "comfort": 0,
+     "stiffness": null
+    },
+    {
+     "axis": "abduction",
+     "negative": "adduction",
+     "positive": "abduction",
+     "range": [
+      0,
+      30
+     ],
+     "comfort": 0,
+     "stiffness": null
+    }
+   ]
+  },
+  {
+   "name": "little_pip",
+   "parent": "little_mcp",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      0,
+      115
+     ],
+     "comfort": 0,
+     "stiffness": null
+    }
+   ]
+  },
+  {
+   "name": "little_dip",
+   "parent": "little_pip",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "hyperextension",
+     "positive": "flexion",
+     "range": [
+      -20,
+      90
+     ],
+     "comfort": 0,
+     "stiffness": null
+    }
+   ]
+  },
+  {
+   "name": "hip",
+   "parent": "pelvis",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -30,
+      100
+     ],
+     "comfort": 50,
+     "stiffness": null
+    },
+    {
+     "axis": "abduction",
+     "negative": "adduction",
+     "positive": "abduction",
+     "range": [
+      -20,
+      40
+     ],
+     "comfort": 18.5,
+     "stiffness": null
+    },
+    {
+     "axis": "rotation",
+     "negative": "external_rotation",
+     "positive": "internal_rotation",
+     "range": [
+      -50,
+      40
+     ],
+     "comfort": null,
+     "stiffness": 10.1
+    }
+   ]
+  },
+  {
+   "name": "knee",
+   "parent": "hip",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      0,
+      150
+     ],
+     "comfort": 50,
+     "stiffness": null
+    },
+    {
+     "axis": "rotation",
+     "negative": "external_rotation",
+     "positive": "internal_rotation",
+     "range": null,
+     "comfort": null,
+     "stiffness": null
+    }
+   ]
+  },
+  {
+   "name": "ankle",
+   "parent": "knee",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "dorsiflexion",
+     "positive": "plantarflexion",
+     "range": [
+      -20,
+      40
+     ],
+     "comfort": 21.54,
+     "stiffness": null
+    }
+   ]
+  },
+  {
+   "name": "subtalar",
+   "parent": "ankle",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "inversion",
+     "negative": "eversion",
+     "positive": "inversion",
+     "range": [
+      -20,
+      30
+     ],
+     "comfort": null,
+     "stiffness": null
+    }
+   ]
+  },
+  {
+   "name": "hallux_mtp",
+   "parent": "subtalar",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -70,
+      45
+     ],
+     "comfort": null,
+     "stiffness": null
+    }
+   ]
+  },
+  {
+   "name": "hallux_ip",
+   "parent": "hallux_mtp",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      0,
+      90
+     ],
+     "comfort": null,
+     "stiffness": null
+    }
+   ]
+  },
+  {
+   "name": "toes_mtp",
+   "parent": "subtalar",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -40,
+      40
+     ],
+     "comfort": null,
+     "stiffness": null
+    }
+   ]
+  },
+  {
+   "name": "toes_pip",
+   "parent": "toes_mtp",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      0,
+      35
+     ],
+     "comfort": null,
+     "stiffness": null
+    }
+   ]
+  },
+  {
+   "name": "toes_dip",
+   "parent": "toes_pip",
+   "sided": true,
+   "dof": [
+    {
+     "axis": "flexion",
+     "negative": "extension",
+     "positive": "flexion",
+     "range": [
+      -30,
+      60
+     ],
+     "comfort": null,
+     "stiffness": null
+    }
+   ]
+  }
+ ],
+ "couplings": [
+  {
+   "follower": "index_dip.flexion",
+   "leader": "index_pip.flexion",
+   "ratio": 0.65,
+   "sided": true
+  },
+  {
+   "follower": "middle_dip.flexion",
+   "leader": "middle_pip.flexion",
+   "ratio": 0.65,
+   "sided": true
+  },
+  {
+   "follower": "ring_dip.flexion",
+   "leader": "ring_pip.flexion",
+   "ratio": 0.65,
+   "sided": true
+  },
+  {
+   "follower": "little_dip.flexion",
+   "leader": "little_pip.flexion",
+   "ratio": 0.65,
+   "sided": true
+  },
+  {
+   "follower": "scapula.upward_rotation",
+   "leader": "shoulder.flexion",
+   "ratio": 0.4167,
+   "sided": true
+  },
+  {
+   "follower": "scapula.upward_rotation",
+   "leader": "shoulder.abduction",
+   "ratio": 0.4762,
+   "sided": true
+  },
+  {
+   "follower": "clavicle.retraction",
+   "leader": "scapula.upward_rotation",
+   "ratio": 0.4103,
+   "sided": true
+  },
+  {
+   "follower": "clavicle.elevation",
+   "leader": "scapula.upward_rotation",
+   "ratio": 0.1538,
+   "sided": true
+  },
+  {
+   "follower": "clavicle.posterior_rotation",
+   "leader": "scapula.upward_rotation",
+   "ratio": 0.7949,
+   "sided": true
+  }
+ ],
+ "passive": [
+  {
+   "kind": "exp",
+   "scale": 0.322581,
+   "weights": {
+    "hip.flexion": -3.1,
+    "knee.flexion": 1.9
+   },
+   "bias": -1.320167,
+   "sided": true
+  },
+  {
+   "kind": "exp",
+   "scale": 0.196078,
+   "weights": {
+    "hip.flexion": -5.1
+   },
+   "bias": 1.73573,
+   "sided": true
+  },
+  {
+   "kind": "exp",
+   "scale": 0.196078,
+   "weights": {
+    "hip.flexion": 5.1,
+    "knee.flexion": -3.9
+   },
+   "bias": -2.741563,
+   "sided": true
+  },
+  {
+   "kind": "exp",
+   "scale": 0.5,
+   "weights": {
+    "hip.flexion": 2.0
+   },
+   "bias": -0.95295,
+   "sided": true
+  },
+  {
+   "kind": "exp",
+   "scale": 0.285714,
+   "weights": {
+    "knee.flexion": 3.5
+   },
+   "bias": -6.224717,
+   "sided": true
+  },
+  {
+   "kind": "exp",
+   "scale": 0.172414,
+   "weights": {
+    "knee.flexion": -5.8
+   },
+   "bias": 1.295732,
+   "sided": true
+  },
+  {
+   "kind": "exp",
+   "scale": 0.222222,
+   "weights": {
+    "knee.flexion": -4.5,
+    "ankle.flexion": -4.7
+   },
+   "bias": 2.042035,
+   "sided": true
+  },
+  {
+   "kind": "exp",
+   "scale": 0.204082,
+   "weights": {
+    "ankle.flexion": -4.9
+   },
+   "bias": 0.290772,
+   "sided": true
+  },
+  {
+   "kind": "exp",
+   "scale": 0.00382846,
+   "weights": {
+    "index_mcp.flexion": -1.776169
+   },
+   "bias": 2.26734,
+   "sided": true
+  },
+  {
+   "kind": "exp",
+   "scale": 0.00077293,
+   "weights": {
+    "index_mcp.flexion": 4.010705
+   },
+   "bias": -2.3079,
+   "sided": true
+  },
+  {
+   "kind": "torque",
+   "dof": "index_mcp.flexion",
+   "value": -0.0037,
+   "sided": true
+  }
+ ]
+}

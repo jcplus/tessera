@@ -863,6 +863,113 @@ def people_follow_the_day():
 
 
 @test
+def biped_joint_table():
+    with Tessera(size=33) as w:
+        t = w.call("people.joints")
+    joints = {j["name"]: j for j in t["joints"]}
+    dofs = {j["name"] + "." + d["axis"]: d for j in t["joints"] for d in j["dof"]}
+    assert t["dof_count"] == len(dofs)
+    # One tree rooted at the free pelvis.
+    for name, j in joints.items():
+        seen = set()
+        while j["parent"] is not None:
+            assert j["parent"] in joints and j["name"] not in seen, ("broken chain", name)
+            seen.add(j["name"])
+            j = joints[j["parent"]]
+        assert j["name"] == "pelvis" and j.get("free")
+    curved = {n for e in t["passive"] if e["kind"] == "exp" for n in e["weights"]}
+    unset = {"range": 0, "comfort": 0, "stiffness": 0}
+    for key, d in dofs.items():
+        if joints[key.split(".")[0]].get("free"):
+            continue
+        r, c, k = d["range"], d["comfort"], d["stiffness"]
+        unset["range"] += r is None
+        unset["comfort"] += c is None
+        unset["stiffness"] += k is None and key not in curved
+        assert k is None or key not in curved, ("constant and curved stiffness", key)
+        if r is not None:
+            assert r[0] <= 0 <= r[1], ("default pose outside range", key)
+        if c is not None:
+            assert r is not None and r[0] <= c <= r[1], ("comfort outside range", key)
+    assert unset == t["unset"], (unset, t["unset"])
+    # Both sides carry the same numbers, so equal values mirror the pose.
+    for key, d in dofs.items():
+        if "_l." in key:
+            assert dofs[key.replace("_l.", "_r.")] == d, key
+    for c in t["couplings"]:
+        assert c["follower"] in dofs and c["leader"] in dofs and c["follower"] != c["leader"]
+    # Spot checks against the source values.
+    assert dofs["elbow_r.flexion"]["range"] == [0, 150]
+    assert dofs["index_pip_l.flexion"]["range"] == [0, 115]
+    assert dofs["forearm_r.pronation"]["range"] == [-80, 80] and dofs["forearm_r.pronation"]["comfort"] == -30
+    assert dofs["c1_c2.rotation"]["range"] == [-40, 40]
+    assert abs(sum(dofs[s + ".flexion"]["range"][1] - dofs[s + ".flexion"]["range"][0]
+                   for s in ["l1_l2", "l2_l3", "l3_l4", "l4_l5", "l5_s1"]) - 53.02) < 0.05
+    assert any(c["follower"] == "index_dip_r.flexion" and c["leader"] == "index_pip_r.flexion" and c["ratio"] == 0.65
+               for c in t["couplings"])
+    assert t["stiffness_units"] == "N*m/rad"
+    assert dofs["elbow_l.flexion"]["stiffness"] == 2.44 and dofs["wrist_r.deviation"]["stiffness"] == 1.74
+    assert dofs["c4_c5.rotation"]["stiffness"] == 66.46 and dofs["t6_t7.flexion"]["stiffness"] == 169.02
+    assert dofs["l3_l4.rotation"]["stiffness"] == 397.63 and dofs["hip_r.rotation"]["stiffness"] == 10.1
+    # Lumbar segments resist axial rotation far more than bending; cervical segments are the most compliant.
+    assert dofs["l3_l4.rotation"]["stiffness"] > dofs["l3_l4.lateral"]["stiffness"] > dofs["c4_c5.lateral"]["stiffness"]
+
+
+
+@test
+def biped_passive_mechanics():
+    with Tessera(size=33, seed=1) as w:
+        z = w.call("people.passive")
+        k, tq = z["stiffness"], z["torque"]
+        # Published group-mean moments: hip, knee, ankle dorsiflexion in degrees -> moment in N*m along our axes.
+        # The table uses mean parameters, so it follows the curves in sign and size rather than exactly.
+        published = [("ankle", 15, 0, 20, 40), ("ankle", 15, 0, 10, 15.8), ("ankle", 15, 0, 0, 6.5), ("ankle", 15, 15, 20, 22.5),
+                     ("ankle", 15, 60, 20, 10), ("hip", -15, 15, -20, 29), ("hip", 0, 15, -20, 7.5), ("hip", 70, 15, -20, -16.5),
+                     ("hip", 80, 15, -20, -42), ("hip", 0, 110, -20, 23), ("hip", -10, 110, -20, 47), ("knee", 45, 2.5, 0, 8),
+                     ("knee", 45, 135, 0, -14.5), ("knee", 0, 2.5, 20, 20), ("knee", 0, 100, 20, -8), ("knee", -15, 100, 20, -16)]
+        for joint, h, kn, dorsi, want in published:
+            got = w.call("people.passive", pose={"hip_r.flexion": h, "knee_r.flexion": kn, "ankle_r.flexion": -dorsi})
+            got = got["torque"][joint + "_r.flexion"]
+            assert 0.4 < got / want < 2, (joint, h, kn, dorsi, got, want)
+        assert abs(k["index_mcp_r.flexion"] - 0.118) < 0.001
+        # Constant stiffness passes through; no torque without a curve.
+        assert k["elbow_r.flexion"] == 2.44 and "elbow_r.flexion" not in tq
+        assert "shoulder_r.flexion" in z["unset"] and "shoulder_r.flexion" not in k
+        # Both sides alike.
+        for n in ["hip", "knee", "ankle", "index_mcp"]:
+            assert k[n + "_l.flexion"] == k[n + "_r.flexion"] and tq[n + "_l.flexion"] == tq[n + "_r.flexion"]
+        # Stiffness changes with the pose: lower with hip and knee flexed 10 degrees.
+        bent = w.call("people.passive", pose={"hip_r.flexion": 10, "knee_r.flexion": 10})
+        assert bent["stiffness"]["hip_r.flexion"] < 0.7 * k["hip_r.flexion"]
+        assert bent["stiffness"]["hip_l.flexion"] == k["hip_l.flexion"]
+        # Two-joint muscles couple hip-knee and knee-ankle; the hip-knee block is positive definite.
+        pairs = {(c["a"], c["b"]): c["stiffness"] for c in z["coupled"]}
+        assert ("hip_r.flexion", "knee_r.flexion") in pairs and ("ankle_r.flexion", "knee_r.flexion") in pairs
+        assert k["hip_r.flexion"] * k["knee_r.flexion"] > pairs[("hip_r.flexion", "knee_r.flexion")] ** 2
+        # Torque and stiffness agree: stiffness = -d torque / d angle, including the coupled terms.
+        base = {"hip_r.flexion": 20, "knee_r.flexion": 40, "ankle_r.flexion": -10, "index_mcp_r.flexion": 30}
+        s0 = w.call("people.passive", pose=base)
+        h = 0.01
+        for a in base:
+            for b in base:
+                hi = w.call("people.passive", pose={**base, b: base[b] + h})["torque"][a]
+                lo = w.call("people.passive", pose={**base, b: base[b] - h})["torque"][a]
+                fd = -(hi - lo) / (2 * h * math.pi / 180)
+                if a == b:
+                    want = s0["stiffness"][a]
+                else:
+                    pair = {(c["a"], c["b"]): c["stiffness"] for c in s0["coupled"]}
+                    want = pair.get((min(a, b), max(a, b)), 0.0)
+                assert abs(fd - want) < 1e-4 * max(1, abs(want)), (a, b, fd, want)
+        for bad, msg in [({"knee_r.flexion": -5}, "outside its range"), ({"foo.x": 1}, "unknown degree of freedom"),
+                         ({"knee_r.rotation": 3}, "stays at 0"), ({"hip_r.flexion": "x"}, "must be a number")]:
+            try:
+                w.call("people.passive", pose=bad)
+                raise AssertionError(("accepted", bad))
+            except TesseraError as e:
+                assert msg in str(e), (bad, str(e))
+
+@test
 def flora_is_deterministic():
     def plant():
         with Tessera(size=97, seed=9) as w:
