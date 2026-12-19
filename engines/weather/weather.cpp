@@ -135,7 +135,7 @@ class Weather : public Engine {
     b.lobe(0, 0, 0, 7, 2.6, 5, 0xc9d0da, 0xffffff, r, 10);
     b.lobe(5, .8, 1, 5, 2.4, 4, 0xc9d0da, 0xffffff, r, 10);
     b.lobe(-5, .4, -.6, 4.4, 2, 3.6, 0xc9d0da, 0xffffff, r, 10);
-    scene.add(b.done("cloud"));
+    scene.add(b.done("cloud")).casts_shadow = false;  // the light is already dimmed by the cloud cover
     auto& list = scene.instances["cloud"];
     int count = int(std::lround(s_.cloud * 14));
     Rng place(s_.seed ^ 0x5bd1u);
@@ -208,7 +208,7 @@ class Weather : public Engine {
     }
     for (uint32_t q = 0; q < 2; ++q) b.m.indices.insert(b.m.indices.end(), {q * 4, q * 4 + 1, q * 4 + 2, q * 4, q * 4 + 2, q * 4 + 3});
     Mesh m = b.done(snow ? "snowflake" : "raindrop");
-    m.double_sided = true;
+    m.double_sided = true, m.casts_shadow = false;
     std::string id = m.name;
     scene.add(std::move(m));
     auto& list = scene.instances[id];

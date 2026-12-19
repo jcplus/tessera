@@ -51,10 +51,16 @@ class Batch {
 };
 
 // Indexed triangle raster into RGBA8 with a depth buffer. Vertex layout is
-// decided by the shader; the kernel only moves bytes.
+// decided by the shader; the kernel only moves bytes. Extra buffers follow the
+// uniforms in the fragment stage.
 bool raster(Program& p, const char* vertex_fn, const char* fragment_fn, Buffer& vertices, Buffer& indices,
             uint32_t index_count, Buffer& uniforms, int width, int height, const float clear[4],
-            std::vector<uint8_t>& rgba, std::string* error);
+            std::vector<uint8_t>& rgba, std::string* error, const std::vector<Buffer*>& extra = {});
+
+// Depth only: draws into a size x size map and copies it to `out` as floats,
+// 0 nearest, 1 where nothing was drawn.
+bool depth_map(Program& p, const char* vertex_fn, Buffer& vertices, Buffer& indices, uint32_t index_count,
+               Buffer& uniforms, int size, Buffer& out, std::string* error);
 }  // namespace gpu
 
 }  // namespace tessera

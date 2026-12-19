@@ -9,7 +9,7 @@ root = pathlib.Path(__file__).resolve().parents[1]
 jobs = {
     "probe":  ("src/kernel/vulkan/probe.comp", ["twice"]),
     "hydro":  ("engines/hydro/transport.comp", ["sources", "outlets", "edges", "budget", "scale", "apply", "boundary"]),
-    "render": ("engines/render/raster.comp", ["depth", "winner", "shade"]),
+    "render": ("engines/render/raster.comp", ["map", "depth", "winner", "shade"]),
 }
 
 

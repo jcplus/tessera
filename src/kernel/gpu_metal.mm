@@ -157,7 +157,7 @@ void Batch::run() {
 
 bool raster(Program& p, const char* vfn, const char* ffn, Buffer& vertices, Buffer& indices, uint32_t count,
             Buffer& uniforms, int width, int height, const float clear[4], std::vector<uint8_t>& rgba,
-            std::string* error) {
+            std::string* error, const std::vector<Buffer*>& extra) {
   @autoreleasepool {
     id<MTLDevice> d = device();
     id<MTLLibrary> lib = (__bridge id<MTLLibrary>)p.handle;
@@ -204,6 +204,8 @@ bool raster(Program& p, const char* vfn, const char* ffn, Buffer& vertices, Buff
     [enc setVertexBuffer:(__bridge id<MTLBuffer>)vertices.handle offset:0 atIndex:0];
     [enc setVertexBuffer:(__bridge id<MTLBuffer>)uniforms.handle offset:0 atIndex:1];
     [enc setFragmentBuffer:(__bridge id<MTLBuffer>)uniforms.handle offset:0 atIndex:1];
+    for (size_t i = 0; i < extra.size(); ++i)
+      [enc setFragmentBuffer:(__bridge id<MTLBuffer>)extra[i]->handle offset:0 atIndex:2 + i];
     if (count)
       [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:count indexType:MTLIndexTypeUInt32
                      indexBuffer:(__bridge id<MTLBuffer>)indices.handle indexBufferOffset:0];
@@ -216,6 +218,58 @@ bool raster(Program& p, const char* vfn, const char* ffn, Buffer& vertices, Buff
     }
     rgba.resize(size_t(width) * height * 4);
     [target getBytes:rgba.data() bytesPerRow:width * 4 fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
+    return true;
+  }
+}
+
+bool depth_map(Program& p, const char* vfn, Buffer& vertices, Buffer& indices, uint32_t count, Buffer& uniforms,
+               int size, Buffer& out, std::string* error) {
+  @autoreleasepool {
+    id<MTLDevice> d = device();
+    id<MTLLibrary> lib = (__bridge id<MTLLibrary>)p.handle;
+    MTLRenderPipelineDescriptor* desc = [MTLRenderPipelineDescriptor new];
+    desc.vertexFunction = [lib newFunctionWithName:[NSString stringWithUTF8String:vfn]];
+    desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    NSError* err = nil;
+    id<MTLRenderPipelineState> state = [d newRenderPipelineStateWithDescriptor:desc error:&err];
+    if (!state) {
+      if (error) *error = err ? [[err localizedDescription] UTF8String] : "pipeline failed";
+      return false;
+    }
+    MTLTextureDescriptor* t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:size height:size mipmapped:NO];
+    t.usage = MTLTextureUsageRenderTarget;
+    t.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> depth = [d newTextureWithDescriptor:t];
+    MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.depthAttachment.texture = depth;
+    pass.depthAttachment.clearDepth = 1;
+    pass.depthAttachment.loadAction = MTLLoadActionClear;
+    pass.depthAttachment.storeAction = MTLStoreActionStore;
+    MTLDepthStencilDescriptor* ds = [MTLDepthStencilDescriptor new];
+    ds.depthCompareFunction = MTLCompareFunctionLess;
+    ds.depthWriteEnabled = YES;
+    id<MTLCommandBuffer> cmd = [queue() commandBuffer];
+    id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:pass];
+    [enc setRenderPipelineState:state];
+    [enc setDepthStencilState:[d newDepthStencilStateWithDescriptor:ds]];
+    [enc setCullMode:MTLCullModeNone];
+    [enc setVertexBuffer:(__bridge id<MTLBuffer>)vertices.handle offset:0 atIndex:0];
+    [enc setVertexBuffer:(__bridge id<MTLBuffer>)uniforms.handle offset:0 atIndex:1];
+    if (count)
+      [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:count indexType:MTLIndexTypeUInt32
+                     indexBuffer:(__bridge id<MTLBuffer>)indices.handle indexBufferOffset:0];
+    [enc endEncoding];
+    id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+    [blit copyFromTexture:depth sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(size, size, 1)
+                 toBuffer:(__bridge id<MTLBuffer>)out.handle destinationOffset:0
+   destinationBytesPerRow:size * 4 destinationBytesPerImage:size_t(size) * size * 4];
+    [blit endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    if (cmd.error) {
+      if (error) *error = [[cmd.error localizedDescription] UTF8String];
+      return false;
+    }
     return true;
   }
 }
