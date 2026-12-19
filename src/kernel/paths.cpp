@@ -12,6 +12,17 @@ std::vector<uint8_t> walk_mask(Context& ctx, double wade) {
   std::vector<uint8_t> blocked(size_t(n) * n, 0);
   if (const Channel* d = ctx.find("hydro.depth"))
     for (size_t k = 0; k < blocked.size(); ++k) blocked[k] = d->data[k] > wade;
+  // Stones too high to step over: [form, x, z, size, yaw, rock, wear, variant, stands].
+  auto stones = ctx.records.find("stone.instances");
+  if (stones != ctx.records.end())
+    for (const auto& s : stones->second.items()) {
+      if (s[8].number() < .6) continue;
+      const double sx = s[1].number(), sz = s[2].number(), r = s[3].number() * .42;
+      blocked[size_t(ctx.index(sx, sz))] = 1;
+      for (int z = std::max(0, int(std::ceil(sz - r))); z <= std::min<double>(n - 1, sz + r); ++z)
+        for (int x = std::max(0, int(std::ceil(sx - r))); x <= std::min<double>(n - 1, sx + r); ++x)
+          if (std::hypot(x - sx, z - sz) <= r) blocked[size_t(z) * n + x] = 1;
+    }
   auto it = ctx.records.find("settlement.sites");
   if (it == ctx.records.end()) return blocked;
   for (const auto& b : it->second.items()) {

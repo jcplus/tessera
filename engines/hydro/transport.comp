@@ -75,7 +75,10 @@ void main() {
   vec4 c = cells[i];
   uint k = uint(c.x);
   if (c.y == 1.0) {
-    float off = h[k]+d[k]-c.z, pull = sqrt(p.g*max(max(d[k],c.z-h[k]),0.0))*p.dt;
+    uint bx = k%p.n, bz = k/p.n;
+    uint inner = k + (bx == 0u ? 1u : 0u) - (bx == p.n-1u ? 1u : 0u) + (bz == 0u ? p.n : 0u) - (bz == p.n-1u ? p.n : 0u);
+    float held = c.w > 0.0 ? c.z+(max(h[inner]+d[inner],h[k])-c.z)*c.w : c.z;
+    float off = h[k]+d[k]-held, pull = sqrt(p.g*max(max(d[k],c.z-h[k]),0.0))*p.dt;
     d[k] = max(0.0,d[k]-off*pull/(1.0+pull));
   } else if (c.y == 2.0) {
     if (d[k] > 0.0) d[k] -= d[k]*min(p.cap,c.z*pow(d[k],2.0/3.0))*p.dt;

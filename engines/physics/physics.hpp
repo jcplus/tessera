@@ -85,6 +85,8 @@ struct Contact {
 using Bodies = std::vector<Body>;
 Bodies buildings(const Context& ctx);
 double water(const Context& ctx, Body& b, double gravity, double dt);
+// Whether what a body at rest gained from the water in one step wakes it.
+bool stirs(V gained, double dt);
 V vectorArg(const Json& j);
 constexpr const char* joints = "physics.constraints";
 #ifdef TESSERA_WITH_JOLT

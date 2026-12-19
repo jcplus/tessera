@@ -11,10 +11,12 @@
 // (routes), roadbed.cpp (cut and fill under roads), pavement.cpp (road
 // surfaces), sites.cpp (records, footprints, facade plan), buildings.cpp
 // (geometry), ground.cpp (ground checks and levelling).
-// Reads terrain.height, hydro.depth, flora.instances, planet.state. Writes
+// Reads terrain.height, hydro.depth, flora.instances, stone.instances,
+// planet.state. Writes
 // settlement.sites, settlement.roads, settlement.edge (metres inside a road),
 // settlement.spill (what roads shed on the ground), terrain.height (level road
-// beds and building platforms) and flora.instances (plants on roads and lots).
+// beds and building platforms), flora.instances and stone.instances (plants
+// and stones on roads and lots).
 #pragma once
 
 #include <array>

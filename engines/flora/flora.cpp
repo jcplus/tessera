@@ -1,6 +1,6 @@
 // Flora engine: trees, shrubs, flowers and reeds placed by rules.
-// Reads terrain.height, terrain.cover, hydro.depth, settlement.sites and
-// planet.state (climate).
+// Reads terrain.height, terrain.cover, hydro.depth, settlement.sites,
+// settlement.roads, stone.instances and planet.state (climate).
 // Writes record flora.instances: [[kind, x, z, size], ...].
 #include <algorithm>
 #include <cmath>
@@ -154,7 +154,7 @@ class Flora : public Engine {
     d["name"] = "flora";
     d["version"] = kVersion;
     d["summary"] = "Vegetation placement by species mix, density, clustering and site rules.";
-    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "hydro.depth", "settlement.sites", "settlement.roads", "planet.state", "weather.state", "weather.snow"});
+    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "hydro.depth", "settlement.sites", "settlement.roads", "stone.instances", "planet.state", "weather.state", "weather.snow"});
     d["writes"] = Json::list(std::vector<std::string>{"flora.instances"});
     d["presents"] = true;
     d["kinds"] = Json::array();
@@ -339,7 +339,7 @@ class Flora : public Engine {
   }
 
  private:
-  std::vector<uint8_t> roads_;
+  std::vector<uint8_t> bare_;
   std::vector<Design> looks_ = [] {
     std::vector<Design> v;
     for (const char* id : kIds) v.push_back(plant::preset(id));
@@ -422,7 +422,7 @@ class Flora : public Engine {
     if (it != ctx.records.end())
       for (const auto& b : it->second.items())
         if (occupies(b, x, z, .3)) return false;
-    if (!roads_.empty() && roads_[size_t(k)]) return false;
+    if (!bare_.empty() && bare_[size_t(k)]) return false;
     if (!o.shore) return true;
     if (!dc) return false;
     for (int j = -4; j <= 4; ++j)
@@ -431,14 +431,23 @@ class Flora : public Engine {
     return false;
   }
 
-  void mark_roads(Context& ctx) {
-    // Cells under roads stay bare.
-    roads_.clear();
+  void mark_bare(Context& ctx) {
+    // Cells under roads and large stones stay bare.
+    bare_.clear();
+    auto stones = ctx.records.find("stone.instances");
+    if (stones != ctx.records.end())
+      for (const auto& s : stones->second.items()) {
+        if (s[3].number() < .5) continue;
+        if (bare_.empty()) bare_.assign(size_t(ctx.n) * ctx.n, 0);
+        const double x = s[1].number(), z = s[2].number(), r = s[3].number() * .5;
+        for (const Area& a : fill_band(ctx.n, {{x, z}}, r)) bare_[size_t(a.k)] = 1;
+        bare_[size_t(ctx.index(x, z))] = 1;
+      }
     auto rs = ctx.records.find("settlement.roads");
     if (rs != ctx.records.end() && rs->second.size()) {
-      roads_.assign(size_t(ctx.n) * ctx.n, 0);
+      bare_.resize(size_t(ctx.n) * ctx.n, 0);
       for (const auto& r : rs->second.items())
-        for (const Area& a : fill_band(ctx.n, read_path(r.get("path")), r.num("width", 4) / 2 + .6)) roads_[size_t(a.k)] = 1;
+        for (const Area& a : fill_band(ctx.n, read_path(r.get("path")), r.num("width", 4) / 2 + .6)) bare_[size_t(a.k)] = 1;
     }
   }
 
@@ -463,7 +472,7 @@ class Flora : public Engine {
     if (!biome) throw Error("unknown climate '" + climate + "'");
     const double cover = clamp(a.num("cover", biome->cover), 0, 1), lush = clamp(a.num("density", 5), 1, 10) / 5;
     o.shore = false;
-    mark_roads(ctx);
+    mark_bare(ctx);
     const int n = ctx.n;
     const Channel* dc = ctx.find("hydro.depth");
     auto water = [&](double x, double z, int reach) {
@@ -596,7 +605,7 @@ class Flora : public Engine {
   // streams keep already painted areas stable as an area grows.
   void grow(Context& ctx, std::vector<Tree>& trees, std::vector<Area> cells, const std::vector<Vec2>& direct, const Options& o,
             bool shuffle, double fixed_size, int& count, int& blocked) {
-    mark_roads(ctx);
+    mark_bare(ctx);
     std::unordered_map<int, std::vector<size_t>> grid;
     auto key = [](double x, double z) { return int(std::floor(z / 5)) * 4096 + int(std::floor(x / 5)); };
     for (size_t i = 0; i < trees.size(); ++i) grid[key(trees[i].x, trees[i].z)].push_back(i);

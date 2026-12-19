@@ -14,8 +14,8 @@ Json Settlement::describe() const {
   d["name"] = "settlement";
   d["version"] = kVersion;
   d["summary"] = "Roads and buildings: whole places laid out by the planet's population and climate, single buildings, castles.";
-  d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "hydro.depth", "flora.instances", "planet.state"});
-  d["writes"] = Json::list(std::vector<std::string>{"settlement.sites", "settlement.roads", "settlement.edge", "settlement.spill", "terrain.height (level roads and platforms)", "flora.instances"});
+  d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "hydro.depth", "flora.instances", "stone.instances", "planet.state"});
+  d["writes"] = Json::list(std::vector<std::string>{"settlement.sites", "settlement.roads", "settlement.edge", "settlement.spill", "terrain.height (level roads and platforms)", "flora.instances", "stone.instances"});
 #ifdef TESSERA_MESH_COLLISION
   d["reads"].push("physics.bodies");
   d["writes"].push("settlement.colliders");
@@ -210,26 +210,31 @@ Ground Settlement::ground(Context& ctx, const std::vector<Road>& roads) {
   return g;
 }
 
-// Plants under roads and buildings are removed (or, without clear,
-// buildings on plants are refused).
+// Plants and loose stones under roads and buildings are removed (or, without
+// clear, buildings on plants are refused). Returns the plants removed.
 int Settlement::clear_plants(Context& ctx, const std::vector<Site>& added, const std::vector<Road>& roads, size_t first_road) {
-  Json& flora = ctx.record("flora.instances");
-  if (!flora.size()) return 0;
   std::vector<uint8_t> band(size_t(ctx.n) * ctx.n, 0);
   for (size_t i = first_road; i < roads.size(); ++i)
     for (const Area& a : fill_band(ctx.n, roads[i].path, roads[i].width / 2 + .6)) band[size_t(a.k)] = 1;
-  Json keep = Json::array();
-  int cut = 0;
-  for (size_t i = 0; i < flora.size(); ++i) {
-    double x = flora[i][1].number(), z = flora[i][2].number();
-    bool hit = band[size_t(ctx.index(x, z))] != 0;
-    for (const Site& b : added)
-      if (!hit && occupies(b, x, z, .4)) hit = true;
-    if (hit) ++cut;
-    else keep.push(flora[i]);
-  }
-  if (cut) ctx.records["flora.instances"] = keep, ctx.touch("flora.instances");
-  return cut;
+  // Both records list [kind, x, z, size, ...].
+  auto clear = [&](const char* name, double pad) {
+    auto it = ctx.records.find(name);
+    if (it == ctx.records.end()) return 0;
+    Json keep = Json::array();
+    int cut = 0;
+    for (const auto& e : it->second.items()) {
+      double x = e[1].number(), z = e[2].number();
+      bool hit = band[size_t(ctx.index(x, z))] != 0;
+      for (const Site& b : added)
+        if (!hit && occupies(b, x, z, pad)) hit = true;
+      if (hit) ++cut;
+      else keep.push(e);
+    }
+    if (cut) it->second = keep, ctx.touch(name);
+    return cut;
+  };
+  clear("stone.instances", 1);
+  return clear("flora.instances", .4);
 }
 
 bool Settlement::on_plants(Context& ctx, const Site& b) {

@@ -43,4 +43,9 @@ struct Surface {
 // `cell` is the sampling step, `blend` the smooth-union radius (metres).
 Surface surface_nets(const std::vector<Segment>& parts, double cell, double blend);
 
+// Simplifies a closed surface to at most `triangles`, spending them where it
+// bends. It stays closed and keeps its faces' directions, so it can end with
+// a few more than asked for.
+void reduce(Surface& s, size_t triangles);
+
 }  // namespace tessera

@@ -8,6 +8,7 @@
 
 #include "settlement.hpp"
 #include "tessera/kernel/shape.hpp"
+#include "tessera/rock/rock.hpp"
 
 namespace tessera::settlement {
 
@@ -17,6 +18,7 @@ constexpr double kReach = 6;        // how far beside a road its traces are foll
 constexpr double kCurb = .15;       // height of a pavement above the carriage
 constexpr double kCrown = .05;      // height of the middle of a road above its edges
 constexpr size_t kMaxStones = 600;  // loose stones drawn on one map
+constexpr int kStoneShapes = 4;
 
 struct Rgb {
   double c[3];
@@ -106,7 +108,7 @@ class Pavement {
   }
 
   // Stones that left a gravel road and lie beside it or on the next road.
-  std::vector<Instance> stones() const {
+  std::vector<std::pair<int, Instance>> stones() const {  // variant and place
     std::vector<std::pair<double, Instance>> found;
     for (int k = 0; k < n_ * n_; ++k) {
       if (edge[size_t(k)] >= kBuried) continue;
@@ -121,7 +123,7 @@ class Pavement {
       Instance in;
       in.x = float(clamp(x + hash(x, z, 6) - .5, 0, n_ - 1)), in.z = float(clamp(z + hash(x, z, 7) - .5, 0, n_ - 1));
       in.y = float(ctx_.height(in.x, in.z)), in.yaw = float(6.28 * hash(x, z, 8));
-      in.sx = in.sz = float(.14 + .2 * hash(x, z, 9)), in.sy = in.sx * .6f;
+      in.sx = in.sy = in.sz = float(.2 + .34 * hash(x, z, 9)), in.y += in.sy * .12f;  // a third in the ground
       if (ctx_.depth(in.x, in.z) > .02) continue;
       found.push_back({h, in});
     }
@@ -129,8 +131,8 @@ class Pavement {
       std::nth_element(found.begin(), found.begin() + long(kMaxStones), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
       found.resize(kMaxStones);
     }
-    std::vector<Instance> out;
-    for (const auto& f : found) out.push_back(f.second);
+    std::vector<std::pair<int, Instance>> out;
+    for (const auto& f : found) out.push_back({int(hash(int(f.second.x * 8), int(f.second.z * 8), 10) * kStoneShapes), f.second});
     return out;
   }
 
@@ -670,11 +672,18 @@ void present_roads(const Context& ctx, const std::vector<Road>& roads, const std
   if (!m.indices.empty()) scene.add(std::move(m));
   auto stones = p.stones();
   if (stones.empty()) return;
-  MeshBuilder b;
-  b.cone(0, -.1, 0, 1, .35, .9, 0x8f887b, 0xb5ae9f, 3);
-  b.m.indices.insert(b.m.indices.end(), {1, 5, 3});
-  scene.add(b.done("settlement.stone"));
-  scene.instances["settlement.stone"] = std::move(stones);
+  for (int v = 0; v < kStoneShapes; ++v) {
+    const std::string name = "settlement.stone." + std::to_string(v);
+    std::vector<Instance> of;
+    for (const auto& s : stones)
+      if (s.first == v) of.push_back(s.second);
+    if (of.empty()) continue;
+    static const Design gravel = rock::read(Json::parse(R"({"archetype":"shard","pattern":"limestone"})"));
+    Mesh m = *rock::cached(gravel, .1, uint32_t(v), 32);
+    m.name = name;
+    scene.add(std::move(m));
+    scene.instances[name] = std::move(of);
+  }
 }
 
 }  // namespace tessera::settlement

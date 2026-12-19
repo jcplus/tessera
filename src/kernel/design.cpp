@@ -19,6 +19,7 @@ Design Catalogue::make(const std::string& type) const {
   archetype(type);
   Design d;
   d.catalogue = this, d.type = type;
+  d.pattern = patterns.front();
   return d;
 }
 

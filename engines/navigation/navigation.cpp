@@ -1,5 +1,6 @@
 // Navigation engine: walkable grid and paths over the world.
-// Reads terrain.height, hydro.depth, settlement.sites. Writes navigation.blocked.
+// Reads terrain.height, hydro.depth, settlement.sites, stone.instances. Writes
+// navigation.blocked.
 #include <algorithm>
 #include <cmath>
 #include <queue>
@@ -17,8 +18,8 @@ class Navigation : public Engine {
     Json d = Json::object();
     d["name"] = "navigation";
     d["version"] = kVersion;
-    d["summary"] = "Walkable grid from terrain, water and buildings; shortest paths and reachability.";
-    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "hydro.depth", "settlement.sites"});
+    d["summary"] = "Walkable grid from terrain, water, buildings and large stones; shortest paths and reachability.";
+    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "hydro.depth", "settlement.sites", "stone.instances"});
     d["writes"] = Json::list(std::vector<std::string>{"navigation.blocked"});
     d["presents"] = false;
     const char* rules = R"("max_step":"highest climb between cells, default 1.65","max_depth":"deepest wadeable water, default 0.08","diagonal":"8-way moves, default true")";
@@ -61,7 +62,7 @@ class Navigation : public Engine {
       }
       r["points"] = path;
       r["length"] = length;
-      if (blocked_[from]) r["note"] = "start is blocked (water or building)";
+      if (blocked_[from]) r["note"] = "start is blocked (water, building or stone)";
       return r;
     }
     if (op == "reach") {

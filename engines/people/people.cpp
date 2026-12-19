@@ -84,7 +84,7 @@ class People : public Engine {
     d["name"] = "people";
     d["version"] = kVersion;
     d["summary"] = "Villagers living in the settlement: sleep, work, evening gathering and walks on paths.";
-    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "hydro.depth", "settlement.sites", "game clock"});
+    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "hydro.depth", "settlement.sites", "stone.instances", "game clock"});
     d["writes"] = Json::list(std::vector<std::string>{"people.agents"});
     d["presents"] = true;
     Json& o = d["ops"];

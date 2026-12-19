@@ -17,7 +17,7 @@ Host（src/kernel/context.cpp）        describe · devices · channel · export
    ▼
 Kernel：Json、Channel、Record、Mesh/Instance/Scene、Skin/Clip、MeshBuilder、通行网格与 A*、gpu、io
    │
-身体模块（src/body）与植被模块（src/plant）：生物与植物的大类，共用内核的参数化设计与曲面生成
+身体（src/body）、植被（src/plant）、石头（src/rock）模块：生物、植物、石头的大类，共用内核的参数化设计与曲面工具
 ```
 
 ## 数据模型
@@ -95,7 +95,7 @@ Kernel：Json、Channel、Record、Mesh/Instance/Scene、Skin/Clip、MeshBuilder
 
 当前 GPU 覆盖：
 
-- `hydro.simulate` / tick：输运分为 sources、momentum、flow、apply、outlets、boundary 六个计算核。测试 `gpu_matches_cpu` 对比水量和湿格数。
+- `hydro.simulate` / tick：输运分为 sources、momentum、flow、apply、outlets、boundary 六个计算核。涌浪由 boundary 核逐步施加。测试 `gpu_matches_cpu` 对比水量和湿格数，`gpu_swell_matches_cpu` 逐格对比水深。泡沫与 `sand` 只在 CPU 上计算。
 - `render.image`：Metal 或 Vulkan。测试 `gpu_raster_matches_cpu` 对比解压后的图像与 CPU 输出，`gpu_clouds_match_cpu` 对比云。
 
 ## 语言与框架
@@ -108,7 +108,7 @@ Kernel：Json、Channel、Record、Mesh/Instance/Scene、Skin/Clip、MeshBuilder
 ## 刚体物理与建筑几何
 
 - **physics（默认内置后端）**：自写 CPU 刚体求解器，不依赖外部物理库。支持箱体、球体和木、石、金属、橡胶、冰五种材质。按不超过 1/120 秒的子步推进，使用四元数积分、分离轴检测、接触冲量与摩擦。地形用中心采样的局部切平面近似，建筑用按朝向和立面高度放置的实心箱体。碰撞为离散检测，高速小物体可能穿透。
-- 从 `planet.state` 读取重力；按 `hydro.depth` 估算浸没比例（球冠体积或箱体竖直跨度），按 `hydro.current` 计算相对水流阻力。刚体状态及休眠计时保存在 `physics.bodies`，随世界存档恢复。射线只查询动态刚体。呈现时合并为一张世界坐标网格。
+- 从 `planet.state` 读取重力；按 `hydro.depth` 估算浸没比例（球冠体积或箱体竖直跨度），按 `hydro.current` 计算相对水流的压差阻力、附加质量和近底流速折减，水面倾斜时沿坡推动。刚体状态及休眠计时保存在 `physics.bodies`，随世界存档恢复。射线只查询动态刚体。呈现时合并为一张世界坐标网格。
 - **Jolt Physics**：`TESSERA_WITH_JOLT=ON` 时，每个物理引擎持有自己的 `PhysicsSystem`。Jolt 负责宽相与窄相检测、动力学积分、接触和约束求解、冲量、休眠及唤醒。每步不超过 1/120 秒。地形使用静态平面或高度场；地形、建筑或刚体拓扑改变时重建。浮力和水阻仍来自通道。默认用 LinearCast 扫掠平移。旋转箱体按角速度与半对角线估算角点速度，将单步角点弧长限制在最短边的 1/4 以内，每次求解后重新估算，质心静止时也生效。这是有限步近似，不是解析旋转扫掠。单次物理推进超过 16384 个子步会报错，需缩短 tick。`ccd:false` 关闭该刚体的扫掠与主动细分。
 - `physics.constrain` / `physics.unconstrain` 支持固定、球铰、铰链及定长约束。世界锚点和轴换算成局部参考系后保存在 `physics.constraints`，删除刚体时删除关联约束。存档保留位置、速度、旋转、休眠标志、CCD 和约束，不保存求解器内部接触缓存。
 - **Manifold**：`TESSERA_WITH_MANIFOLD=ON` 时，普通建筑按立面计划生成 0.22 米厚的中空墙体，减去门窗切割体，并把门板和玻璃内移。未启用时保留块面与贴片。
@@ -221,7 +221,7 @@ Kernel：Json、Channel、Record、Mesh/Instance/Scene、Skin/Clip、MeshBuilder
 ## 阶段
 
 1. **已完成**：内核、C ABI、world 与六个分支引擎、Metal GPU（水体、渲染）、九种导出配置、Python/C# 绑定、命令行、外部引擎接口、测试。
-1.5 **v1 已完成**：世界核心引擎补齐为地形、水、建筑、植被、天气、动物、人。world 顺序为 terrain → weather → hydro → flora → settlement → navigation → fauna → people → physics → render。耦合只经由通道与记录：`weather.state` 驱动水体降雨、风浪、渲染光照、动物与居民的作息；`weather.snow` 让地形变白；`people.agents` 让动物逃跑。效果为可用级别，未做精调（动物与人后来改为身体大类，见下文）。
+1.5 **v1 已完成**：世界核心引擎补齐为地形、水、建筑、植被、天气、动物、人。world 顺序为 terrain → weather → hydro → sand → stone → flora → settlement → navigation → fauna → people → physics → render。耦合只经由通道与记录：`weather.state` 驱动水体降雨、风浪、渲染光照、动物与居民的作息；`weather.snow` 让地形变白；`people.agents` 让动物逃跑。效果为可用级别，未做精调（动物与人后来改为身体大类，见下文）。
 1.6 **星球虚拟模式已完成**：`planet` 引擎随 world 自动加载，默认 1:1 地球，地图中心锚定在某个经纬度（可按气候带自动选纬度）。星球不产生网格，只发布 `planet.state`：日月方向、昼长、潮汐与海平面、重力、气候带、弧度。游戏时钟上移到内核（`Context::clock`，宿主操作 `clock`），天文计算上移到内核（`sky_at`），天气只读取它们。水体的地图边界默认开放，水会流出图外；也可设为海、湖、上游入口或墙（`hydro.edge`），海面随潮汐升降，重力来自星球。world 在 present 末尾按星球半径统一弯曲地面与实例。真实模式（星球或星系做成几何）尚未实现，`mode:"real"` 会报错。虚拟海洋：`planet.state.ocean` 给出外海漂流（按纬度带，可覆盖）、涨落潮、海温和鱼群丰度；水体输出 `hydro.sea`（与外海连通的水域）和 `hydro.current`（流速场，外海漂流叠加在海域上）；海鱼（`sea_fish`）只在海域里活动，成群从海边界游入、随洋流漂移、停留一段时间后游出（`fauna.ocean` 控制数量与停留时间）。地形工具与区域填充现在覆盖地图最外圈，海岸和河谷可以挖到边界。
 2. **下一步：核心引擎初步细化**。星球、海洋等辅助系统停在粗糙可用的程度。每个核心引擎做一轮初步细化，可用即转下一个：
    - 地形（已完成初步）：`generate` 预设 plains / hills / mountains / coast 由河流下切生成（见"地形与路基"），液滴侵蚀 `erode` 供细节使用，`paint` 按坡度、水边、雪线自动铺岩石、碎土、沙、雪。

@@ -82,7 +82,7 @@ def describe_is_complete():
     with Tessera() as w:
         d = w.describe()
         branches = d["engine"]["branches"]
-        for name in ["terrain", "hydro", "flora", "settlement", "navigation", "physics", "render"]:
+        for name in ["terrain", "hydro", "sand", "flora", "settlement", "navigation", "physics", "render"]:
             assert name in branches, name
             for op, spec in branches[name]["ops"].items():
                 assert spec["summary"], name + "." + op
@@ -119,6 +119,189 @@ def gpu_matches_cpu():
         assert rb["device"] == "gpu"
         assert abs(ra["volume"] - rb["volume"]) < 1e-3 * ra["volume"], (ra, rb)
         assert abs(ra["wet_cells"] - rb["wet_cells"]) <= max(3, ra["wet_cells"] // 500), (ra, rb)
+
+
+def shore(size=129, device="cpu", swell=True):
+    """Sea bed 3 m deep that rises 1 in 17 to a beach in the east."""
+    w = Tessera(size=size, seed=4, device=device)
+    w.call("planet.configure", tide=0, ocean_current=[0, 0])
+    w.call("channel", name="terrain.height", values=[max(-3, (x - .75 * size) / 17) for z in range(size) for x in range(size)])
+    w.call("hydro.edge", side="west", kind="sea", level=0)
+    w.call("hydro.fill", x=5, z=size // 2, level=0)
+    if swell:
+        w.call("hydro.swell", height=.9, period=7)
+    return w
+
+
+@test
+def swell_comes_in_and_breaks():
+    n = 129
+    with shore(n) as w:
+        w.call("hydro.simulate", seconds=40)
+        z = n // 2
+        levels, foam_deep, foam_near, reach = {3: [], 30: []}, 0, 0, 0
+        for _ in range(140):
+            w.call("hydro.simulate", seconds=.5)
+            depth, _ = w.channel("hydro.depth")
+            foam, _ = w.channel("hydro.foam")
+            for x in levels:
+                levels[x].append(depth[z * n + x] - 3)
+            foam_deep = max(foam_deep, max(foam[2 * (z * n + x)] for x in range(5, 45)))
+            foam_near = max(foam_near, max(foam[2 * (z * n + x)] for x in range(60, 100)))
+            reach = max(reach, max(x for x in range(n) if depth[z * n + x] > .01))
+        for x, v in levels.items():
+            mean = sum(v) / len(v)
+            height = 4 * (sum((a - mean) ** 2 for a in v) / len(v)) ** .5
+            assert .65 < height < 1.15, (x, height)
+            assert abs(mean) < .06, (x, mean)
+        assert max(levels[3]) > 1.15 * -min(levels[3]), "peaked crests, flat troughs"
+        assert foam_near > .5 and foam_deep < .1, (foam_near, foam_deep)
+        assert reach > .75 * n + 1, "waves run up the beach"
+        r = w.call("hydro.simulate", until="settled", max_seconds=600)
+        assert r["settled"], "baking to rest leaves the swell out"
+        saved = w.call("save")
+        a = w.call("hydro.simulate", seconds=5)
+        w.call("load", data=saved)
+        assert w.call("hydro.simulate", seconds=5)["volume"] == a["volume"]
+        for bad in ({"height": 7}, {"height": 1, "period": 1}, {"height": 1, "regular": 2}):
+            try:
+                w.call("hydro.swell", **bad)
+                raise AssertionError(str(bad) + " should fail")
+            except TesseraError:
+                pass
+        w.call("hydro.swell", height=0)
+        assert not w.call("hydro.simulate", until="settled")["active"]
+
+
+@test
+def gpu_swell_matches_cpu():
+    with shore(device="cpu") as a, shore(device="auto") as b:
+        if b.call("devices")["in_use"] != "gpu":
+            return
+        ra, rb = a.call("hydro.simulate", seconds=20), b.call("hydro.simulate", seconds=20)
+        assert rb["device"] == "gpu"
+        assert abs(ra["volume"] - rb["volume"]) < 1e-3 * ra["volume"], (ra, rb)
+        da, db = a.channel("hydro.depth")[0], b.channel("hydro.depth")[0]
+        assert (sum((x - y) ** 2 for x, y in zip(da, db)) / len(da)) ** .5 < .01
+
+
+@test
+def wind_raises_the_sea():
+    def height(speed):
+        with Tessera(size=129, seed=3, device="cpu") as w:
+            w.call("planet.configure", tide=0)
+            w.call("channel", name="terrain.height", fill=-27)
+            w.call("hydro.edge", side="all", kind="sea", level=0)
+            w.call("hydro.fill", x=64, z=64, level=0)
+            w.call("weather.set", wind_speed=speed, rain=0)
+            glb = next(base64.b64decode(f["base64"]) for f in w.export(formats=["glb"])["files"] if f["path"].endswith("glb"))
+            doc = glb_json(glb)
+            for m in doc["meshes"]:
+                if "water" in m["name"]:
+                    y = glb_accessor(glb, doc, m["primitives"][0]["attributes"]["POSITION"])[1::3]
+                    mean = sum(y) / len(y)
+                    return 4 * (sum((v - mean) ** 2 for v in y) / len(y)) ** .5
+    calm, breeze, gale = height(0), height(6), height(14)
+    assert calm < .05 < breeze < .5 * gale and gale < 6, (calm, breeze, gale)
+
+
+def sand_box(height=lambda x, z: 5, depth=3, size=49, **lay):
+    w = Tessera(size=size, device="cpu")
+    w.call("channel", name="terrain.height", values=[height(x, z) for z in range(size) for x in range(size)])
+    w.call("sand.lay", where="all", depth=depth, **lay)
+    return w
+
+
+@test
+def sand_rests_at_its_slope():
+    steep = {}
+    for moisture in (0, .3, 1):
+        with sand_box(depth=0) as w:
+            w.call("sand.pour", x=24, z=24, volume=150, radius=2, moisture=moisture)
+            r = w.call("sand.simulate", until="settled", max_seconds=120)
+            assert r["settled"] and abs(r["volume"] - 150) < .01, r
+            steep[moisture] = r["steepest"]
+    assert 28 < steep[0] < 35 and 38 < steep[.3] < 45 and steep[1] < 27, steep
+    # A bank 1.5 m high: dry sand runs down, damp sand stands.
+    rest = {}
+    for moisture in (0, .4):
+        with sand_box(lambda x, z: 5 + 1.5 * (x < 24)) as w:
+            w.call("channel", name="sand.moisture", fill=moisture)
+            before = w.call("sand.stats")["volume"]
+            r = w.call("sand.simulate", seconds=15)
+            assert abs(r["volume"] - before) < 1e-3, "no sand is made or lost"
+            rest[moisture] = r["steepest"]
+    assert rest[0] < 36 and rest[.4] > 50, rest
+
+
+@test
+def sand_digs_by_volume():
+    with sand_box() as w:
+        before = w.call("sand.stats")["volume"]
+        r = w.call("sand.dig", x=24, z=24, volume=10)
+        assert abs(r["dug"] - 10) < .01 and abs(before - r["volume"] - 10) < .01, r
+        r = w.call("sand.dig", x=24, z=24, volume=5000)
+        assert r["dug"] < 5000 and r["floor"] >= 2 - 1e-3, "rock lies under the sand"
+        # Ground that others raise lifts the layer and leaves its depth.
+        depth = w.call("sand.at", x=5, z=5)["depth"]
+        raised = [h + 1 for h in w.channel("terrain.height")[0]]
+        w.call("channel", name="terrain.height", values=raised)
+        w.call("sand.simulate", seconds=.1)
+        assert abs(w.call("sand.at", x=5, z=5)["depth"] - depth) < .01
+        r = w.call("sand.dig", x=40, z=40, volume=5000)
+        assert abs(r["floor"] - 3) < 1e-3, "the rock rose with it"
+        w.call("sand.press", x=12, z=12, packing=1)
+        loose = w.call("sand.at", x=12, z=12)
+        w.call("sand.press", x=12, z=12, packing=-1)
+        firm = w.call("sand.at", x=12, z=12)
+        assert firm["upright"] >= loose["upright"], (loose, firm)
+        saved = w.call("save")
+        w.call("sand.simulate", seconds=5)
+        a = list(w.channel("terrain.height")[0])
+        w.call("load", data=saved)
+        w.call("sand.simulate", seconds=5)
+        assert max(abs(x - y) for x, y in zip(a, w.channel("terrain.height")[0])) < 1e-4
+        for op, args in [("dig", {"x": -5, "z": 3}), ("dig", {"x": 5, "z": 3, "volume": -1}), ("pour", {"x": 5, "z": 5, "moisture": 2}),
+                         ("press", {"x": 5, "z": 5, "packing": 3}), ("lay", {"where": "moon"}), ("lay", {"where": "all", "depth": 99}), ("flow", {"pace": -1})]:
+            try:
+                w.call("sand." + op, **args)
+                raise AssertionError(op + " should fail")
+            except TesseraError:
+                pass
+
+
+@test
+def streams_carry_sand():
+    n = 65
+    with sand_box(lambda x, z: 5 - .02 * x + min(2, max(0, abs(z - 32) - 4) * .5), size=n) as w:
+        w.call("hydro.edge", side="west", kind="inflow", rate=25, **{"from": 28, "to": 36})
+        w.call("hydro.simulate", seconds=60)
+        w.call("sand.flow", pace=100)
+        before, volume = list(w.channel("sand.depth")[0]), w.call("sand.stats")["volume"]
+        w.call("simulate", seconds=20)
+        after = w.channel("sand.depth")[0]
+        assert abs(w.call("sand.stats")["volume"] - volume) < .02, "carried, not lost"
+        change = [a - b for a, b in zip(after, before)]
+        upper = sum(change[z * n + x] for z in range(n) for x in range(10))
+        lower = sum(change[z * n + x] for z in range(n) for x in range(n - 10, n))
+        assert upper < -.5 and lower > .5, (upper, lower)
+
+
+@test
+def beach_is_wet_at_the_sea_and_dry_above():
+    n = 129
+    with shore(n, swell=False) as w:
+        w.call("sand.lay", depth=2)
+        w.call("simulate", seconds=20)
+        wet, _ = w.channel("sand.moisture")
+        row = n // 2 * n
+        assert wet[row + 60] > .99 and wet[row + 98] > .3 and wet[row + 125] < .1, [wet[row + x] for x in (60, 98, 125)]
+        assert all(b <= a + .02 for a, b in zip(wet[row + 60:row + 126], wet[row + 61:row + 127])), "drier with every step up"
+        # A hole below the level of the sea fills from the ground.
+        w.call("sand.dig", x=104, z=64, volume=25, radius=2)
+        assert max(w.channel("hydro.depth")[0][row + x] for x in range(102, 107)) < .01
+        w.call("simulate", seconds=40)
+        assert max(w.channel("hydro.depth")[0][row + x] for x in range(102, 107)) > .05
 
 
 @test
@@ -630,15 +813,15 @@ def physics_water_and_buildings():
         w.call("hydro.edge", side="all", kind="wall")
         w.call("hydro.rain", depth=3)
         w.call("physics.add", material="wood", position=[16, 4, 16])
-        w.call("simulate", seconds=5, dt=.05)
+        w.call("simulate", seconds=8, dt=.05)
         resting = record(w, "physics.bodies")
         assert resting[0]["sleeping"] and abs(resting[0]["position"][1] - 2.9) < .03
         w.tick(.01)
         assert record(w, "physics.bodies") == resting
         w.call("planet.configure", ocean_current=[1, 0])
         w.call("hydro.edge", side="east", kind="sea", level=3)
-        w.call("simulate", seconds=1, dt=.05)
-        assert record(w, "physics.bodies")[0]["position"][0] > 16.3
+        w.call("simulate", seconds=3, dt=.05)
+        assert 17 < record(w, "physics.bodies")[0]["position"][0] < 19, "the current wakes it and it gathers speed, but never outruns the water"
     with Tessera(size=65) as w:
         w.call("settlement.place", mode="single", type="house", x=32, z=32)
         site = record(w, "settlement.sites")[0]
@@ -2010,6 +2193,171 @@ def channel_is_zero_copy():
         assert n == 33 and comps == 1
         data[5 * 33 + 5] = 3.5
         assert abs(w.call("terrain.sample", points=[[5, 5]])["heights"][0] - 3.5) < 1e-6
+
+
+def stone_cliff(w, n, foot, rise, top):
+    """Level ground below a straight face along z."""
+    w.call("terrain.reset", size=n)
+    h, _ = w.channel("terrain.height")
+    for z in range(n):
+        for x in range(n):
+            h[z * n + x] = 0 if x < foot else min(top, (x - foot) * rise)
+
+
+def closed_mesh(data, doc, mesh):
+    """Whether a surface has no open edges once split corners are joined; also its volume."""
+    part = mesh["primitives"][0]
+    p = glb_accessor(data, doc, part["attributes"]["POSITION"])
+    ids = {}
+    at = [ids.setdefault(tuple(round(v, 5) for v in p[i:i + 3]), len(ids)) for i in range(0, len(p), 3)]
+    pts = list(ids)
+    t = glb_accessor(data, doc, part["indices"])
+    edges, volume = {}, 0
+    for i in range(0, len(t), 3):
+        a, b, c = (at[k] for k in t[i:i + 3])
+        for e in ((a, b), (b, c), (c, a)):
+            edges[e] = edges.get(e, 0) + 1
+        A, B, C = pts[a], pts[b], pts[c]
+        volume += (A[0] * (B[1] * C[2] - B[2] * C[1]) - A[1] * (B[0] * C[2] - B[2] * C[0]) + A[2] * (B[0] * C[1] - B[1] * C[0])) / 6
+    return all(count == 1 and edges.get((b, a)) == 1 for (a, b), count in edges.items()), volume, len(t) // 3
+
+
+@test
+def stones_are_closed_and_rounded_by_water():
+    with Tessera(size=65) as w:
+        w.call("terrain.reset")
+        x = 0
+        for rock in ("granite", "sandstone", "limestone"):
+            for form in ("boulder", "block", "slab", "shard", "pebble"):
+                for wear in (0, 1):
+                    for seed in (1, 5):
+                        w.call("stone.place", points=[[4 + x % 10 * 6, 4 + x // 10 * 6]], form=form, rock=rock, wear=wear, size=.4, seed=seed)
+                        x += 1
+        out = os.path.join(TMP, "stones")
+        w.export(out, formats=["glb"])
+        data = open(os.path.join(out, "scene.glb"), "rb").read()
+        doc = glb_json(data)
+        seen = 0
+        for m in doc["meshes"]:
+            if not m["name"].startswith("stone."):
+                continue
+            closed, volume, triangles = closed_mesh(data, doc, m)
+            assert closed, m["name"] + " is open"
+            assert .02 < volume < .7 and 20 <= triangles <= 60, (m["name"], volume, triangles)
+            seen += 1
+        assert seen >= 30, seen
+
+
+@test
+def stones_rest_on_what_is_below():
+    with Tessera(size=33) as w:
+        # One on level ground, one on a slope, one on top of a slab.
+        w.call("stone.place", points=[[8, 8]], form="slab", size=3, yaw=0)
+        w.call("stone.place", points=[[8, 8]], form="block", size=1, yaw=0)
+        slab, block = w.call("stone.list")["stones"]
+        assert slab["on"] == 0 and slab["lean"] < 1e-6 and slab["firm"], slab
+        assert -.25 < slab["bottom"] < 0 < slab["top"], slab
+        assert block["on"] == 1 and block["firm"], block
+        assert abs(block["bottom"] - slab["top"]) < .12, (block, slab)
+        stone_cliff(w, 33, 4, .5, 99)
+        w.call("stone.reset")
+        w.call("stone.place", points=[[16, 16]], form="slab", size=2)
+        s = w.call("stone.list")["stones"][0]
+        assert abs(s["lean"] - math.degrees(math.atan(.5)) * .92) < 1.5, s
+        # A stone follows the ground when it changes.
+        w.call("terrain.brush", x=16, z=16, radius=8, amount=3)
+        assert w.call("stone.list")["stones"][0]["y"] > s["y"] + 2
+
+
+@test
+def scree_gathers_at_the_foot_of_a_face():
+    with Tessera(size=65) as w:
+        stone_cliff(w, 65, 30, 2.2, 16)
+        args = dict(path=[[34, 8], [34, 56]], radius=2, count=300, size=[.2, 2], seed=3)
+        r = w.call("stone.talus", **args)
+        assert r["total"] > 250, r
+        stones = w.call("stone.list", limit=8000)["stones"]
+        assert all(s["firm"] for s in stones)
+        out = [30 - s["x"] for s in stones]
+        assert sum(o > -1 for o in out) > .97 * len(out), "stones stay on the face"
+        near = sum(-1 < o < 5 for o in out)
+        assert near > .6 * len(out) and max(out) < 16, (near, max(out))
+        small = [30 - s["x"] for s in stones if s["size"] < .5]
+        large = [30 - s["x"] for s in stones if s["size"] > 1]
+        assert sum(large) / len(large) > sum(small) / len(small), "large stones roll farther"
+        # The same call gives the same stones; a gentle slope sheds nothing.
+        record = w.call("stone.list", limit=8000)
+        w.call("stone.reset")
+        w.call("stone.talus", **args)
+        assert w.call("stone.list", limit=8000) == record
+        stone_cliff(w, 65, 30, .3, 99)
+        w.call("stone.reset")
+        w.call("stone.talus", path=[[45, 20], [45, 40]], radius=2, count=60, size=.4)
+        assert all(43 - 4 < s["x"] < 47.5 for s in w.call("stone.list")["stones"])
+
+
+@test
+def stones_in_streams_are_round():
+    with Tessera(size=129) as w:
+        w.call("terrain.generate", preset="mountains", seed=5)
+        r = w.call("stone.natural", seed=2)
+        assert r["total"] > 200 and r["forms"]["pebble"] > 30 and r["forms"]["shard"] > 30, r
+        area, _ = w.channel("terrain.drainage")
+        for s in w.call("stone.list", limit=8000)["stones"]:
+            if s["form"] == "pebble":
+                x, z = round(s["x"]), round(s["z"])
+                best = max(area[min(128, max(0, z + j)) * 129 + min(128, max(0, x + i))] for j in range(-3, 4) for i in range(-3, 4))
+                assert best >= 1500, (s, best)
+        assert w.call("stone.natural", amount=0)["changed"] == 0
+
+
+@test
+def stones_keep_off_roads_and_bar_the_way():
+    with Tessera(size=65) as w:
+        w.call("terrain.reset")
+        w.call("stone.scatter", circle={"x": 32, "z": 32, "r": 28}, count=400, size=[.3, 1.2])
+        before = w.call("stone.stats")["total"]
+        assert before > 300, before
+        w.call("settlement.road", path=[[2, 32], [62, 32]], width=6)
+        on_road = lambda: [s for s in w.call("stone.list", limit=8000)["stones"] if abs(s["z"] - 32) < 2.5 and 4 < s["x"] < 60]
+        assert w.call("stone.stats")["total"] < before and not on_road()
+        w.call("stone.scatter", circle={"x": 32, "z": 32, "r": 28}, count=400, size=.3, seed=9)
+        assert not on_road()
+        # A row of boulders is a wall; slabs can be stepped on.
+        w.call("stone.reset")
+        row = [[20, z] for z in range(0, 65, 1)]
+        w.call("stone.place", points=row, form="slab", size=1.5)
+        assert w.call("navigation.path", **{"from": [10, 10], "to": [30, 10]})["found"]
+        w.call("stone.reset")
+        w.call("stone.place", points=row, form="boulder", size=2.5)
+        assert not w.call("navigation.path", **{"from": [10, 10], "to": [30, 10]})["found"]
+        w.call("stone.erase", circle={"x": 20, "z": 40, "r": 4})
+        assert w.call("navigation.path", **{"from": [10, 10], "to": [30, 10]})["found"]
+        # Nothing grows through a large stone.
+        w.call("flora.scatter", circle={"x": 20, "z": 12, "r": 8}, style="meadow")
+        for _, x, z, *_ in w.call("save")["records"]["flora.instances"]:
+            assert min(math.hypot(x - 20, z - q) for q in range(65)) > .5, (x, z)
+        for op, args in [("stone.place", {"points": [[5, 5]], "form": "cube"}), ("stone.place", {"points": [[5, 5]], "size": 20}),
+                         ("stone.scatter", {"circle": {"x": 5, "z": 5, "r": 3}, "rock": "chalk"}), ("stone.talus", {"circle": {"x": 5, "z": 5, "r": 3}, "friction": 0})]:
+            count = w.call("stone.stats")["total"]
+            try:
+                w.call(op, **args)
+                assert False, op
+            except TesseraError:
+                assert w.call("stone.stats")["total"] == count
+
+
+@test
+def stone_looks_survive_saving():
+    with Tessera(size=33) as w:
+        w.call("stone.look", form="slab", stone={"archetype": "slab", "params": {"height": .4}, "colors": {"tint": "#ffccaa"}})
+        w.call("stone.place", points=[[10, 10], [20, 20]], form="slab", size=2)
+        state, stones = w.call("save"), w.call("stone.list")
+        with Tessera(size=33) as v:
+            v.call("load", data=state)
+            assert v.call("stone.list") == stones
+            look = v.call("stone.look")["looks"]["slab"]
+            assert look["params"]["height"] == .4 and look["colors"]["tint"] == "#ffccaa", look
 
 
 @test

@@ -280,7 +280,7 @@ struct Dynamics {
         BodyID id = ids.at(b.id);
         Body wet  = b;
         if (water(ctx,wet,g,dt) == 0) continue;
-        if (!api.IsActive(id) && length(wet.velocity-V{0,g*dt,0}) < .01) continue;
+        if (!api.IsActive(id) && !stirs(wet.velocity,dt) && length(wet.velocity-V{0,g*dt,0}) < .01) continue;
         api.SetLinearAndAngularVelocity(id,vec(wet.velocity),vec(wet.spin));
       }
       if (system.Update(float(dt),1,&temp,&jobs) != EPhysicsUpdateError::None)

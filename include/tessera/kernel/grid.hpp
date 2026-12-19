@@ -25,7 +25,7 @@ std::vector<Vec2> circle_path(double x, double z, double r, int segments = 40);
 Json op_spec(const char* summary, Json params);
 
 // Walkable grid shared by navigation and moving agents: water deeper than
-// max_depth and building footprints are blocked.
+// max_depth, building footprints and stones too high to step over are blocked.
 std::vector<uint8_t> walk_mask(Context& ctx, double max_depth);
 // A* with an octile heuristic; to < 0 explores everything reachable.
 // Returns the predecessor of each cell, -1 where unreached.

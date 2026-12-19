@@ -39,7 +39,7 @@ class Terrain : public Engine {
     d["name"] = "terrain";
     d["version"] = kVersion;
     d["summary"] = "Height field and surface cover: brushes, regions, routes, generation and import.";
-    d["reads"] = Json::list(std::vector<std::string>{"weather.snow (display only)", "settlement.edge (display only)", "settlement.spill (display only)"});
+    d["reads"] = Json::list(std::vector<std::string>{"weather.snow (display only)", "settlement.edge (display only)", "settlement.spill (display only)", "sand.depth (display only)", "sand.moisture (display only)"});
     d["writes"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "terrain.drainage", "terrain.inflow"});
     d["presents"] = true;
     Json& o = d["ops"];
@@ -136,6 +136,8 @@ class Terrain : public Engine {
     const Channel* snow = ctx.find("weather.snow");
     const Channel* edge = ctx.find("settlement.edge");    // metres inside a road
     const Channel* spill = ctx.find("settlement.spill");  // earth and stones beside roads
+    const Channel* sand = ctx.find("sand.depth");          // metres of loose sand
+    const Channel* damp = ctx.find("sand.moisture");
     Mesh m;
     m.name = "terrain";
     m.positions.resize(size_t(n) * n * 3);
@@ -159,10 +161,14 @@ class Terrain : public Engine {
       double bank = depth ? clamp(depth->data[k] * 6, 0, 1) : 0;
       double grain = .5 + .5 * std::sin(x * .74 + std::sin(z * .65) * 2) * std::cos(z * .41 - x * .23);
       double rgb[3] = {(151 + 18 * grain) / 255.0, (191 + 10 * grain) / 255.0, (87 - 8 * grain) / 255.0};
+      // Sand darkens as its pores fill.
+      static const double kSand[3] = {0xec / 255.0, 0xc7 / 255.0, 0x80 / 255.0};
+      const double beach = sand ? clamp(sand->data[k] * 8, 0, 1) : 0, soaked = damp ? eased(damp->data[k]) : 0;
       double tint[3] = {1 - .10 * slope, 1 - .56 * slope - .2 * bank, 1 + .11 * slope};
       for (int j = 0; j < 3; ++j) {
         double c = rgb[j] * tint[j];
         if (cover) c = c * (1 - a) + cover->cell(k)[j] * a;
+        if (beach > 0) c += (kSand[j] * (1 - .42 * soaked) - c) * beach;
         if (spill) c += (spill->cell(k)[j] - c) * spill->cell(k)[3];
         if (snow && snow->n == n) c += (.93 - c) * clamp(snow->data[k] * 25, 0, 1);
         m.colors[k * 3 + j] = float(std::pow(clamp(c, 0, 1), 2.2));

@@ -55,7 +55,7 @@ Animals: herds, flocks and schools that graze, wander, rest at night and flee fr
 
 Vegetation placement by species mix, density, clustering and site rules.
 
-- 读取：`terrain.height`, `terrain.cover`, `hydro.depth`, `settlement.sites`, `settlement.roads`, `planet.state`, `weather.state`, `weather.snow`
+- 读取：`terrain.height`, `terrain.cover`, `hydro.depth`, `settlement.sites`, `settlement.roads`, `stone.instances`, `planet.state`, `weather.state`, `weather.snow`
 - 写入：`flora.instances`
 - 自带 present（渲染数据包）：是
 - kinds：`oak`, `cedar`, `cherry`, `bush`, `bloom`, `reed`, `birch`, `maple`, `willow`, `poplar`, `pine`, `spruce`, `fir`, `cypress`, `larch`, `palm`, `date_palm`, `juniper`, `rose`, `berry_bush`, `grass`, `fern`, `wheat`, `lavender`, `cactus`, `barrel_cactus`, `agave`
@@ -77,10 +77,10 @@ Vegetation placement by species mix, density, clustering and site rules.
 
 ## hydro
 
-Shallow-water flow with momentum and bed friction: rivers from beyond the map, springs, pouring, outlets; the border is open. Realtime ticks or baked to rest.
+Shallow-water flow with momentum and bed friction: rivers from beyond the map, springs, pouring, outlets; the border is open. Swell that breaks on the shore, foam, and a wind sea on open water. Realtime ticks or baked to rest.
 
 - 读取：`terrain.height`, `terrain.inflow`, `weather.state`, `weather.rain`, `planet.state`
-- 写入：`hydro.depth`, `hydro.spring`, `hydro.bed`, `hydro.ports`, `hydro.edges`, `hydro.sea`, `hydro.current`, `hydro.rivers`, `terrain.height (river beds)`
+- 写入：`hydro.depth`, `hydro.spring`, `hydro.bed`, `hydro.ports`, `hydro.edges`, `hydro.sea`, `hydro.current`, `hydro.foam`, `hydro.swell`, `hydro.rivers`, `terrain.height (river beds)`
 - 自带 present（渲染数据包）：是
 - GPU：Metal or Vulkan compute for transport
 
@@ -95,6 +95,7 @@ Shallow-water flow with momentum and bed friction: rivers from beyond the map, s
 | `hydro.river` | One river: follows the land downhill to the map edge or the sea, carves its bed and fills the lakes on its way. Started on the border it comes in from outside, elsewhere it rises from a spring. | `x`: start, metres<br>`z`: start, metres<br>`rate`: cubic metres per second, 0.1..1000, default 5<br>`width`: half width of the bed, 0.5..30, default by rate<br>`depth`: bed depth, 0..10, default by rate and slope<br>`lakes`: fill the hollows on the way, default true |
 | `hydro.rivers` | The rivers the land itself calls for: every valley that drains enough land gets water by its share, rivers from beyond the map (terrain.inflow) come in over the border, and all leave at the edge or in the sea. Replaces earlier springs and inflows. | `rate`: cubic metres per second of the largest river, 0.1..1000, default by the land it drains<br>`min_rate`: smallest stream drawn, default a 25th of rate<br>`carve`: cut beds that fit the water, default true<br>`lakes`: fill the hollows on the way, default true |
 | `hydro.bed` | Roughness of the bed, Manning's n: about 0.03 for a clean stream, 0.1 for dense growth, 0 for none. | `roughness`: 0..0.3, default 0.035 |
+| `hydro.swell` | Swell that comes in over the sea border, steepens over the shallows, breaks and runs up the shore: a long groundswell crossed by a weaker, shorter one, so that waves come in sets. Baking to rest leaves it out. | `height`: significant height at the border, metres, 0..6; 0 for a calm sea<br>`period`: seconds between crests, 4..25, default 8<br>`direction`: way the waves travel, radians in map axes, default straight in over the sea border<br>`regular`: share of the energy in the groundswell, 0.5..1, default 0.9<br>`crossing`: angle between the two, radians, 0..1.2, default 0.785 |
 | `hydro.drain` | Empty the connected body of water at a point. | `x`: metres<br>`z`: metres |
 | `hydro.simulate` | Advance time; bake until the water is at rest or for a fixed time. | `seconds`: default 10<br>`until`: time\|settled; default time<br>`max_seconds`: cap for settled, default 600 |
 | `hydro.features` | Waterfalls and surface currents for effects. | `min_rate`: default 0.035 |
@@ -102,9 +103,9 @@ Shallow-water flow with momentum and bed friction: rivers from beyond the map, s
 
 ## navigation
 
-Walkable grid from terrain, water and buildings; shortest paths and reachability.
+Walkable grid from terrain, water, buildings and large stones; shortest paths and reachability.
 
-- 读取：`terrain.height`, `hydro.depth`, `settlement.sites`
+- 读取：`terrain.height`, `hydro.depth`, `settlement.sites`, `stone.instances`
 - 写入：`navigation.blocked`
 - 自带 present（渲染数据包）：否
 
@@ -118,7 +119,7 @@ Walkable grid from terrain, water and buildings; shortest paths and reachability
 
 Villagers living in the settlement: sleep, work, evening gathering and walks on paths.
 
-- 读取：`terrain.height`, `hydro.depth`, `settlement.sites`, `game clock`
+- 读取：`terrain.height`, `hydro.depth`, `settlement.sites`, `stone.instances`, `game clock`
 - 写入：`people.agents`
 - 自带 present（渲染数据包）：是
 
@@ -184,12 +185,32 @@ Shared renderer: draws render packets from all engines to PNG, CPU or GPU.
 | `render.submit` | Add meshes or posed bodies for standalone use (no other engines needed). | `meshes`: [{name, positions[], colors[], indices[]}]<br>`bodies`: [{body: preset name or {preset\|archetype, params, colors, pattern}, x, y, z, yaw (degrees), clip, time (seconds)}]<br>`plants`: [{plant: preset name or {preset\|archetype, params, colors}, variant, x, y, z, yaw (degrees), clip: calm\|breeze\|gale (sway, not for succulents), time (seconds)}] |
 | `render.clear` | Drop submitted meshes. | — |
 
+## sand
+
+Loose sand on the ground: slopes that slide to rest, damp sand that stands and dry sand that runs, beds that currents and surf carry along, ground water, digging and heaping. No sand is made or lost.
+
+- 读取：`terrain.height`, `hydro.depth`, `hydro.current`, `hydro.sea`, `weather.state`, `weather.rain`, `planet.state`
+- 写入：`sand.depth`, `sand.moisture`, `sand.packing`, `sand.table`, `sand.origin`, `sand.flow`, `terrain.height`, `hydro.depth (seepage)`
+- 自带 present（渲染数据包）：否
+
+| 操作 | 说明 | 参数 |
+| --- | --- | --- |
+| `sand.reset` | Turn all sand into solid ground; the surface stays. | — |
+| `sand.lay` | Make the top of the ground sand. The surface stays as it is. | `where`: shore\|all\|region; shore is the default without a region<br>`circle`: {x,z,r}<br>`path`: [[x,z],...] closed, or with radius a band along it<br>`radius`: half width of a band, metres<br>`depth`: metres of sand, 0..50, default 2; 0 takes the layer away<br>`band`: shore: metres above the sea that still are beach, 0..20, default 2.5<br>`packing`: -1 stamped .. 0 as it grew .. 1 just poured, default 0 |
+| `sand.pour` | Pour sand: it fills the ground up to a heap that rests at its own slope. | `x`: metres<br>`z`: metres<br>`volume`: cubic metres, 0..100000, default 5<br>`radius`: width of the stream, 0.5..30, default 1<br>`moisture`: 0 dry .. 1 soaked, default 0.05 |
+| `sand.dig` | Dig sand out. The walls stand as steep as the sand they lay bare, so a deeper hole is a wider one; returns the volume that came out. | `x`: metres<br>`z`: metres<br>`volume`: cubic metres, 0..100000, default 2<br>`radius`: of the floor, 0.5..30, default 1.5 |
+| `sand.press` | Stamp or loosen the surface. | `x`: metres<br>`z`: metres<br>`radius`: 0.5..100, default 2<br>`packing`: -1..1, default -1 |
+| `sand.flow` | How fast the bed changes against the water: 1 is real time, more bakes months of scour and silting in minutes. | `pace`: 0..1000, default 1 |
+| `sand.at` | The sand at a point: depth, moisture, packing, ground water, the steepest slope it holds and the highest wall that stands upright. | `x`: metres<br>`z`: metres |
+| `sand.simulate` | Advance time with the water as it is now; until the sand rests or for a fixed time. | `seconds`: default 10<br>`until`: time\|settled; default time<br>`max_seconds`: cap for settled, default 600 |
+| `sand.stats` | Volume, cells with sand, steepest slope, tiles at work. | — |
+
 ## settlement
 
 Roads and buildings: whole places laid out by the planet's population and climate, single buildings, castles.
 
-- 读取：`terrain.height`, `terrain.cover`, `hydro.depth`, `flora.instances`, `planet.state`
-- 写入：`settlement.sites`, `settlement.roads`, `settlement.edge`, `settlement.spill`, `terrain.height (level roads and platforms)`, `flora.instances`
+- 读取：`terrain.height`, `terrain.cover`, `hydro.depth`, `flora.instances`, `stone.instances`, `planet.state`
+- 写入：`settlement.sites`, `settlement.roads`, `settlement.edge`, `settlement.spill`, `terrain.height (level roads and platforms)`, `flora.instances`, `stone.instances`
 - 自带 present（渲染数据包）：是
 - styles：`alpine`, `nordic`, `temperate`, `mediterranean`, `desert`, `tropical`, `brick`, `concrete`, `glass`
 - types：`house`, `farmhouse`, `barn`, `terrace`, `shop`, `inn`, `chapel`, `apartment`, `office`, `gate`, `keep`, `tower`, `wall`, `well`
@@ -205,11 +226,31 @@ Roads and buildings: whole places laid out by the planet's population and climat
 | `settlement.remove` | Remove a group of buildings and roads. | `group`: group id |
 | `settlement.stats` | Counts per type, roads per class. | — |
 
+## stone
+
+Loose stones: boulders, scree below steep faces and rounded stones in streams, each resting on the ground or on others.
+
+- 读取：`terrain.height`, `terrain.drainage`, `hydro.depth`, `settlement.sites`, `settlement.roads`, `weather.snow`
+- 写入：`stone.instances`
+- 自带 present（渲染数据包）：是
+
+| 操作 | 说明 | 参数 |
+| --- | --- | --- |
+| `stone.reset` | Remove all stones. | — |
+| `stone.place` | Lay stones at given points, one after another; later ones can lie on earlier ones. | `points`: [[x,z],...]<br>`yaw`: degrees, optional<br>`form`: boulder\|block\|slab\|shard\|pebble, default a mix<br>`rock`: granite\|sandstone\|limestone, default granite<br>`size`: metres or [least, most], 0.05..8<br>`wear`: 0..1, how far water has rounded them<br>`seed`: variation |
+| `stone.scatter` | Strew an area with stones that keep clear of each other, roads, buildings and deep water. | `path`: closed [[x,z],...]<br>`circle`: or {x,z,r}<br>`radius`: band along path instead of a closed area<br>`count`: default by area<br>`form`: boulder\|block\|slab\|shard\|pebble, default a mix<br>`rock`: granite\|sandstone\|limestone, default granite<br>`size`: metres or [least, most], 0.05..8<br>`wear`: 0..1, how far water has rounded them<br>`seed`: variation |
+| `stone.talus` | Let stones go over an area, usually a steep face. They roll down until the slope no longer carries them and pile up. | `path`: closed [[x,z],...]<br>`circle`: or {x,z,r}<br>`radius`: band along path, e.g. the foot of a cliff<br>`count`: default 120<br>`friction`: slope that just carries a stone, 0.2..1.5, default 0.65<br>`form`: boulder\|block\|slab\|shard\|pebble, default a mix<br>`rock`: granite\|sandstone\|limestone, default granite<br>`size`: metres or [least, most], 0.05..8<br>`wear`: 0..1, how far water has rounded them<br>`seed`: variation |
+| `stone.natural` | Stones where nature leaves them: scree below steep ground, rounded stones along streams sized by what the water can move, boulders in the open. | `path`: closed [[x,z],...]<br>`circle`: or {x,z,r}; default the whole map<br>`amount`: 0..5, default 1<br>`friction`: as for talus<br>`rock`: as for scatter<br>`seed`: variation |
+| `stone.erase` | Remove stones in an area. | `circle`: {x,z,r}<br>`path`: area |
+| `stone.list` | How stones lie: position, lean, top and bottom, what carries them. | `circle`: {x,z,r}, optional<br>`limit`: default 200 |
+| `stone.look` | Read or change how a form of stone is made. Returns every form and the archetype catalogue. | `form`: form to change, optional<br>`stone`: {archetype, params, colors}<br>`reset`: bool: back to the default |
+| `stone.stats` | Counts per form. | — |
+
 ## terrain
 
 Height field and surface cover: brushes, regions, routes, generation and import.
 
-- 读取：`weather.snow (display only)`, `settlement.edge (display only)`, `settlement.spill (display only)`
+- 读取：`weather.snow (display only)`, `settlement.edge (display only)`, `settlement.spill (display only)`, `sand.depth (display only)`, `sand.moisture (display only)`
 - 写入：`terrain.height`, `terrain.cover`, `terrain.drainage`, `terrain.inflow`
 - 自带 present（渲染数据包）：是
 

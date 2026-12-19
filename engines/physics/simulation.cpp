@@ -18,26 +18,61 @@ Bodies buildings(const Context& ctx) {
   return result;
 }
 
+// Pressure of the stream on every face that looks into it or away from it,
+// with the water that has to move along, and the pull of a sloping surface.
 double water(const Context& ctx, Body& b, double gravity, double dt) {
+  constexpr double density = 1000;
   double x = b.p.x, z = b.p.z, depth = ctx.depth(x,z);
-  double wet = 0;
-  if (depth > 0) {
-    double h = b.extent({0,1,0});
-    wet      = clamp((ctx.height(x,z)+depth-b.p.y+h)/(2*h),0,1);
-    if (b.sphere) wet = eased(wet);
+  if (depth <= 0) return 0;
+  double ground = ctx.height(x,z), h = b.extent({0,1,0});
+  double wet    = clamp((ground+depth-b.p.y+h)/(2*h),0,1);
+  if (b.sphere) wet = eased(wet);
+  if (wet <= 0) return 0;
+
+  V half        = b.half;
+  double volume = b.sphere ? 4*std::numbers::pi*half.x*half.x*half.x/3 : 8*half.x*half.y*half.z;
+  double mass   = 1/b.inverseMass, heavier = mass+.5*density*volume*wet;
+  // Down the face of a wave, between cells that hold water.
+  auto level = [&](double px, double pz) {
+    double d = ctx.depth(px,pz);
+    return d > .02 ? ctx.height(px,pz)+d : ground+depth;
+  };
+  double gx = clamp((level(x+1,z)-level(x-1,z))*.5,-.5,.5), gz = clamp((level(x,z+1)-level(x,z-1))*.5,-.5,.5);
+  b.velocity = b.velocity + V{-1.5*gx,1,-1.5*gz}*(gravity*dt*wet*density/b.mat.density);
+
+  V flow;
+  if (auto cur = ctx.find("hydro.current"); cur && cur->comps == 2) {
+    auto cell = cur->cell(ctx.index(x,z));
+    flow      = {cell[0],0,cell[1]};
   }
-  b.velocity.y += gravity*dt*wet*1000/b.mat.density;
-  if (wet > 0) {
-    V flow;
-    if (auto cur = ctx.find("hydro.current"); cur && cur->comps == 2) {
-      auto cell = cur->cell(ctx.index(x,z));
-      flow      = {cell[0],0,cell[1]};
+  // The stream is slower near the bed, so what lies low feels less of it.
+  constexpr double rough = .0006;
+  double mean   = std::max(std::log(1+std::max(depth,.005)/rough)-1,1.);
+  double middle = std::max(b.p.y-ground,.5*h);
+  V along       = b.velocity-flow*std::min(1.,std::log(1+middle/rough)/mean);
+  // Each direction slows by its own drag, solved so that it never reverses.
+  // A little of it is there at any speed and brings a floating body to rest.
+  auto slow = [&](double v, double area) { return v/(1+dt*(.5*density*area*wet*std::abs(v)/heavier+.5*wet)); };
+  V left;
+  if (b.sphere) {
+    double v = length(along);
+    left     = along*(v > 0 ? slow(v,.55*std::numbers::pi*half.x*half.x)/v : 1);
+  } else {
+    const double area[] = {4*half.y*half.z,4*half.x*half.z,4*half.x*half.y};
+    for (int i = 0; i < 3; ++i) {
+      V axis = b.q.rotate(basis[i]);
+      left   = left+axis*slow(dot(along,axis),1.45*area[i]);
     }
-    b.velocity = flow + (b.velocity-flow)*std::exp(-6*wet*dt);
   }
-  b.spin = b.spin*std::exp(-5*wet*dt);
+  // At the surface a body loses its bobbing to the waves it makes.
+  double edge = 4*wet*(1-wet), size = std::cbrt(volume);
+  left.y     /= 1+dt*edge*.5*std::sqrt(density*gravity*size*size/heavier);
+  b.velocity  = b.velocity+left-along;
+  b.spin      = b.spin*std::exp(-5*wet*dt);
   return wet;
 }
+
+bool stirs(V gained, double dt) { return std::hypot(gained.x,gained.z) > .1*dt; }
 
 #ifndef TESSERA_WITH_JOLT
 static void integrate(const Context& ctx, Body& b, double gravity, double dt) {
@@ -74,7 +109,9 @@ bool simulate(Context& ctx, Bodies& bodies, double dt) {
   for (int step = 0; step < steps; ++step) {
     for (size_t i = 0; i < bodies.size(); ++i) {
       previous[i] = bodies[i].p;
+      bool asleep = bodies[i].sleeping();
       integrate(ctx,bodies[i],g,dt);
+      if (asleep && stirs(bodies[i].velocity,dt)) bodies[i].quiet = 0;
     }
     for (int pass = 0; pass < 4; ++pass) {
       for (size_t i = 0; i < bodies.size(); ++i) {
