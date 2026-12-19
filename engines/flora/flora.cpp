@@ -1,9 +1,11 @@
 // Flora engine: trees, shrubs, flowers and reeds placed by rules.
-// Reads terrain.height, terrain.cover, hydro.depth, settlement.sites.
+// Reads terrain.height, terrain.cover, hydro.depth, settlement.sites and
+// planet.state (climate).
 // Writes record flora.instances: [[kind, x, z, size], ...].
 #include <algorithm>
 #include <cmath>
 #include <iterator>
+#include <map>
 #include <unordered_map>
 
 #include "tessera/kernel.hpp"
@@ -39,6 +41,27 @@ const Style kStyles[] = {
     {"desert", {{"cactus", 3}, {"barrel_cactus", 3}, {"agave", 3}, {"grass", 2}, {"date_palm", .5}}, 3, 3, false},
     {"garden", {{"rose", 4}, {"lavender", 4}, {"bloom", 3}, {"berry_bush", 2}, {"cypress", 1}}, 6, 2, false},
     {"field", {{"wheat", 1}}, 10, 0, false},
+};
+
+// What grows wild in a climate: the canopy on low and on high ground, trees
+// at the water, and the layers below and beside them.
+struct Biome {
+  std::vector<const char*> climates;
+  std::vector<std::pair<const char*, double>> low, high, shore, under, edge, open;
+  double cover;  // how much of the land is wooded, 0..1
+};
+const Biome kBiomes[] = {
+    {{"temperate"}, {{"oak", 5}, {"maple", 4}, {"birch", 2}}, {{"spruce", 5}, {"fir", 3}, {"pine", 2}}, {{"willow", 1}},
+     {{"fern", 5}, {"bush", 1}}, {{"bush", 3}, {"berry_bush", 2}, {"cherry", .4}}, {{"grass", 7}, {"bloom", 2}}, .62},
+    {{"boreal", "snowy", "subarctic"}, {{"spruce", 6}, {"birch", 3}, {"pine", 3}}, {{"spruce", 4}, {"larch", 4}}, {{"birch", 1}},
+     {{"fern", 3}, {"berry_bush", 2}}, {{"juniper", 3}, {"berry_bush", 2}}, {{"grass", 5}, {"bloom", 1}}, .7},
+    {{"mediterranean", "subtropical"}, {{"pine", 4}, {"oak", 3}, {"cypress", 2}}, {{"pine", 3}, {"cedar", 3}}, {{"poplar", 1}},
+     {{"bush", 2}, {"fern", 1}}, {{"juniper", 3}, {"lavender", 3}, {"bush", 1}}, {{"grass", 5}, {"lavender", 2}}, .4},
+    {{"equatorial", "tropical"}, {{"palm", 5}, {"oak", 2}, {"maple", 2}}, {{"oak", 3}, {"maple", 2}}, {{"palm", 1}},
+     {{"fern", 6}, {"bush", 2}}, {{"bush", 3}, {"fern", 2}}, {{"grass", 4}, {"bloom", 2}}, .8},
+    {{"desert"}, {{"cactus", 4}, {"date_palm", .3}}, {{"juniper", 2}, {"cactus", 1}}, {{"date_palm", 1}},
+     {{"grass", 1}}, {{"agave", 3}, {"barrel_cactus", 2}}, {{"grass", 3}, {"agave", 1}, {"barrel_cactus", 1}}, .16},
+    {{"polar"}, {{"juniper", 1}}, {{"juniper", 1}}, {{"juniper", 1}}, {{"grass", 1}}, {{"juniper", 1}}, {{"grass", 4}, {"bloom", 1}}, .04},
 };
 
 struct Tree {
@@ -131,7 +154,7 @@ class Flora : public Engine {
     d["name"] = "flora";
     d["version"] = kVersion;
     d["summary"] = "Vegetation placement by species mix, density, clustering and site rules.";
-    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "hydro.depth", "settlement.sites", "settlement.roads", "weather.state", "weather.snow"});
+    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "hydro.depth", "settlement.sites", "settlement.roads", "planet.state", "weather.state", "weather.snow"});
     d["writes"] = Json::list(std::vector<std::string>{"flora.instances"});
     d["presents"] = true;
     d["kinds"] = Json::array();
@@ -149,6 +172,10 @@ class Flora : public Engine {
     o["reset"] = op_spec("Remove all plants.", Json());
     o["plant"] = op_spec("Plant at given points.", Json::parse(R"({"points":"[[x,z],...]","kind":"species","size":"metres, optional"})"));
     o["scatter"] = op_spec("Fill an area with a natural, clustered mix.", Json::parse(std::string(R"({"path":"closed [[x,z],...]","circle":"or {x,z,r}","radius":"band along path instead of a closed area",)") + std::string(common).substr(1)));
+    o["forest"] = op_spec("Grow natural woodland in layers: canopy trees of every age compete for room, the undergrowth follows their shade, shrubs line the edges, flowers and grass fill the clearings, waterside trees and reeds follow the shore. Species suit the climate and the height.",
+                          Json::parse(R"J({"path":"closed [[x,z],...]","circle":"or {x,z,r}","climate":"equatorial|tropical|desert|subtropical|mediterranean|temperate|boreal|snowy|subarctic|polar; default from planet.state","cover":"wooded share 0..1, default by climate","density":"1..10, undergrowth and clearings, default 5","seed":"int","avoid_cover":"skip painted ground, default true","slope":"max degrees, default 38","min_height":"m","max_height":"m"})J"));
+    o["detail"] = op_spec("Read or set how finely plants are modelled. Lower levels keep fewer, larger leaves.",
+                          Json::parse(R"J({"level":"0.05..1, or auto: finer when there are few plants (default)"})J"));
     o["avenue"] = op_spec("Rows along a line.", Json::parse(R"({"path":"[[x,z],...]","spacing":"metres, default 6","double":"two rows","offset":"row distance from the line","kind":"species"})"));
     o["thin"] = op_spec("Remove a share of plants in an area.", Json::parse(R"({"circle":"{x,z,r}","path":"area","percent":"default 40","filter":"species only"})"));
     o["replace"] = op_spec("Re-draw species and size in an area, keeping positions.", Json::parse(R"({"circle":"{x,z,r}","path":"area","style":"or kind/weights","filter":"species only"})"));
@@ -179,6 +206,18 @@ class Flora : public Engine {
       r["archetypes"] = plant::describe_archetypes();
       return r;
     }
+    if (op == "detail") {
+      if (a.has("level")) {
+        const Json& l = a.get("level");
+        if (l.is_number() && l.number() >= .05 && l.number() <= 1) detail_ = l.number();
+        else if (!l.is_number() && l.string() == "auto") detail_ = 0;
+        else throw Error("level must be 0.05..1 or auto");
+      }
+      Json r = Json::object();
+      r["level"] = detail_ > 0 ? Json(detail_) : Json(std::string("auto"));
+      r["detail"] = detail(trees.size());
+      return r;
+    }
     Options o = read_options(a, ctx.seed);
     int count = 0, blocked = 0;
     if (op == "thin" || op == "replace" || op == "erase") {
@@ -195,6 +234,12 @@ class Flora : public Engine {
         ++count;
       }
       write(ctx, out);
+    } else if (op == "forest") {
+      std::string climate = forest(ctx, trees, read_area(ctx.n, a, 4), o, a, count, blocked);
+      write(ctx, trees);
+      Json r = stats(ctx);
+      r["changed"] = count, r["blocked"] = blocked, r["climate"] = climate;
+      return r;
     } else if (op == "plant" || op == "avenue" || op == "scatter") {
       std::vector<Area> cells;
       std::vector<Vec2> direct;
@@ -215,28 +260,43 @@ class Flora : public Engine {
   void present(Context& ctx, Scene& scene) override {
     std::vector<Tree> trees = read(ctx);
     if (trees.empty()) return;
-    // A few grown variants per species; a plant picks one by its position.
-    std::vector<double> height(size_t(kKinds) * kVariants, 0);
-    std::vector<bool> used(height.size(), false);
-    std::vector<std::shared_ptr<const Skin>> skins(height.size());
-    auto variant = [](const Tree& t) { return uint32_t(std::fabs(std::sin(t.x * 12.9898 + t.z * 78.233) * 43758.5453)) % kVariants; };
-    for (const Tree& t : trees) used[size_t(t.kind) * kVariants + variant(t)] = true;
-    for (int k = 0; k < kKinds; ++k)
-      for (uint32_t v = 0; v < kVariants; ++v) {
-        if (!used[size_t(k) * kVariants + v]) continue;
-        Mesh m = *plant::cached(looks_[size_t(k)], v);
-        m.name = mesh_name(k, v);
-        double& h = height[size_t(k) * kVariants + v];
-        skins[size_t(k) * kVariants + v] = m.skin;
-        for (size_t i = 1; i < m.positions.size(); i += 3) h = std::max<double>(h, m.positions[i]);
-        scene.add(std::move(m));
-      }
-    // Seasons: broadleaf trees turn in autumn and go grey in winter; snow
+    // Seasons: broadleaf trees turn in autumn and stand bare in winter; snow
     // lying on the ground whitens what stands in it.
     std::string season;
     double wind = 1.5;
     auto ws = ctx.records.find("weather.state");
     if (ws != ctx.records.end() && ws->second.is_object()) season = ws->second.text("season", ""), wind = ws->second.num("wind_speed", wind);
+    // Grown forms: a few variants per species, each as sapling, grown and
+    // ancient tree; a plant picks one by its position and its size.
+    struct Grown {
+      std::string name;
+      double height = 0;
+      std::shared_ptr<const Skin> skin;
+    };
+    std::map<int, Grown> grown;
+    const double fine = detail(trees.size());
+    auto form = [&](const Tree& t) {
+      uint32_t v = uint32_t(std::fabs(std::sin(t.x * 12.9898 + t.z * 78.233) * 43758.5453)) % kVariants;
+      double share = t.size / std::max(.01, typical(t.kind));
+      int stage = !plant::ages(looks_[size_t(t.kind)]) ? 1 : share < .55 ? 0 : share > 1.22 ? 2 : 1;
+      return (t.kind * int(kVariants) + int(v)) * 3 + stage;
+    };
+    for (const Tree& t : trees) {
+      int f = form(t);
+      Grown& g = grown[f];
+      if (g.height > 0) continue;
+      Design look = looks_[size_t(t.kind)];
+      const int stage = f % 3;
+      if (stage != 1) look.values["age"] = stage ? std::max(.9, look.get("age")) : std::min(.12, look.get("age"));
+      plant::Form how;
+      how.detail = stage ? fine : fine * .5;  // small plants need less
+      if (plant::seasonal(look)) how.bare = season == "winter", how.autumn = season == "autumn";
+      Mesh m = *plant::cached(look, uint32_t(f / 3 % int(kVariants)), how);
+      static const char* const kStage[] = {".young", "", ".old"};
+      m.name = g.name = std::string("flora.") + kIds[t.kind] + "." + std::to_string(f / 3 % int(kVariants)) + kStage[stage];
+      g.skin = m.skin, g.height = look.get("height");
+      scene.add(std::move(m));
+    }
     // Plants sway with the wind: calm air, a breeze or a gale.
     const char* air = wind < 3 ? "calm" : wind < 10 ? "breeze" : "gale";
     const double seconds = ctx.clock.t / std::max(1e-6, ctx.clock.scale);
@@ -246,22 +306,19 @@ class Flora : public Engine {
       double seed = std::sin(t.x * 32.67 + t.z * 91.33 + t.kind) * 4709.22;
       double frac = [](double v) { return v - std::floor(v); }(seed);
       double width = .89 + .22 * std::fabs(std::fmod(seed * 31, 1.0)), tint = .92 + .15 * std::fabs(std::fmod(seed * 13, 1.0));
-      uint32_t v = variant(t);
-      double s = t.size / std::max(.01, height[size_t(t.kind) * kVariants + v]);
+      const Grown& g = grown[form(t)];
+      double s = t.size / std::max(.01, g.height);
       Instance in;
       in.x = float(t.x), in.y = float(ctx.height(t.x, t.z)), in.z = float(t.z);
       in.yaw = float(frac * 2 * M_PI);
       in.sx = in.sz = float(s * width), in.sy = float(s);
       in.r = in.g = float(tint), in.b = float(1.05 - tint * .1);
-      if (const auto& sk = skins[size_t(t.kind) * kVariants + v]) in.clip = sk->clip(air), in.time = float(seconds + frac * 9);
-      bool broadleaf = plant::seasonal(looks_[size_t(t.kind)]);
-      if (broadleaf && season == "autumn") in.r *= 1.35f, in.g *= .78f, in.b *= .5f;
-      if (broadleaf && season == "winter") in.r *= .82f, in.g *= .74f, in.b *= .7f;
+      if (g.skin) in.clip = g.skin->clip(air), in.time = float(seconds + frac * 9);
       if (snow && snow->n == ctx.n) {
         float w = float(clamp(snow->data[size_t(ctx.index(t.x, t.z))] * 20, 0, .7));
         in.r += (1.5f - in.r) * w, in.g += (1.5f - in.g) * w, in.b += (1.6f - in.b) * w;
       }
-      scene.instances[mesh_name(t.kind, v)].push_back(in);
+      scene.instances[g.name].push_back(in);
     }
   }
 
@@ -270,9 +327,11 @@ class Flora : public Engine {
     for (int k = 0; k < kKinds; ++k)
       if (looks_[size_t(k)].key() != plant::preset(kIds[k]).key()) looks[kIds[k]] = looks_[size_t(k)].describe();
     s["looks"] = looks;
+    s["detail"] = detail_;
     return s;
   }
   void load(Context&, const Json& s) override {
+    detail_ = clamp(s.num("detail", 0), 0, 1);
     for (int k = 0; k < kKinds; ++k) {
       const Json& l = s.get("looks").get(kIds[k]);
       looks_[size_t(k)] = l.is_object() ? plant::read(l) : plant::preset(kIds[k]);
@@ -286,11 +345,18 @@ class Flora : public Engine {
     for (const char* id : kIds) v.push_back(plant::preset(id));
     return v;
   }();
-  static std::string mesh_name(int kind, uint32_t v) { return std::string("flora.") + kIds[kind] + "." + std::to_string(v); }
+  double detail_ = 0;  // 0: by the number of plants
+  double detail(size_t plants) const { return detail_ > 0 ? detail_ : clamp(std::pow(60.0 / double(std::max<size_t>(plants, 1)), .42), .12, 1); }
   // Canopy plants keep wide spacing from each other.
   bool upper(int kind) const {
     const std::string& t = looks_[size_t(kind)].type;
     return t == "broadleaf" || t == "conifer" || t == "palm";
+  }
+  // Half the width of a plant's crown.
+  double crown(int kind, double size) const {
+    const Design& d = looks_[size_t(kind)];
+    const char* width = d.type == "broadleaf" ? "crown_width" : d.type == "conifer" || d.type == "shrub" ? "width" : d.type == "palm" ? "frond_length" : "";
+    return size * (*width ? d.get(width) : .5) * (d.type == "palm" ? .9 : .5);
   }
   double typical(int kind) const { return looks_[size_t(kind)].get("height"); }
   static std::vector<Tree> read(Context& ctx) {
@@ -365,10 +431,7 @@ class Flora : public Engine {
     return false;
   }
 
-  // Each call keeps the existing plants and only adds; per-cell random
-  // streams keep already painted areas stable as an area grows.
-  void grow(Context& ctx, std::vector<Tree>& trees, std::vector<Area> cells, const std::vector<Vec2>& direct, const Options& o,
-            bool shuffle, double fixed_size, int& count, int& blocked) {
+  void mark_roads(Context& ctx) {
     // Cells under roads stay bare.
     roads_.clear();
     auto rs = ctx.records.find("settlement.roads");
@@ -377,6 +440,163 @@ class Flora : public Engine {
       for (const auto& r : rs->second.items())
         for (const Area& a : fill_band(ctx.n, read_path(r.get("path")), r.num("width", 4) / 2 + .6)) roads_[size_t(a.k)] = 1;
     }
+  }
+
+  static int pick(const std::vector<std::pair<const char*, double>>& mix, double u) {
+    double total = 0;
+    for (const auto& m : mix) total += m.second;
+    u *= total;
+    for (const auto& m : mix)
+      if ((u -= m.second) < 0) return kind_of(Json(std::string(m.first)));
+    return kind_of(Json(std::string(mix.back().first)));
+  }
+
+  // Natural woodland. Standing plants stay and take part in the competition.
+  std::string forest(Context& ctx, std::vector<Tree>& trees, const std::vector<Area>& cells, Options o, const Json& a, int& count, int& blocked) {
+    std::string climate = a.text("climate", "");
+    auto ps = ctx.records.find("planet.state");
+    if (climate.empty()) climate = ps != ctx.records.end() && ps->second.is_object() ? ps->second.text("climate", "temperate") : "temperate";
+    const Biome* biome = nullptr;
+    for (const Biome& b : kBiomes)
+      for (const char* c : b.climates)
+        if (climate == c) biome = &b;
+    if (!biome) throw Error("unknown climate '" + climate + "'");
+    const double cover = clamp(a.num("cover", biome->cover), 0, 1), lush = clamp(a.num("density", 5), 1, 10) / 5;
+    o.shore = false;
+    mark_roads(ctx);
+    const int n = ctx.n;
+    const Channel* dc = ctx.find("hydro.depth");
+    auto water = [&](double x, double z, int reach) {
+      if (!dc) return false;
+      for (int j = -reach; j <= reach; j += 2)
+        for (int i = -reach; i <= reach; i += 2) {
+          double px = x + i, pz = z + j;
+          if (px >= 0 && pz >= 0 && px <= n - 1 && pz <= n - 1 && dc->data[size_t(ctx.index(px, pz))] > .04f) return true;
+        }
+      return false;
+    };
+    auto field = [&](double x, double z, double size, double salt) {  // smooth noise, 0..1
+      V3 p{x / size + o.seed * .37 + salt, salt * 3.1, z / size - o.seed * .61};
+      double v = noise3(p) * .62 + noise3(p * 2.07 + V3{5, 9, 2}) * .27 + noise3(p * 4.3) * .11;
+      return clamp((v - .5) * 1.7 + .5, 0, 1);
+    };
+    // Woodland where the field is below the wooded share; the rest is open.
+    auto wood = [&](double x, double z) { return clamp((cover * 1.12 - .06 - field(x, z, 26, 1)) * 6 + .5, 0, 1); };
+    double lo = 1e9, hi = -1e9;
+    for (const Area& c : cells) lo = std::min(lo, double(ctx.height(c.x, c.z))), hi = std::max(hi, double(ctx.height(c.x, c.z)));
+    auto stream = [&](const Area& c, uint32_t salt) { return Rng((uint32_t(c.k + 1) * 0x9e3779b1u) ^ (o.seed * 16777619u) ^ (salt * 0x85ebca6bu)); };
+
+    // Canopy: more seedlings than there is room for; the widest crowns win.
+    struct Candidate {
+      Tree t;
+      double r;
+      bool edge;
+    };
+    std::vector<Candidate> canopy;
+    for (const Area& c : cells) {
+      Rng r = stream(c, 1);
+      for (int skip = 0; skip < 3; ++skip) r();
+      if (r() > .34) continue;
+      double x = c.x + (r() - .5) * .9, z = c.z + (r() - .5) * .9, w = wood(x, z);
+      const bool bank = water(x, z, 5);
+      const bool lone = !bank && r() < .012 * cover;  // a tree standing by itself
+      if (!lone && !(bank && r() < .3 * cover) && r() > std::pow(w, .65)) continue;
+      if (!lone && !bank && w < .14) continue;
+      double up = hi - lo > 4 ? (ctx.height(x, z) - lo) / (hi - lo) : .3;
+      const bool high = field(x, z, 18, 7) * .5 + up * .8 > .78;
+      // Species gather in groves.
+      double taste = clamp(field(x, z, 34, 13) * .75 + r() * .25, 0, .9999);
+      int kind = pick(bank && r() < .6 ? biome->shore : high ? biome->high : biome->low, taste);
+      double life = r(), grow = r();
+      double share = life < .2 ? .28 + .26 * grow : life > .94 ? 1.24 + .2 * grow : .72 + .42 * grow;
+      double size = typical(kind) * share * o.scale / 100;
+      canopy.push_back({{kind, x, z, size}, crown(kind, size), w < .75});
+    }
+    std::stable_sort(canopy.begin(), canopy.end(), [](const Candidate& p, const Candidate& q) { return p.r > q.r; });
+    std::vector<Tree> all = trees;
+    std::unordered_map<int, std::vector<size_t>> grid;
+    auto key = [](double x, double z) { return int(std::floor(z / 6)) * 8192 + int(std::floor(x / 6)); };
+    for (size_t i = 0; i < all.size(); ++i) grid[key(all[i].x, all[i].z)].push_back(i);
+    std::vector<float> shade(size_t(n) * n, 0.f);
+    auto cast = [&](const Tree& t) {
+      if (!upper(t.kind)) return;
+      double r = crown(t.kind, t.size) * 1.3;
+      for (int z = std::max(0, int(t.z - r)); z <= std::min(n - 1, int(t.z + r) + 1); ++z)
+        for (int x = std::max(0, int(t.x - r)); x <= std::min(n - 1, int(t.x + r) + 1); ++x) {
+          double q = std::hypot(x - t.x, z - t.z) / r;
+          float& s = shade[size_t(z) * n + x];
+          if (q < 1) s = std::min(1.f, s + float(.8 * (1 - q * q)));
+        }
+    };
+    for (const Tree& t : trees) cast(t);
+    // `gap` gives the least distance to a neighbour.
+    auto settle = [&](const Tree& t, auto gap) {
+      if (all.size() >= kLimit) return false;
+      if (!site(ctx, t.x, t.z, o)) { ++blocked; return false; }
+      const int k = key(t.x, t.z);
+      for (int j = -3; j <= 3; ++j)
+        for (int i = -3; i <= 3; ++i) {
+          auto it = grid.find(k + j * 8192 + i);
+          if (it == grid.end()) continue;
+          for (size_t q : it->second) {
+            double g = gap(all[q]);
+            if ((t.x - all[q].x) * (t.x - all[q].x) + (t.z - all[q].z) * (t.z - all[q].z) < g * g) return false;
+          }
+        }
+      grid[k].push_back(all.size());
+      all.push_back(t), ++count;
+      return true;
+    };
+    std::vector<Candidate> stand;
+    for (const Candidate& c : canopy) {
+      bool kept = settle(c.t, [&](const Tree& b) {
+        if (!upper(c.t.kind)) return (c.r + crown(b.kind, b.size)) * 2.2;  // dry ground feeds few
+        if (!upper(b.kind)) return .8;
+        // Crowns mesh inside a wood and stand freer at its edge.
+        return std::max(1.4, (c.r + crown(b.kind, b.size)) * (c.edge ? .82 : .64));
+      });
+      if (kept) cast(c.t), stand.push_back(c);
+    }
+    auto small = [&](int kind, double x, double z, double share, double room) {
+      Tree t{kind, x, z, typical(kind) * share * o.scale / 100};
+      const double own = crown(kind, t.size);
+      settle(t, [&](const Tree& b) { return upper(b.kind) ? .35 + b.size * .035 : (own + crown(b.kind, b.size)) * room; });
+    };
+    // Companions at the foot of the trees.
+    for (const Candidate& c : stand) {
+      Rng r(uint32_t(c.t.x * 731) * 2654435761u ^ uint32_t(c.t.z * 977) ^ o.seed);
+      for (int skip = 0; skip < 3; ++skip) r();
+      const int tries = int(lush * (c.edge ? 3 : 2) + r());
+      for (int i = 0; i < tries; ++i) {
+        double az = r() * 6.2831853, out = c.r * (.25 + .95 * r()), u = r(), g = r();
+        small(pick(c.edge ? biome->edge : biome->under, u), c.t.x + std::sin(az) * out, c.t.z + std::cos(az) * out, .65 + .6 * g, .7);
+      }
+    }
+    // Banks, clearings and the forest floor.
+    for (const Area& c : cells) {
+      Rng r = stream(c, 2);
+      for (int skip = 0; skip < 3; ++skip) r();
+      double x = c.x + (r() - .5) * .9, z = c.z + (r() - .5) * .9, u = r(), g = r(), chance = r();
+      const double dark = shade[size_t(ctx.index(x, z))], patch = field(x, z, 9, 21);
+      if (water(x, z, 2)) {
+        if (chance < .3 * lush * patch * cover * 1.6) small(kind_of(Json(std::string("reed"))), x, z, .7 + .5 * g, .5);
+      } else if (dark > .35) {
+        if (chance < .05 * lush * patch) small(pick(biome->under, u), x, z, .6 + .5 * g, .7);
+      } else if (chance < .24 * lush * std::max(0.0, patch - .25) * std::min(1.0, cover * 3)) {
+        // Flowers keep to their own drifts.
+        small(pick(biome->open, clamp(field(x, z, 7, 33) * .7 + u * .3, 0, .9999)), x, z, .7 + .6 * g, .62);
+      }
+    }
+    if (all.size() >= kLimit) ctx.notes.push_back("flora limit reached (" + std::to_string(kLimit) + ")");
+    trees = std::move(all);
+    return climate;
+  }
+
+  // Each call keeps the existing plants and only adds; per-cell random
+  // streams keep already painted areas stable as an area grows.
+  void grow(Context& ctx, std::vector<Tree>& trees, std::vector<Area> cells, const std::vector<Vec2>& direct, const Options& o,
+            bool shuffle, double fixed_size, int& count, int& blocked) {
+    mark_roads(ctx);
     std::unordered_map<int, std::vector<size_t>> grid;
     auto key = [](double x, double z) { return int(std::floor(z / 5)) * 4096 + int(std::floor(x / 5)); };
     for (size_t i = 0; i < trees.size(); ++i) grid[key(trees[i].x, trees[i].z)].push_back(i);

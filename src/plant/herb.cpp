@@ -27,22 +27,30 @@ Growth herb(const Design& d, Rng& r) {
   Growth g;
   const int blades = int(std::lround(d.get("blades")));
   for (int i = 0; i < blades; ++i) {
-    double az = i * 2.39996 + (r() - .5) * .5, el = 1.45 - curl * .95 - r() * .2;
+    double az = i * 2.39996 + (r() - .5) * .5, el = 1.45 - curl * (fern > .5 ? .6 : .95) - r() * .2;
+    const bool frond = fern > .5;
     Ribbon b;
     V3 p = polar(az, 0) * (spread * .15 * r());
     V3 dir = polar(az, el);
-    double len = H * (.65 + .35 * r()) * (fern > .5 ? 1.15 : 1);
-    const int k = fern > .5 ? 12 : 5;
+    const double len = H * (.65 + .35 * r()) * (frond ? 1.15 : 1), tone = .85 + .25 * r();
+    const int k = frond ? 13 : 5;
+    const V3 across = polar(az + kTau / 4, 0);
     for (int s = 0; s <= k; ++s) {
       double u = double(s) / k;
       b.spine.push_back(p);
-      double w = fern > .5 ? H * .22 * fern * std::pow(std::sin(3.14159 * std::min(1.0, u * .95 + .05)), .8) * (s % 2 ? .45 : 1)
-                           : bw * std::pow(1 - u, .7) + bw * .05;
-      b.width.push_back(w);
+      b.width.push_back(frond ? H * .018 * (1 - .8 * u) : bw * std::pow(1 - u, .7) + bw * .05);
+      // A frond carries leaflets on both sides, longest below the middle.
+      for (int side = -1; frond && s > 1 && side < 2; side += 2) {
+        Blade l;
+        l.base = p, l.axis = unit(across * side + dir * (.3 + .5 * u) - V3{0, .1, 0}), l.face = {0, 1, 0};
+        l.length = H * .2 * std::pow(std::sin(3.14159 * std::min(1.0, u * .86 + .12)), .8) * (.9 + .2 * r());
+        l.width = len / k * .95, l.fold = .08, l.hold = p.y, l.tone = tone * (.8 + .3 * u);
+        g.blades.push_back(l);
+      }
       p = p + dir * (len / k);
-      dir = unit(dir + V3{0, -curl * .45 / k * 3, 0});
+      dir = unit(dir + V3{0, -curl * .45 / k * (frond ? 3.4 : 3), 0});
     }
-    b.fold = fern > .5 ? .2 : .5;
+    b.fold = frond ? .2 : .5;
     g.ribbons.push_back(b);
   }
   auto stem = [&](double az, double rise, double lenf) {

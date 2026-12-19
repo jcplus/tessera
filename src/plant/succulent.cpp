@@ -25,38 +25,55 @@ Growth succulent(const Design& d, Rng& r) {
   g.flex = 0;  // stiff
   if (d.get("rosette") >= .5) {
     const int n = int(std::lround(d.get("leaves")));
-    const double th = H * .045;
-    g.wood_cell = th * .75, g.wood_blend = th * .8;
-    for (int i = 0; i < n; ++i) {
-      double t = double(i) / n, az = i * 2.39996, el = .25 + .9 * t;
-      double len = H * (1.05 - .35 * t) * (.9 + .2 * r());
-      V3 base{0, H * .06, 0}, tip = base + polar(az, el) * len;
-      Part p = part(base, tip, th, th * .15, "stem");
-      p.side = {std::cos(az), 0, -std::sin(az)}, p.aspect = 2.6;
-      g.wood.push_back(p);
+    for (int i = 0; i < n; ++i) {  // thick channelled leaves, the young ones upright
+      double t = double(i) / n, az = i * kGolden, el = .3 + 1.05 * t;
+      double length = H * (1.02 - .12 * t) * (.9 + .15 * r());
+      V3 p = polar(az, 0) * (H * .05 * (1 - t));
+      Ribbon l;
+      l.region = "stem", l.fold = .55;
+      const int k = 6;
+      for (int s = 0; s <= k; ++s) {
+        double u = double(s) / k;
+        l.spine.push_back(p), l.width.push_back(H * .17 * (.62 + .6 * u - 1.22 * u * u * u) + H * .004);
+        p = p + polar(az, el + .3 * u * (1 - t)) * (length / k);
+      }
+      g.ribbons.push_back(l);
     }
     return g;
   }
-  g.wood_cell = std::max(gr * .32, H * .012), g.wood_blend = gr * .4;
-  g.ribs = d.get("ribs");
-  g.wood.push_back(part({0, gr * .75, 0}, {0, std::max(gr * .8, H - gr), 0}, gr, gr * .96, "stem"));
+  const double ribs = d.get("ribs");
+  auto column = [&](std::vector<V3> p, double radius) {
+    Limb l;
+    l.region = "stem", l.ribs = std::lround(ribs), l.rib_depth = .16, l.round_tip = true;
+    for (size_t i = 0; i < p.size(); ++i) l.r.push_back(radius * (i ? 1 : .86));
+    l.p = std::move(p);
+    g.limbs.push_back(l);
+  };
+  const double foot = std::min(gr * .55, H * .2), head = std::max(foot * 1.2, H - gr);
+  column({{0, -gr * .05, 0}, {0, foot, 0}, {0, (foot + head) / 2, 0}, {0, head, 0}}, gr);
   const int arms = int(std::lround(d.get("arms")));
-  std::vector<V3> tops{{0, H - gr, 0}};
+  std::vector<V3> tops{{0, H, 0}};
   for (int i = 0; i < arms; ++i) {
-    double az = i * kTau / std::max(1, arms) + r() * .7, y = H * d.get("arm_height") * (.85 + .35 * r());
-    V3 dir{std::sin(az), 0, std::cos(az)};
-    V3 a{0, y, 0}, elbow = dir * (gr * 2.4) + V3{0, y + gr * .5, 0};
-    V3 top = elbow + V3{0, std::min(H - gr - elbow.y, H * (.18 + .15 * r())), 0};
-    g.wood.push_back(part(a, elbow, gr * .66, gr * .66, "stem"));
-    g.wood.push_back(part(elbow, top, gr * .66, gr * .62, "stem"));
-    tops.push_back(top);
+    double az = i * kTau / std::max(1, arms) + r() * .7, y = H * d.get("arm_height") * (.85 + .35 * r()), ar = gr * .64;
+    V3 dir = polar(az, 0);
+    double rise = std::min(H - ar - y - gr * 2, H * (.18 + .15 * r()));
+    std::vector<V3> p{dir * (gr * .5) + V3{0, y, 0}};
+    for (double a : {.0, .5, 1.05, 1.5}) p.push_back(dir * (gr * (1.4 + 1.2 * std::sin(a))) + V3{0, y + gr * 1.2 * (1 - std::cos(a)), 0});
+    p.push_back(p.back() + V3{0, std::max(gr * .5, rise), 0});
+    tops.push_back(p.back() + V3{0, ar, 0});
+    column(p, ar);
   }
-  if (d.get("flowers") > 0)
-    for (const V3& t : tops)
-      for (int k = 0; k < 3; ++k) {
-        V3 p = t + polar(k * 2.1 + r(), .9) * (gr * .75);
-        g.wood.push_back(part(p, p + V3{0, gr * .25 * d.get("flowers"), 0}, gr * .22, gr * .2, "flowers"));
+  const double bloom = d.get("flowers");
+  for (size_t t = 0; bloom > 0 && t < tops.size(); ++t)
+    for (int k = 0; k < 5; ++k) {  // a ring of small flowers round each top
+      V3 c = tops[t] + polar(k * kTau / 5 + r() * .4, 0) * (gr * .34) - V3{0, gr * .06, 0};
+      for (int q = 0; q < 6; ++q) {
+        Blade b;
+        b.base = c, b.axis = polar(q * kTau / 6, .75), b.face = {0, 1, 0}, b.region = "flowers";
+        b.length = gr * .3 * bloom, b.width = b.length * .5, b.tone = 1.05;
+        g.blades.push_back(b);
       }
+    }
   return g;
 }
 

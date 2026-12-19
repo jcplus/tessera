@@ -192,10 +192,10 @@ class Render : public Engine {
       }
       return &it->second;
     };
-    auto emit = [&](const Mesh& m, const Instance* s) {
+    auto emit = [&](const Mesh& m, const Instance* s, double reach) {
       float c = s ? std::cos(s->yaw) : 1, sn = s ? std::sin(s->yaw) : 0;
       if (s) {  // cull whole instances outside the view
-        double cx = s->x, cy = s->y + s->sy * 3, cz = s->z, r = 6 * std::max({s->sx, s->sy, s->sz}) + 2;
+        double cx = s->x, cy = s->y, cz = s->z, r = reach * std::max({s->sx, s->sy, s->sz}) + 1;
         double clip[4];
         for (int i = 0; i < 4; ++i) clip[i] = vp[i] * cx + vp[4 + i] * cy + vp[8 + i] * cz + vp[12 + i];
         double w = clip[3];
@@ -222,9 +222,13 @@ class Render : public Engine {
     };
     for (const Mesh& m : scene.meshes) {
       auto it = scene.instances.find(m.name);
-      if (it == scene.instances.end()) emit(m, nullptr);
-      else
-        for (const Instance& s : it->second) emit(m, &s);
+      if (it == scene.instances.end()) emit(m, nullptr, 0);
+      else {
+        double reach = 0;  // farthest vertex from the instance's origin
+        for (size_t i = 0; i + 2 < m.positions.size(); i += 3)
+          reach = std::max(reach, std::hypot(double(m.positions[i]), double(m.positions[i + 1]), double(m.positions[i + 2])));
+        for (const Instance& s : it->second) emit(m, &s, reach);
+      }
     }
     return out;
   }
