@@ -100,9 +100,9 @@ Vegetation placement by species mix, density, clustering and site rules.
 Shallow-water flow with momentum and bed friction: rivers from beyond the map, springs, pouring, outlets; the border is open. Swell that breaks on the shore, foam, and a wind sea on open water. Realtime ticks or baked to rest.
 
 - 读取：`terrain.height`, `terrain.inflow`, `weather.state`, `weather.rain`, `planet.state`
-- 写入：`hydro.depth`, `hydro.spring`, `hydro.bed`, `hydro.ports`, `hydro.edges`, `hydro.sea`, `hydro.current`, `hydro.foam`, `hydro.swell`, `hydro.rivers`, `terrain.height (river beds)`
+- 写入：`hydro.depth`, `hydro.spring`, `hydro.bed`, `hydro.ports`, `hydro.edges`, `hydro.sea`, `hydro.current`, `hydro.foam`, `hydro.swell`, `hydro.rivers`, `hydro.falls`, `terrain.height (river beds)`
 - 自带 present（渲染数据包）：是
-- GPU：Metal or Vulkan compute for transport
+- GPU：Metal or Vulkan compute for transport and falling water
 
 | 操作 | 说明 | 参数 |
 | --- | --- | --- |
@@ -116,6 +116,7 @@ Shallow-water flow with momentum and bed friction: rivers from beyond the map, s
 | `hydro.rivers` | The rivers the land itself calls for: every valley that drains enough land gets water by its share, rivers from beyond the map (terrain.inflow) come in over the border, and all leave at the edge or in the sea. Replaces earlier springs and inflows. | `rate`: cubic metres per second of the largest river, 0.1..1000, default by the land it drains<br>`min_rate`: smallest stream drawn, default a 25th of rate<br>`carve`: cut beds that fit the water, default true<br>`lakes`: fill the hollows on the way, default true |
 | `hydro.bed` | Roughness of the bed, Manning's n: about 0.03 for a clean stream, 0.1 for dense growth, 0 for none. | `roughness`: 0..0.3, default 0.035 |
 | `hydro.swell` | Swell that comes in over the sea border, steepens over the shallows, breaks and runs up the shore: a long groundswell crossed by a weaker, shorter one, so that waves come in sets. Baking to rest leaves it out. | `height`: significant height at the border, metres, 0..6; 0 for a calm sea<br>`period`: seconds between crests, 4..25, default 8<br>`direction`: way the waves travel, radians in map axes, default straight in over the sea border<br>`regular`: share of the energy in the groundswell, 0.5..1, default 0.9<br>`crossing`: angle between the two, radians, 0..1.2, default 0.785 |
+| `hydro.fall` | Water that leaves a lip as a sheet, falls, breaks up and splashes as particles in a box of air about it, and joins the flow where it comes to rest or sinks into it (at most 4). Baking to rest leaves it out. | `x`: middle of the lip, metres<br>`z`: metres<br>`height`: lip over the ground there, metres, 0..100, default 6<br>`y`: height of the lip instead, metres<br>`direction`: way the water leaves, radians in map axes, default 0<br>`speed`: m/s over the lip, 0..30, default 2<br>`rate`: cubic metres per second, 0.01..100, default 2; 0 removes the fall nearest the point<br>`width`: metres across, 0.1..30, default 2<br>`viscosity`: m2/s, 0..1, default 1e-6 (water); about 0.4 for lava<br>`cell`: metres, 0.05..1, default 0.15<br>`particles`: at most, 1000..4194304, default 262144 |
 | `hydro.drain` | Empty the connected body of water at a point. | `x`: metres<br>`z`: metres |
 | `hydro.simulate` | Advance time; bake until the water is at rest or for a fixed time. | `seconds`: default 10<br>`until`: time\|settled; default time<br>`max_seconds`: cap for settled, default 600 |
 | `hydro.features` | Waterfalls and surface currents for effects. | `min_rate`: default 0.035 |

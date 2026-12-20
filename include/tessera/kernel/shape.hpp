@@ -42,6 +42,9 @@ struct Surface {
 };
 // `cell` is the sampling step, `blend` the smooth-union radius (metres).
 Surface surface_nets(const std::vector<Segment>& parts, double cell, double blend);
+// The same from a field sampled on a grid, x running fastest: negative inside.
+// `lo` is the place of the first sample and `cell` the step between samples.
+Surface surface_of(const std::vector<float>& field, int nx, int ny, int nz, V3 lo, double cell);
 
 // Simplifies a surface to at most `triangles`, spending them where it bends.
 // It keeps its topology and its faces' directions, so it can end with a few

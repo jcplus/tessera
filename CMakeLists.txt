@@ -33,7 +33,7 @@ if(TESSERA_VULKAN)
   set(spirv "${CMAKE_CURRENT_BINARY_DIR}/pipelines.inc")
   add_custom_command(OUTPUT "${spirv}"
     COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spirv.py" "${TESSERA_GLSLC}" "${spirv}"
-    DEPENDS tools/embed_spirv.py src/kernel/vulkan/probe.comp engines/hydro/transport.comp engines/render/raster.comp engines/render/clouds.comp engines/fire/flow.comp engines/render/smoke.comp
+    DEPENDS tools/embed_spirv.py src/kernel/vulkan/probe.comp engines/hydro/transport.comp engines/render/raster.comp engines/render/clouds.comp engines/fire/flow.comp engines/render/smoke.comp engines/hydro/spray.comp
     VERBATIM)
   list(APPEND KERNEL_SOURCES src/kernel/vulkan/backend.cpp "${spirv}")
 elseif(APPLE AND TESSERA_GPU)

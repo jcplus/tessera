@@ -12,6 +12,7 @@ jobs = {
     "render": ("engines/render/raster.comp", ["map", "depth", "winner", "shade"]),
     "clouds": ("engines/render/clouds.comp", ["march_clouds"]),
     "smoke":  ("engines/render/smoke.comp", ["march_smoke"]),
+    "spray":  ("engines/hydro/spray.comp", ["run_p2g", "run_grid", "run_g2p"]),
     "fire":   ("engines/fire/flow.comp", ["run_" + s for s in ("advect", "turning", "keeping", "burning", "leaving", "relax", "coarsen", "refine", "press")]),
 }
 

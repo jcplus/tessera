@@ -11,6 +11,9 @@
 // runs up the shore as part of the flow; the wind sea only moves the surface
 // that is drawn.
 //
+// Water that leaves the ground at a fall (hydro.falls) is worked as particles
+// in a box of air about it (spray.cpp) and joins the flow where it lands.
+//
 // Channels: reads terrain.height and terrain.inflow, writes hydro.depth,
 // hydro.spring and hydro.foam. The transport runs on the CPU or, with device gpu, as Metal or
 // Vulkan compute.
@@ -20,6 +23,7 @@
 #include <queue>
 
 #include "sea.hpp"
+#include "spray.hpp"
 #include "surf.hpp"
 #include "tessera/kernel.hpp"
 
@@ -130,9 +134,9 @@ class Hydro : public Engine {
     d["version"] = kVersion;
     d["summary"] = "Shallow-water flow with momentum and bed friction: rivers from beyond the map, springs, pouring, outlets; the border is open. Swell that breaks on the shore, foam, and a wind sea on open water. Realtime ticks or baked to rest.";
     d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.inflow", "weather.state", "weather.rain", "planet.state"});
-    d["writes"] = Json::list(std::vector<std::string>{"hydro.depth", "hydro.spring", "hydro.bed", "hydro.ports", "hydro.edges", "hydro.sea", "hydro.current", "hydro.foam", "hydro.swell", "hydro.rivers", "terrain.height (river beds)"});
+    d["writes"] = Json::list(std::vector<std::string>{"hydro.depth", "hydro.spring", "hydro.bed", "hydro.ports", "hydro.edges", "hydro.sea", "hydro.current", "hydro.foam", "hydro.swell", "hydro.rivers", "hydro.falls", "terrain.height (river beds)"});
     d["presents"] = true;
-    d["gpu"] = "Metal or Vulkan compute for transport";
+    d["gpu"] = "Metal or Vulkan compute for transport and falling water";
     Json& o = d["ops"];
     o["reset"] = op_spec("Remove all water, ports, springs, edges and falling drops.", Json());
     o["pour"] = op_spec("Drop a volume from above a point; it lands and flows.", Json::parse(R"({"x":"metres","z":"metres","amount":"cubic metres, default 4","height":"metres above the surface, default 10"})"));
@@ -148,6 +152,8 @@ class Hydro : public Engine {
     o["bed"] = op_spec("Roughness of the bed, Manning's n: about 0.03 for a clean stream, 0.1 for dense growth, 0 for none.", Json::parse(R"({"roughness":"0..0.3, default 0.035"})"));
     o["swell"] = op_spec("Swell that comes in over the sea border, steepens over the shallows, breaks and runs up the shore: a long groundswell crossed by a weaker, shorter one, so that waves come in sets. Baking to rest leaves it out.",
                          Json::parse(R"({"height":"significant height at the border, metres, 0..6; 0 for a calm sea","period":"seconds between crests, 4..25, default 8","direction":"way the waves travel, radians in map axes, default straight in over the sea border","regular":"share of the energy in the groundswell, 0.5..1, default 0.9","crossing":"angle between the two, radians, 0..1.2, default 0.785"})"));
+    o["fall"] = op_spec("Water that leaves a lip as a sheet, falls, breaks up and splashes as particles in a box of air about it, and joins the flow where it comes to rest or sinks into it (at most 4). Baking to rest leaves it out.",
+                        Json::parse(R"({"x":"middle of the lip, metres","z":"metres","height":"lip over the ground there, metres, 0..100, default 6","y":"height of the lip instead, metres","direction":"way the water leaves, radians in map axes, default 0","speed":"m/s over the lip, 0..30, default 2","rate":"cubic metres per second, 0.01..100, default 2; 0 removes the fall nearest the point","width":"metres across, 0.1..30, default 2","viscosity":"m2/s, 0..1, default 1e-6 (water); about 0.4 for lava","cell":"metres, 0.05..1, default 0.15","particles":"at most, 1000..4194304, default 262144"})"));
     o["drain"] = op_spec("Empty the connected body of water at a point.", Json::parse(R"({"x":"metres","z":"metres"})"));
     o["simulate"] = op_spec("Advance time; bake until the water is at rest or for a fixed time.", Json::parse(R"({"seconds":"default 10","until":"time|settled; default time","max_seconds":"cap for settled, default 600"})"));
     o["features"] = op_spec("Waterfalls and surface currents for effects.", Json::parse(R"({"min_rate":"default 0.035"})"));
@@ -165,6 +171,8 @@ class Hydro : public Engine {
       ctx.records["hydro.edges"] = Json::array();
       ctx.records["hydro.rivers"] = Json::array();
       ctx.records.erase("hydro.swell");
+      ctx.records.erase("hydro.falls");
+      sprays_.clear(), falls_seen_.clear();
       ctx.channels.erase("hydro.spring"), ctx.channels.erase("hydro.foam");
       sea_time_ = 0;
       drops_.clear();
@@ -220,6 +228,7 @@ class Hydro : public Engine {
       return stats(ctx);
     }
     if (op == "swell") return swell(ctx, a);
+    if (op == "fall") return fall(ctx, a);
     if (op == "drain") {
       std::vector<int> stack = {ctx.index(a.num("x", n / 2.0), a.num("z", n / 2.0))};
       while (!stack.empty()) {
@@ -243,6 +252,12 @@ class Hydro : public Engine {
       if (seconds < 0 || cap < 0 || seconds > 1e5 || cap > 1e5) throw Error("seconds out of range");
       awake_ = true;
       Json r = run(ctx, settle ? cap : seconds, settle);
+      if (!settle && (ctx.record("hydro.falls").size() || !sprays_.empty())) {
+        falling(ctx, seconds);
+        Json now = stats(ctx);
+        if (now.has("falls")) r["falls"] = now.get("falls");
+        r["volume"] = now.get("volume");
+      }
       ctx.touch("hydro.depth");
       return r;
     }
@@ -273,18 +288,20 @@ class Hydro : public Engine {
     }
     if (!awake_)
       for (const auto& e : ctx.record("hydro.edges").items()) awake_ |= e.text("kind", "") != "wall";  // what lies beyond keeps moving
+    awake_ |= ctx.record("hydro.falls").size() > 0;
     if (!awake_) return false;
     prepare(ctx);
     clock_ += std::min(dt, .25);
     int steps = int(clock_ / kStep);
     clock_ -= steps * kStep;
-    if (steps) run(ctx, steps * kStep, false);
+    if (steps) run(ctx, steps * kStep, false), falling(ctx, steps * kStep);
     return awake_;
   }
 
   void present(Context& ctx, Scene& scene) override {
     const Channel* dc = ctx.find("hydro.depth");
     if (!dc) return;
+    for (size_t i = 0; i < sprays_.size(); ++i) sprays_[i]->draw(scene, "water.fall" + std::to_string(i));
     const int n = ctx.n;
     const auto& d = dc->data;
     const Channel* hc = ctx.find("terrain.height");
@@ -404,6 +421,8 @@ class Hydro : public Engine {
   double g_ = 9.81, pass_ = kStep;  // seconds of the last pass
   float rough_ = .035f;  // Manning's n of the bed
   std::shared_ptr<gpu::Program> program_;
+  std::vector<std::unique_ptr<hydro::Spray>> sprays_;
+  std::string falls_seen_;  // the record the sprays were made from
   double sea_time_ = 0;  // seconds the swell has been running
   struct Wind {
     double speed = -1, toward = 0, fetch = 0, depth = 0;
@@ -1289,6 +1308,64 @@ class Hydro : public Engine {
     return r;
   }
 
+  Json fall(Context& ctx, const Json& a) {
+    const int n = ctx.n;
+    const double x = a.num("x", n / 2.0), z = a.num("z", n / 2.0), rate = a.num("rate", 2);
+    if (!(x >= 0 && z >= 0 && x <= n - 1 && z <= n - 1)) throw Error("the lip must lie on the map");
+    Json next = Json::array();
+    const auto& now = ctx.record("hydro.falls").items();
+    if (rate == 0) {
+      size_t near = now.size();
+      double best = 1e18;
+      for (size_t i = 0; i < now.size(); ++i) {
+        const double dd = std::hypot(now[i].num("x", 0) - x, now[i].num("z", 0) - z);
+        if (dd < best) best = dd, near = i;
+      }
+      for (size_t i = 0; i < now.size(); ++i)
+        if (i != near) next.push(now[i]);
+    } else {
+      hydro::Fall f;
+      const double height = a.num("height", 6);
+      f.x = x, f.z = z, f.y = a.has("y") ? a.num("y", 0) : ctx.height(x, z) + height;
+      f.direction = a.num("direction", 0), f.speed = a.num("speed", 2), f.rate = rate, f.width = a.num("width", 2);
+      f.viscosity = a.num("viscosity", 1e-6), f.cell = a.num("cell", .15), f.most = a.integer("particles", 262144);
+      if (!(height >= 0 && height <= 100)) throw Error("height must be 0..100");
+      if (!(f.y >= ctx.height(x, z) - 1e-6 && f.y < 1e5)) throw Error("the lip must not lie under the ground");
+      if (!(f.speed >= 0 && f.speed <= 30)) throw Error("speed must be 0..30");
+      if (!(rate >= .01 && rate <= 100)) throw Error("rate must be 0.01..100, or 0 to remove");
+      if (!(f.width >= .1 && f.width <= 30)) throw Error("width must be 0.1..30");
+      if (!(f.viscosity >= 0 && f.viscosity <= 1)) throw Error("viscosity must be 0..1");
+      if (!(f.cell >= .05 && f.cell <= 1)) throw Error("cell must be 0.05..1");
+      if (f.most < 1000 || f.most > 4194304) throw Error("particles must be 1000..4194304");
+      if (!std::isfinite(f.direction)) throw Error("direction must be a number");
+      for (const auto& e : now) next.push(e);
+      next.push(f.save());
+      if (next.size() > 4) throw Error("at most 4 falls");
+    }
+    ctx.records["hydro.falls"] = next;
+    sprays_.clear(), falls_seen_.clear();  // made again from the record at the next step
+    awake_ = true;
+    return stats(ctx);
+  }
+
+  // The falls as the record has them; rebuilt when it changes.
+  void falling(Context& ctx, double seconds) {
+    const Json& rec = ctx.record("hydro.falls");
+    const std::string seen = rec.dump() + ctx.device;
+    if (seen != falls_seen_) {
+      sprays_.clear();
+      for (size_t i = 0; i < rec.size(); ++i)
+        sprays_.push_back(std::make_unique<hydro::Spray>(ctx, hydro::Fall::load(rec.items()[i]), ctx.device == "gpu", ctx.seed + 7919u * uint32_t(i + 1)));
+      falls_seen_ = seen;
+    }
+    if (sprays_.empty() || seconds <= 0) return;
+    auto& d = ctx.channel("hydro.depth").data;
+    float* foam = ctx.channel("hydro.foam", 2).data.data();
+    for (auto& sp : sprays_) sp->run(ctx, d, foam, seconds);
+    ctx.touch("hydro.depth");
+    awake_ = true;
+  }
+
   Json stats(Context& ctx) {
     const auto& d = ctx.channel("hydro.depth").data;
     double volume = 0, deepest = 0;
@@ -1318,6 +1395,20 @@ class Hydro : public Engine {
     }
     r["in"] = in, r["out"] = out;
     r["falling_drops"] = drops_.size();
+    if (!sprays_.empty()) {
+      Json list = Json::array();
+      for (const auto& sp : sprays_) {
+        const auto f = sp->summary();
+        Json j = Json::object();
+        j["particles"] = f.particles, j["most"] = f.most, j["cell"] = f.cell, j["steps"] = f.steps, j["seconds"] = f.seconds, j["wall_seconds"] = f.wall;
+        j["blocks"] = f.blocks, j["box_blocks"] = f.box_blocks;
+        j["in_air"] = f.in_air, j["joined"] = f.joined, j["lost"] = f.lost, j["fastest"] = f.fastest, j["device"] = f.device;
+        j["nodes"] = Json::list(std::vector<double>{double(f.nodes[0]), double(f.nodes[1]), double(f.nodes[2])});
+        j["at"] = Json::list(std::vector<double>{f.at[0], f.at[1], f.at[2]});
+        list.push(j);
+      }
+      r["falls"] = list;
+    }
     r["active"] = awake_;
     return r;
   }

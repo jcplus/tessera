@@ -79,6 +79,12 @@ Surface surface_nets(const std::vector<Segment>& parts, double cell, double blen
           f = float(smin(f, segment_distance(p, at(x, y, z)), k));
         }
   }
+  return surface_of(field, nx, ny, nz, lo, h);
+}
+
+Surface surface_of(const std::vector<float>& field, int nx, int ny, int nz, V3 lo, double h) {
+  auto id = [&](int x, int y, int z) { return (size_t(z) * ny + y) * nx + x; };
+  auto at = [&](double x, double y, double z) { return V3{lo.x + x * h, lo.y + y * h, lo.z + z * h}; };
   // Surface nets: one vertex per cell the surface passes through.
   Surface out;
   std::vector<int> vid(size_t(nx) * ny * nz, -1);

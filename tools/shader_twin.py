@@ -18,6 +18,7 @@ TWINS = (
         (r"\(m, depth, ", "(m, "), (r"\bq\[", "around["), (r"\bdepth\[", "openMap["))),
     ("render/smoke.inl", "render/smoke.comp", "SMOKE_LAWS", ((r"\b(HELP|FIELDS|HERE) ", ""),)),
     ("fire/flow.inl", "fire/flow.comp", "FLOW_LAWS", ((r"\b(HELP|FIELDS|HERE) ", ""),)),
+    ("hydro/spray.inl", "hydro/spray.comp", "SPRAY_LAWS", ((r"\b(HELP|FIELDS|HERE) ", ""),)),
 )
 WORDS = ((r"float([234])\b", r"vec\1"), (r"\batan2\(", "atan("), (r"(?<![\w.])\.(\d)", r"0.\1"), (r"(\d)\.f\b", r"\1.0"), (r"(\d)f\b", r"\1"))
 

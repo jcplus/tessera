@@ -2320,6 +2320,63 @@ def glb_meshes(w):
     return out
 
 
+def cliff_fall(device="cpu", rate=3.0):
+    """A 8 m cliff over a walled pool 1.2 m deep, with a fall over its edge."""
+    n = 65
+    w = Tessera(size=n, seed=3, device=device)
+    w.call("channel", name="terrain.height", values=[13.0 if x < 24 else 5.0 for z in range(n) for x in range(n)])
+    w.call("hydro.edge", side="all", kind="wall")
+    w.call("hydro.fill", x=45, z=32, level=6.2)
+    return w, w.call("hydro.fall", x=23.5, z=32, y=13.3, speed=2.5, rate=rate, width=3)["volume"]
+
+
+@test
+def falling_water_lands_where_it_should_and_keeps_its_volume():
+    with Tessera(size=33, seed=3, device="cpu") as w:
+        w.call("channel", name="terrain.height", fill=5)
+        for bad in (dict(rate=-1), dict(rate=200), dict(speed=40), dict(width=0), dict(cell=0.01), dict(viscosity=2), dict(particles=10), dict(x=-3), dict(y=1)):
+            try:
+                w.call("hydro.fall", **bad)
+                raise AssertionError(bad)
+            except TesseraError:
+                pass
+        assert "falls" not in w.call("hydro.stats")
+    w, before = cliff_fall()
+    with w:
+        r = w.call("hydro.simulate", seconds=2.5)
+        f = r["falls"][0]
+        assert f["particles"] > 1000 and f["lost"] == 0 and f["joined"] > 1, f
+        assert f["blocks"] < f["box_blocks"], f
+        # Everything that came over the lip is in the air or in the pool, give or take one particle.
+        assert abs(r["volume"] + f["in_air"] - before - 3.0 * f["seconds"]) < 2 * f["cell"] ** 3, (r, f, before)
+        # Leaving at 2.5 m/s and dropping 7.3 m it meets the pool 1.22 s later, 3 m out.
+        foam, _ = w.channel("hydro.foam")
+        x = max(range(65 * 65), key=lambda k: foam[k * 2]) % 65
+        assert 25 <= x <= 29, x
+        meshes = glb_meshes(w)
+        top = max(meshes["water.fall0"][0][1::3])
+        assert "water.fall0" in meshes and 12.8 < top < 14, top
+        w.call("hydro.fall", x=23.5, z=32, rate=0)
+        assert "falls" not in w.call("hydro.simulate", seconds=.1)
+
+
+@test
+def gpu_falling_water_matches_cpu():
+    with Tessera(size=33, device="auto") as probe:
+        if probe.call("devices")["in_use"] != "gpu":
+            return
+    seen = []
+    for device in ("cpu", "gpu"):
+        w, _ = cliff_fall(device=device)
+        with w:
+            f = w.call("hydro.simulate", seconds=2)["falls"][0]
+            assert f["device"] == device, f
+            seen.append(f)
+    a, b = seen
+    for k in ("particles", "joined", "fastest", "in_air"):
+        assert abs(a[k] - b[k]) <= .05 * abs(a[k]) + 1e-6, (k, a, b)
+
+
 def glb_colors(w, name):
     data = base64.b64decode([f for f in w.export(formats=["glb"])["files"] if f["path"].endswith(".glb")][0]["base64"])
     doc = glb_json(data)

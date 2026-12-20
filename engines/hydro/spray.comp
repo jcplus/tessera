@@ -1,0 +1,160 @@
+#version 450
+// Falling water as particles, for Vulkan.
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer Law { float p[]; };
+layout(std430,binding=1) buffer Parts { float s[]; };
+layout(std430,binding=2) buffer Sums { int g[]; };
+layout(std430,binding=3) buffer Nodes { float v[]; };
+layout(std430,binding=4) buffer Columns { float e[]; };
+layout(std430,binding=5) buffer Joins { int o[]; };
+layout(std430,binding=6) readonly buffer Blocks { int b[]; };
+#define ADD(buf, i, x) atomicAdd(buf[i], x)
+#define LOAD(buf, i) buf[i]
+#define STORE(buf, i, x) buf[i] = (x)
+
+// spray.inl begins
+int node(int x, int y, int z) { return (z * int(p[1]) + y) * int(p[0]) + x; }
+
+// The node that a thread of a block works on, or -1 past the edge of the box.
+int place(int id) {
+  int nx = int(p[0]), ny = int(p[1]), nz = int(p[2]), bx = (nx + 7) / 8, by = (ny + 7) / 8;
+  int at = b[id / 512], l = id % 512;
+  int x = at % bx * 8 + l % 8, y = at / bx % by * 8 + l / 8 % 8, z = at / (bx * by) * 8 + l / 64;
+  return x < nx && y < ny && z < nz ? node(x, y, z) : -1;
+}
+
+// Quadratic weights of the three nodes about a place along one axis.
+float weight(float f, int i) {
+  return i == 0 ? 0.5 * (1.5 - f) * (1.5 - f) : i == 1 ? 0.75 - (f - 1.0) * (f - 1.0) : 0.5 * (f - 0.5) * (f - 0.5);
+}
+
+int whole(float x) { return int(floor(clamp(x, -30000.0, 30000.0) * p[9] + 0.5)); }
+
+// Each particle hands its mass and momentum to the 27 nodes about it, with the
+// pressure of how far it is squeezed and the drag of its shear.
+void p2g(int id) {
+  int k = id * 16;
+  if (s[k + 3] <= 0.0) return;
+  float px = s[k], py = s[k + 1], pz = s[k + 2], live = s[k + 3];
+  int bx = int(px - 0.5), by = int(py - 0.5), bz = int(pz - 0.5);
+  float fx = px - float(bx), fy = py - float(by), fz = pz - float(bz);
+  float dx = p[3], dt = p[4];
+  // Water does not pull: a particle that has spread out has no pressure.
+  float squeeze = min(live - 1.0, 0.0);
+  float m = dt * 4.0 / (dx * dx);
+  float a[9];
+  for (int r = 0; r < 3; ++r)
+    for (int c = 0; c < 3; ++c)
+      a[r * 3 + c] = s[k + 7 + r * 3 + c] - m * (p[7] * (s[k + 7 + r * 3 + c] + s[k + 7 + c * 3 + r]) + (r == c ? p[6] * squeeze : 0.0));
+  for (int i = 0; i < 3; ++i)
+    for (int j = 0; j < 3; ++j)
+      for (int l = 0; l < 3; ++l) {
+        float w = weight(fx, i) * weight(fy, j) * weight(fz, l);
+        float ox = (float(i) - fx) * dx, oy = (float(j) - fy) * dx, oz = (float(l) - fz) * dx;
+        int n = node(bx + i, by + j, bz + l) * 4;
+        ADD(g, n, whole(w));
+        ADD(g, n + 1, whole(w * (s[k + 4] + a[0] * ox + a[1] * oy + a[2] * oz)));
+        ADD(g, n + 2, whole(w * (s[k + 5] + a[3] * ox + a[4] * oy + a[5] * oz)));
+        ADD(g, n + 3, whole(w * (s[k + 6] + a[6] * ox + a[7] * oy + a[8] * oz)));
+      }
+}
+
+// Height of the ground at a column, and the way the ground faces there.
+vec3 facing(int x, int z) {
+  int nx = int(p[0]), nz = int(p[2]);
+  int x0 = max(x - 1, 0), x1 = min(x + 1, nx - 1), z0 = max(z - 1, 0), z1 = min(z + 1, nz - 1);
+  float sx = (e[(z * nx + x1) * 2] - e[(z * nx + x0) * 2]) / float(max(x1 - x0, 1));
+  float sz = (e[(z1 * nx + x) * 2] - e[(z0 * nx + x) * 2]) / float(max(z1 - z0, 1));
+  return normalize(vec3(-sx, 1.0, -sz));
+}
+
+// Velocity of a node: momentum over mass, gravity, the ground it may not
+// enter and the flow below that takes up what plunges into it.
+void grid(int at) {
+  if (at >= int(p[12]) * 512) return;
+  int id = place(at);
+  if (id < 0) return;
+  int nx = int(p[0]), ny = int(p[1]), x = id % nx, y = id / nx % ny, z = id / (nx * ny), c = z * nx + x;
+  // The sums are read and left at nought for the next step.
+  float mass = float(LOAD(g, id * 4)) / p[9];
+  v[id * 4 + 3] = mass;
+  if (mass <= 0.0) {
+    v[id * 4] = 0.0, v[id * 4 + 1] = 0.0, v[id * 4 + 2] = 0.0;
+    return;
+  }
+  vec3 u = vec3(float(LOAD(g, id * 4 + 1)), float(LOAD(g, id * 4 + 2)), float(LOAD(g, id * 4 + 3))) * (1.0 / (p[9] * mass));
+  for (int i = 0; i < 4; ++i) STORE(g, id * 4 + i, 0);
+  u.y -= p[5] * p[4];
+  float ground = e[c * 2], surface = e[c * 2 + 1];
+  if (float(y) < surface && surface > ground + 0.5) u = u * exp(-p[10] * p[4] * min(surface - float(y), 2.0));
+  if (float(y) <= ground + 0.5) {
+    vec3 n = facing(x, z);
+    float into = dot(u, n);
+    if (into < 0.0) {
+      u = u - n * into;
+      // Friction takes off as much speed along the ground as the push into it.
+      vec3 along = u;
+      float slide = sqrt(dot(along, along));
+      u = slide > 0.0 ? u * (max(slide + 0.5 * into, 0.0) / slide) : u;
+    }
+  }
+  v[id * 4] = u.x, v[id * 4 + 1] = u.y, v[id * 4 + 2] = u.z;
+}
+
+// Each particle takes its velocity and its gradient back from the nodes and
+// moves. Water that comes to rest on the ground or sinks below the surface of
+// the flow, or leaves the box, joins the flow at its column.
+void g2p(int id) {
+  int k = id * 16;
+  if (s[k + 3] <= 0.0) return;
+  float px = s[k], py = s[k + 1], pz = s[k + 2];
+  int bx = int(px - 0.5), by = int(py - 0.5), bz = int(pz - 0.5);
+  float fx = px - float(bx), fy = py - float(by), fz = pz - float(bz);
+  float dx = p[3], dt = p[4];
+  vec3 u = vec3(0.0, 0.0, 0.0);
+  float grad[9];
+  for (int i = 0; i < 9; ++i) grad[i] = 0.0;
+  for (int i = 0; i < 3; ++i)
+    for (int j = 0; j < 3; ++j)
+      for (int l = 0; l < 3; ++l) {
+        float w = weight(fx, i) * weight(fy, j) * weight(fz, l);
+        int n = node(bx + i, by + j, bz + l) * 4;
+        vec3 nu = vec3(v[n], v[n + 1], v[n + 2]) * w;
+        float off[3];
+        off[0] = float(i) - fx, off[1] = float(j) - fy, off[2] = float(l) - fz;
+        u = u + nu;
+        for (int c = 0; c < 3; ++c) grad[c] += nu.x * off[c], grad[3 + c] += nu.y * off[c], grad[6 + c] += nu.z * off[c];
+      }
+  for (int i = 0; i < 9; ++i) s[k + 7 + i] = grad[i] * 4.0 / dx;
+  float live = clamp(s[k + 3] * (1.0 + dt * (s[k + 7] + s[k + 11] + s[k + 15])), 0.2, 1.0);
+  px += u.x * dt / dx, py += u.y * dt / dx, pz += u.z * dt / dx;
+  int nx = int(p[0]), ny = int(p[1]), nz = int(p[2]);
+  int cx = min(max(int(px + 0.5), 0), nx - 1), cz = min(max(int(pz + 0.5), 0), nz - 1), c = cz * nx + cx;
+  float ground = e[c * 2], surface = e[c * 2 + 1];
+  if (py < ground) py = ground, u.y = max(u.y, 0.0);
+  float speed = sqrt(dot(u, u));
+  bool gone = px < 1.5 || pz < 1.5 || py < 1.5 || px > float(nx) - 2.5 || py > float(ny) - 2.5 || pz > float(nz) - 2.5;
+  bool sunk = surface > ground + 0.5 && py < surface - 1.0 && speed < 4.0 * p[11];
+  bool still = py < ground + 1.0 && speed < p[11];
+  if (gone || sunk || still) {
+    ADD(o, c, 1);
+    s[k + 3] = 0.0;
+    return;
+  }
+  s[k] = px, s[k + 1] = py, s[k + 2] = pz, s[k + 3] = live;
+  s[k + 4] = u.x, s[k + 5] = u.y, s[k + 6] = u.z;
+}
+// spray.inl ends
+
+void main() {
+  int id = int(gl_WorkGroupID.y * gl_NumWorkGroups.x * 64u + gl_GlobalInvocationID.x);
+#ifdef PASS_RUN_P2G
+  if (id < int(p[8])) p2g(id);
+#endif
+#ifdef PASS_RUN_GRID
+  grid(id);
+#endif
+#ifdef PASS_RUN_G2P
+  if (id < int(p[8])) g2p(id);
+#endif
+}
