@@ -7,13 +7,14 @@
 // Every building follows a facade plan: one row of windows per floor, the
 // door in its own bay and clear of the windows.
 // Files: settlement.cpp (ops, records, presentation), develop.cpp (whole
-// places), place.cpp (single roads and buildings, castles), roads.cpp
+// places), lots.cpp (land between the roads), place.cpp (single roads and
+// buildings, castles), roads.cpp
 // (routes), roadbed.cpp (cut and fill under roads), pavement.cpp (road
 // surfaces), sites.cpp (records, footprints, facade plan), buildings.cpp
 // (geometry), ground.cpp (ground checks and levelling).
 // Reads terrain.height, hydro.depth, flora.instances, stone.instances,
 // planet.state. Writes
-// settlement.sites, settlement.roads, settlement.edge (metres inside a road),
+// settlement.sites, settlement.roads, settlement.lots, settlement.edge (metres inside a road),
 // settlement.spill (what roads shed on the ground), settlement.roof (height
 // of roofs over the ground), terrain.height (level road
 // beds and building platforms), flora.instances and stone.instances (plants
@@ -225,6 +226,34 @@ RoadBedReport level_roads(Context& ctx, const std::vector<Road>& roads, size_t f
 std::vector<uint8_t> bed_mask(int n, const std::vector<Road>& roads);
 Json to_json(const RoadBedReport& r);
 
+// lots.cpp
+// A piece of land on one road: a point on the edge of the road in the middle
+// of its frontage, the direction along the road and out from it.
+struct Lot {
+  Vec2 p, t, n;
+  double f = 0, cap = 0, dist = 0;  // frontage; depth; distance from the middle of the place
+  double area = 0;
+  int cls = kStreet, group = 0;
+  bool farm = false, buildable = true;  // wide enough for a farm; deep enough for a building
+  std::vector<Vec2> outline;
+  std::string use = "open";  // what was built on it
+};
+struct LotRules {
+  double front_min, front_max;
+  double shallow;  // a lot needs at least this depth
+  double core;     // depth within which the more important road takes a corner
+  double reach;    // greatest depth
+  double farms, farms_from;  // share of farms, and how far out they start
+};
+struct LotPlan {
+  std::vector<Lot> lots;
+  double land = 0, taken = 0;  // m2 that could belong to lots, and that does
+};
+bool within(const std::vector<Vec2>& outline, Vec2 p);
+Json to_json(const Lot& lot);
+// `land`: heights before the roads were built, empty for flat land.
+LotPlan cut_lots(const Ground& g, const std::vector<float>& land, const std::vector<Road>& roads, size_t first, const LotRules& rules, Vec2 centre, Rng& random);
+
 // pavement.cpp
 const Surface& surface_of(const Road& r);
 int surface_index(const std::string& id);  // -1 when unknown
@@ -283,13 +312,6 @@ class Settlement : public Engine {
 #endif
 
  private:
-  // A lot on one side of a road: point on the road, along it, out from it.
-  struct Lot {
-    Vec2 p, t, n;
-    double f, cap, half, dist;
-    int cls;
-    bool main;
-  };
   static std::vector<Site> read_sites(Context& ctx);
   static std::vector<Road> read_roads(Context& ctx);
   static void write(Context& ctx, const std::vector<Site>& sites, const std::vector<Road>& roads);

@@ -15,7 +15,7 @@ Json Settlement::describe() const {
   d["version"] = kVersion;
   d["summary"] = "Roads and buildings: whole places laid out by the planet's population and climate, single buildings, castles.";
   d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "hydro.depth", "flora.instances", "stone.instances", "planet.state", "weather.wet (display only)"});
-  d["writes"] = Json::list(std::vector<std::string>{"settlement.sites", "settlement.roads", "settlement.edge", "settlement.spill", "settlement.roof", "terrain.height (level roads and platforms)", "flora.instances", "stone.instances"});
+  d["writes"] = Json::list(std::vector<std::string>{"settlement.sites", "settlement.roads", "settlement.lots", "settlement.edge", "settlement.spill", "settlement.roof", "terrain.height (level roads and platforms)", "flora.instances", "stone.instances"});
 #ifdef TESSERA_MESH_COLLISION
   d["reads"].push("physics.bodies");
   d["writes"].push("settlement.colliders");
@@ -37,7 +37,7 @@ Json Settlement::describe() const {
   d["densities"] = Json::list(std::vector<std::string>{"rural", "village", "town", "city"});
   Json& o = d["ops"];
   o["reset"] = op_spec("Remove all buildings and roads.", Json());
-  o["develop"] = op_spec("Lay out a place: roads, then lots along them, then buildings that face the road.", Json::parse(R"J({
+  o["develop"] = op_spec("Lay out a place: roads, the land between them cut into lots that all front a road, then a building on each lot that can take one. settlement.lots lists the lots; lots.coverage is the share of the land within reach of the roads that they take.", Json::parse(R"J({
     "density":"auto (planet.state population) | rural | village | town | city",
     "style":"auto (planet climate) | alpine | nordic | temperate | mediterranean | desert | tropical",
     "circle":"{x,z,r} area, default the whole map","path":"or a closed area [[x,z],...]",
@@ -79,7 +79,17 @@ Json Settlement::call(Context& ctx, const std::string& op, const Json& a) {
   ctx.ensure_size();
   auto sites = read_sites(ctx);
   auto roads = read_roads(ctx);
+  // Keeps the lots that pass; every lot goes with its group.
+  auto keep_lots = [&](auto pass) {
+    auto it = ctx.records.find("settlement.lots");
+    if (it == ctx.records.end()) return;
+    Json kept = Json::array();
+    for (const Json& lot : it->second.items())
+      if (pass(lot)) kept.push(lot);
+    it->second = std::move(kept), ctx.touch("settlement.lots");
+  };
   if (op == "reset") {
+    keep_lots([](const Json&) { return false; });
     write(ctx, {}, {});
     return stats(ctx);
   }
@@ -110,6 +120,7 @@ Json Settlement::call(Context& ctx, const std::string& op, const Json& a) {
       if (s.group != g) keep.push_back(s);
     for (auto& r : roads)
       if (r.group != g) keep_roads.push_back(r);
+    keep_lots([&](const Json& lot) { return lot.integer("group", 0) != g; });
     write(ctx, keep, keep_roads);
     Json r = stats(ctx);
     r["removed"] = sites.size() - keep.size() + roads.size() - keep_roads.size();
@@ -119,7 +130,15 @@ Json Settlement::call(Context& ctx, const std::string& op, const Json& a) {
   for (auto& b : sites) group = std::max(group, b.group + 1);
   for (auto& r : roads) group = std::max(group, r.group + 1);
   if (op == "develop") return develop(ctx, a, sites, roads, group);
-  if (op == "road") return add_road(ctx, a, sites, roads, group);
+  if (op == "road") {
+    const Json out = add_road(ctx, a, sites, roads, group);
+    const auto line = resample(roads.back().path, 1);
+    keep_lots([&](const Json& lot) {  // open land a new road runs through is no lot any more
+      const auto outline = read_path(lot.get("outline"));
+      return lot.text("use", "open") != "open" || std::none_of(line.begin(), line.end(), [&](const Vec2& p) { return within(outline, p); });
+    });
+    return out;
+  }
   if (op == "place") return place(ctx, a, sites, roads, group);
   throw Error("settlement has no op '" + op + "'");
 }
@@ -342,6 +361,8 @@ Json Settlement::stats(Context& ctx) {
   for (auto& [k, v] : types) r["types"][k] = v;
   r["groups"] = groups.size();
   r["roads"] = roads.size();
+  auto lots = ctx.records.find("settlement.lots");
+  r["lots"] = lots == ctx.records.end() ? size_t(0) : lots->second.size();
   std::map<std::string, double> lengths;
   for (auto& rd : roads) lengths[kRoads[rd.cls].id] += length(rd.path);
   for (auto& [k, v] : lengths) r["road_length"][k] = std::round(v);

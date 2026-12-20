@@ -1666,6 +1666,65 @@ def places_follow_the_planet():
                 pass
 
 
+def point_in(outline, x, z):
+    odd = False
+    for (ax, az), (bx, bz) in zip(outline, outline[1:] + outline[:1]):
+        if (az > z) != (bz > z) and x < ax + (bx - ax) * (z - az) / (bz - az):
+            odd = not odd
+    return odd
+
+
+@test
+def lots_fill_the_blocks():
+    n = 193
+    for density, preset, built in (("rural", "plains", 4), ("village", "hills", 15), ("town", "plains", 100), ("city", "plains", 30)):
+        with Tessera(size=n, seed=4) as w:
+            w.call("terrain.generate", preset=preset, seed=4)
+            r = w.call("settlement.develop", density=density, seed=4)
+            sites, roads = check_place(w)
+            lots = record(w, "settlement.lots")
+            share = r["lots"]
+            assert share["count"] == len(lots) and share["coverage"] >= 0.9, (density, share)
+            used = [lot for lot in lots if lot["use"] != "open"]
+            assert share["built"] == len(used) >= built, (density, share)
+            # No land belongs to two lots, none of it to a road.
+            taken, twice, paved = 0, 0, 0
+            main = [q for q in roads if q["class"] != "path"]
+            boxes = [(lot["outline"], [f(p[i] for p in lot["outline"]) for f in (min, max) for i in (0, 1)]) for lot in lots]
+            for z in range(1, n, 3):
+                for x in range(1, n, 3):
+                    owners = sum(b[0] <= x <= b[2] and b[1] <= z <= b[3] and point_in(o, x, z) for o, b in boxes)
+                    taken += owners > 0
+                    twice += owners > 1
+                    paved += owners > 0 and min(road_distance(q, (x, z)) - q["width"] / 2 for q in main) < -0.8
+            assert twice <= 0.02 * taken and paved <= 0.005 * taken, (density, taken, twice, paved)
+            # Every lot fronts a road of its class, and every building stands on one lot.
+            for lot in lots:
+                gap = min(abs(road_distance(q, (lot["x"], lot["z"])) - q["width"] / 2) for q in main if q["class"] == lot["road"])
+                assert gap < 0.5, (density, gap, lot)
+            for s in sites:
+                home = [lot for lot in lots if point_in(lot["outline"], s["x"], s["z"])]
+                assert len(home) == 1 and home[0]["use"] != "open", (density, s, len(home))
+                c, sn = math.cos(s["yaw"]), math.sin(s["yaw"])
+                for u, v in ((-1, -1), (-1, 1), (1, -1), (1, 1)):
+                    u, v = u * (s["w"] / 2 - 0.5), v * (s["d"] / 2 - 0.5)
+                    assert point_in(home[0]["outline"], s["x"] + c * u + sn * v, s["z"] - sn * u + c * v), ("over the boundary", density, s)
+            again = w.call("settlement.develop", density=density, seed=5, circle={"x": 96, "z": 96, "r": 40}) if density == "rural" else None
+            if again:  # a second place leaves the land of the first alone
+                assert record(w, "settlement.lots")[:len(lots)] == lots
+                w.call("settlement.remove", group=again["group"])
+            assert record(w, "settlement.lots") == lots
+            w.call("settlement.remove", group=r["group"])
+            assert record(w, "settlement.lots") == []
+    with Tessera(size=n, seed=4) as w:
+        flat = w.call("settlement.develop", density="town", seed=4)
+        first = record(w, "settlement.lots")
+        w.call("settlement.reset")
+        assert w.call("settlement.stats")["lots"] == 0
+        w.call("settlement.develop", density="town", seed=4)
+        assert record(w, "settlement.lots") == [dict(lot, group=1) for lot in first] and flat["ok"]
+
+
 @test
 def roads_shape_the_ground():
     n = 97
