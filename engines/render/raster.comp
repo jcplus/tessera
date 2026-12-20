@@ -12,22 +12,22 @@ layout(std430,binding=4) readonly buffer Frame { uvec2 size; uint triangles, cle
 #else
 layout(std430,binding=2) readonly buffer Uniforms {
   mat4 vp;
-  vec4 eye, sun, sky, ground, sunc, fog;
-  Map shadow, open;
+  vec4 eye, sun, sky, ground, sunc, fog;  // eye.w: the gain of the exposure
+  Map open;
   vec4 window, slant;
   vec4 even, gas, haze, rim;
 } u;
 layout(std430,binding=3) buffer Visibility { uvec2 hits[]; };
 layout(std430,binding=4) writeonly buffer OutputPixels { uint rgba[]; };
 layout(std430,binding=5) readonly buffer Frame { uvec2 size; uint triangles, clearColor; } f;
-layout(std430,binding=6) readonly buffer ShadowMap { float shadowMap[]; };
+layout(std430,binding=6) readonly buffer ShadowMap { float shadowMap[]; };  // the sun's cascades, see surface.inl
 layout(std430,binding=7) readonly buffer OpenMap { float openMap[]; };
 layout(std430,binding=8) readonly buffer CloudLight { float cloudLight[]; };
 layout(std430,binding=9) readonly buffer Around { float around[]; };  // see around.hpp
 #endif
 
 vec3 attr(uint vertex, uint offset) {
-  uint k = indices[vertex]*10u + offset;
+  uint k = indices[vertex]*14u + offset;
   return vec3(v[k],v[k+1u],v[k+2u]);
 }
 vec3 interpolateAttr(uint first, uint offset, vec3 weights) {
@@ -41,21 +41,6 @@ vec3 bary(vec2 p, vec2 a, vec2 b, vec2 c, float area) {
 vec3 project(Map m, vec3 p) { return vec3(dot(m.x.xyz,p)+m.x.w, dot(m.y.xyz,p)+m.y.w, dot(m.z.xyz,p)+m.z.w); }
 
 #ifdef PASS_SHADE
-float sunlit(vec3 p, vec3 n) {
-  int size = int(u.shadow.info.x);
-  if (size == 0) return 1.0;
-  vec3 q   = project(u.shadow,p+n*(2.0*u.shadow.info.y));
-  vec2 g   = floor(q.xy-0.5), t = q.xy-0.5-g;
-  vec4 wx  = vec4(1.0-t.x,1,1,t.x), wy = vec4(1.0-t.y,1,1,t.y);
-  float lit = 0.0;
-  for (int j = 0; j < 4; ++j)
-    for (int i = 0; i < 4; ++i) {
-      ivec2 c = ivec2(g)+ivec2(i,j)-1;
-      bool clear = any(lessThan(c,ivec2(0))) || any(greaterThanEqual(c,ivec2(size))) || q.z <= shadowMap[c.y*size+c.x];
-      if (clear) lit += wx[i]*wy[j];
-    }
-  return lit/9.0;
-}
 float cloudlit(vec3 p) {
   int n = int(u.window.w);
   if (n == 0) return 1.0;
@@ -92,28 +77,6 @@ vec3 air(vec3 view) {
   float gas  = 0.05968310*(1.0+nu*nu);
   float haze = 2.0*gas*(1.0-g)/((2.0+g)*pow(max(1e-6,1.0+g-1.56*nu),1.5));
   return max(vec3(0),u.fog.rgb+u.rim.w*(1.0-exp(-(u.even.rgb+u.gas.rgb*gas+u.haze.rgb*haze))-u.rim.rgb));
-}
-// Share of the sun on the ground close by, from four steps away. Ground that
-// stands over the place is passed over: its sunny top faces away.
-float glow(vec3 p, vec3 n) {
-  int size = int(u.open.info.x), wide = int(u.shadow.info.x);
-  if (size == 0 || wide == 0) return 0.5;  // not known
-  vec3 q    = project(u.open,p+n*(1.5*u.open.info.y));
-  float sum = 0.0, known = 0.0;
-  const vec2 steps[4] = vec2[](vec2(2,0),vec2(-2,0),vec2(0,2),vec2(0,-2));
-  for (int k = 0; k < 4; ++k) {
-    ivec2 c = ivec2(floor(q.xy+steps[k]/u.open.info.y));
-    if (any(lessThan(c,ivec2(0))) || any(greaterThanEqual(c,ivec2(size)))) continue;
-    float deep = openMap[c.y*size+c.x];
-    if (deep >= 1.0) continue;
-    float rise  = (q.z-deep)*u.open.info.w, below = 1.0-smoothstep(1.0,3.0,rise);
-    vec3 s      = project(u.shadow,vec3(p.x+steps[k].x,p.y+n.y*1.5*u.open.info.y+rise+0.05+2.0*u.shadow.info.y,p.z+steps[k].y));
-    ivec2 t     = ivec2(floor(s.xy));
-    bool clear  = any(lessThan(t,ivec2(0))) || any(greaterThanEqual(t,ivec2(wide))) || s.z <= shadowMap[t.y*wide+t.x];
-    sum        += clear ? below : 0.0;
-    known      += below;
-  }
-  return known > 0.01 ? sum/known : 0.0;
 }
 // surface.inl begins
 float lattice(int x, int y, int z) {
@@ -335,6 +298,178 @@ vec4 shine(float m[16], vec3 p, vec3 n, vec3 view, float away, float film,
   }
   return vec4(light.x, light.y, light.z, own * (1 - back));
 }
+// Where a point falls in cascade k: texel x, texel y, depth.
+vec3 in_cascade(int k, vec3 p) {
+  int b = 4 + 16 * k;
+  return vec3(shadowMap[b] * p.x + shadowMap[b + 1] * p.y + shadowMap[b + 2] * p.z + shadowMap[b + 3],
+                shadowMap[b + 4] * p.x + shadowMap[b + 5] * p.y + shadowMap[b + 6] * p.z + shadowMap[b + 7],
+                shadowMap[b + 8] * p.x + shadowMap[b + 9] * p.y + shadowMap[b + 10] * p.z + shadowMap[b + 11]);
+}
+// How far inside cascade k a point lies: 1 at its middle, 0 where its filter
+// would reach past the rim.
+float inside(int k, vec3 p) {
+  vec3 t = in_cascade(k, p);
+  float half_side = shadowMap[1] * 0.5;
+  return 1 - max(abs(t.x - half_side), abs(t.y - half_side)) / (half_side - 6);
+}
+// Share of the sun reaching a point by cascade k: sixteen depth tests, smoothed
+// over three texels. The point is moved off the surface by two texels and in
+// depth by half of one, so that the far cascades do not stripe lit ground.
+float cascade_lit(int k, vec3 p, vec3 n) {
+  int size = int(shadowMap[1]), b = 4 + 16 * k, at = 68 + k * size * size;
+  float texel = shadowMap[b + 13];
+  vec3 t = in_cascade(k, p + n * (2 * texel));
+  float z = t.z - 0.5 * texel / shadowMap[b + 15];
+  float gx = floor(t.x - 0.5), gy = floor(t.y - 0.5), tx = t.x - 0.5 - gx, ty = t.y - 0.5 - gy;
+  float lit = 0;
+  for (int j = 0; j < 4; ++j)
+    for (int i = 0; i < 4; ++i) {
+      int x = int(gx) + i - 1, y = int(gy) + j - 1;
+      float wx = i == 0 ? 1 - tx : i == 3 ? tx : 1, wy = j == 0 ? 1 - ty : j == 3 ? ty : 1;
+      if (x < 0 || y < 0 || x >= size || y >= size || z <= shadowMap[at + y * size + x]) lit += wx * wy;
+    }
+  return lit / 9;
+}
+// Share of the sun reaching a point. The nearest cascade that holds it is
+// used; near its rim it passes into the next one.
+float sunlit(vec3 p, vec3 n) {
+  int count = int(shadowMap[0]);
+  for (int k = 0; k < count; ++k) {
+    if (k == count - 1) return cascade_lit(k, p, n);
+    float e = inside(k, p);
+    if (e <= 0) continue;
+    float lit = cascade_lit(k, p, n);
+    if (e >= shadowMap[2]) return lit;
+    return mix(cascade_lit(k + 1, p, n), lit, e / shadowMap[2]);
+  }
+  return 1;
+}
+// Whether the sun reaches a point, one test in the nearest cascade that holds
+// it, two texels above the point.
+float sun_at(vec3 p) {
+  int count = int(shadowMap[0]), k = 0;
+  if (count == 0) return 1;
+  while (k + 1 < count && inside(k, p) <= 0) ++k;
+  int size = int(shadowMap[1]), at = 68 + k * size * size;
+  vec3 t = in_cascade(k, p + vec3(0, 2 * shadowMap[4 + 16 * k + 13], 0));
+  int x = int(floor(t.x)), y = int(floor(t.y));
+  return x < 0 || y < 0 || x >= size || y >= size || t.z <= shadowMap[at + y * size + x] ? 1.0 : 0.0;
+}
+// Share of the sun on the ground close by, from four steps away, read from the
+// map of the scene from above (`m`, `depth`). Ground that stands over the place
+// is passed over: its sunny top faces away.
+float glow(float m[16], vec3 p, vec3 n) {
+  int size = int(m[12]);
+  if (size == 0 || int(shadowMap[0]) == 0) return 0.5;  // not known
+  float texel = m[13];
+  vec3 at = p + n * (1.5 * texel);
+  float qx = m[0] * at.x + m[1] * at.y + m[2] * at.z + m[3], qy = m[4] * at.x + m[5] * at.y + m[6] * at.z + m[7];
+  float qz = m[8] * at.x + m[9] * at.y + m[10] * at.z + m[11];
+  float sum = 0, known = 0;
+  for (int k = 0; k < 4; ++k) {
+    float dx = k == 0 ? 2.0 : k == 1 ? -2.0 : 0.0, dz = k == 2 ? 2.0 : k == 3 ? -2.0 : 0.0;
+    int x = int(floor(qx + dx / texel)), y = int(floor(qy + dz / texel));
+    if (x < 0 || y < 0 || x >= size || y >= size) continue;
+    float deep = openMap[y * size + x];
+    if (deep >= 1) continue;  // nothing there
+    float rise = (qz - deep) * m[15], below = 1 - smoothstep(1.0, 3.0, rise);
+    sum += sun_at(vec3(p.x + dx, at.y + rise + 0.05, p.z + dz)) * below;
+    known += below;
+  }
+  return known > 0.01 ? sum / known : 0;
+}
+
+// Materials: `mat` holds roughness, metal, sheen and specular, 0..1 each.
+// Roughness is perceptual (its square is the width of the microfacet lobe);
+// metal turns the colour into the colour of the reflection; sheen is the grey
+// rim of cloth, fur and dust, as rough as the surface; specular is the
+// strength of the reflection of a dielectric with index of refraction 1.5.
+// With no specular, no metal and no sheen a surface reflects as plain matte.
+float pow5(float x) {
+  float y = x * x;
+  return y * y * x;
+}
+// Directional albedo of sheen of colour 1, from the table at around[13].
+float sheen_albedo(float c, float rough) {
+  int at = int(around[13]);
+  if (at == 0) return 0;
+  float x = sqrt(clamp(c, 0.0, 1.0)) * 31, y = clamp(rough, 0.0, 1.0) * 31;
+  int i = min(int(x), 30), j = min(int(y), 30);
+  float fx = x - float(i), fy = y - float(j);
+  int a = at + j * 32 + i;
+  return mix(mix(around[a], around[a + 1], fx), mix(around[a + 32], around[a + 33], fx), fy);
+}
+// Share of the light that the reflection of a dielectric with 4% at normal
+// incidence takes, as a weight on its strength at grazing minus that at normal
+// incidence.
+float fresnel_fit(float c, float alpha) {
+  float a2 = alpha * alpha, edge = pow5(1 - c), span = c + 3.5 * alpha;
+  return edge * span / (span + a2 * (12 + 38 * (edge + alpha)));
+}
+float charlie_l(float x, float alpha) {
+  float t = (1 - alpha) * (1 - alpha);
+  return mix(21.5473, 25.3245, t) / (1 + mix(3.82987, 3.32435, t) * pow(x, mix(0.19823, 0.16801, t))) + mix(-1.97760, -1.27393, t) * x +
+         mix(-4.32054, -4.85967, t);
+}
+float charlie_lambda(float c, float alpha) {
+  return abs(c) < 0.5 ? exp(charlie_l(c, alpha)) : exp(2 * charlie_l(0.5, alpha) - charlie_l(1 - c, alpha));
+}
+// Light a surface sends towards `v` of what falls on it from `l`, as a share of
+// that light when it falls square on: pi times the BRDF times the cosine.
+// Microfacets with the GGX distribution and height-correlated Smith masking;
+// the matte part keeps what the reflection leaves; sheen with the Charlie
+// distribution.
+vec3 reflected(vec3 pigment, vec4 mat, vec3 n, vec3 v, vec3 l) {
+  float nl = clamp(dot(n, l), 0.0, 1.0);
+  if (nl <= 0) return vec3(0, 0, 0);
+  float nv = max(dot(n, v), 0.001);
+  vec3 h = normalize(l + v);
+  float nh = clamp(dot(n, h), 0.0, 1.0), lh = clamp(dot(h, l), 0.0, 1.0), nh2 = nh * nh;
+  float r = max(0.072, mat.x), alpha = r * r, a2 = alpha * alpha;
+  float s = (1 - nh2) + nh2 * a2, d = a2 / (3.14159265 * s * s);
+  float masking = 0.5 / max(0.00001, nl * sqrt(nv * nv * (1 - a2) + a2) + nv * sqrt(nl * nl * (1 - a2) + a2));
+  float f0 = 0.04 * mat.w, w = pow5(1 - lh);
+  vec3 fr = mix(vec3(1, 1, 1) * (f0 + (mat.w - f0) * w), pigment + (vec3(1, 1, 1) - pigment) * w, mat.y);
+  float left = (1 - f0) - (mat.w - f0) * fresnel_fit(min(nl, nv), alpha);
+  vec3 base = pigment * ((1 - mat.y) * left / 3.14159265) + fr * (masking * d);
+  if (mat.z > 0) {
+    float inv = 1 / alpha;
+    float sd = (2 + inv) * pow(max(0.0, 1 - nh2), inv * 0.5) / 6.28318531;
+    float light = pow(charlie_lambda(nl, alpha), 1 + 2 * pow(1 - nl, 8.0));
+    float sv = 1 / ((1 + charlie_lambda(nv, alpha) + light) * 4 * nv);
+    float ev = sheen_albedo(nv, mat.x), el = sheen_albedo(nl, mat.x);
+    float sheen = sd * sv / max(1.0, max(ev, el)) / max(nl, 1e-5);
+    base = vec3(1, 1, 1) * (mat.z * sheen) + base * max(0.0, min(1 - mat.z * ev, 1 - mat.z * el));
+  }
+  return base * (nl * 3.14159265);
+}
+// Light of a surface: its colour `pigment`, material `mat`, normal `n`, way to
+// the eye `v`. `beam` is the sunlight falling square on it from `sun`; `sky`
+// and `thrown` the light from the open sky and from what hides it, of which
+// `sees` is open; `lamps` what lamps cast on it.
+vec3 surface_light(vec3 pigment, vec4 mat, vec3 n, vec3 v, vec3 sun, vec3 beam, vec3 sky, vec3 thrown,
+                                   float sees, vec3 lamps) {
+  float nv = max(dot(n, v), 0.001), r = max(0.072, mat.x), alpha = r * r, f0 = 0.04 * mat.w;
+  float kept = (1 - mat.y) * ((1 - f0) - (mat.w - f0) * fresnel_fit(nv, alpha));
+  float up = (n.y * 0.5 + 0.5) * sees;
+  vec3 ambient = (sky * up + thrown * (1 - up)) * 0.62;
+  vec3 c = pigment * (ambient + lamps) * kept;
+  if (mat.y > 0 || mat.w > 0) {
+    // What lies in the mirror direction, weighed over the lobe.
+    vec3 m = n * (2 * dot(n, v)) - v;
+    float um = (m.y * 0.5 + 0.5) * sees;
+    vec3 seen = (sky * um + thrown * (1 - um)) * 0.62;
+    float ax = -min(mat.x, 1.0) + 1, ay = -0.0275 * mat.x + 0.0425, az = -0.572 * mat.x + 1.04, aw = 0.022 * mat.x - 0.04;
+    float k = min(ax * ax, exp2(-9.28 * nv)) * ax + ay, ea = -1.04 * k + az, eb = 1.04 * k + aw;
+    vec3 fr = mix(vec3(f0, f0, f0), pigment, mat.y);
+    c = c + seen * (fr * ea + vec3(1, 1, 1) * (mix(mat.w, 1.0, mat.y) * eb));
+  }
+  if (mat.z > 0) {
+    float e = sheen_albedo(nv, mat.x);
+    c = c * max(0.0, 1 - mat.z * e) + ambient * (mat.z * e);
+  }
+  return c + reflected(pigment, mat, n, v, sun) * beam;
+}
 // surface.inl ends
 #endif
 
@@ -383,24 +518,25 @@ void main() {
   vec3 f3    = 1.0-exp(-d*d*mix(vec3(1),vec3(0.78,1.0,1.5),u.rim.w)), far = air(-normalize(view));
   vec4 fog   = mist(u.eye.xyz,-normalize(view),length(view),u.sun.xyz);
   if (dot(n,n) < 1e-6) {  // without a normal the colour is light given off, on top of the air before it
-    rgba[i] = packUnorm4x8(vec4(pow(clamp((interpolateAttr(first,6u,w)+far*f3)*fog.w+fog.rgb,0.0,1.0),vec3(1.0/2.2)),1.0));
+    rgba[i] = packUnorm4x8(vec4(pow(clamp(((interpolateAttr(first,6u,w)+far*f3)*fog.w+fog.rgb)*u.eye.w,0.0,1.0),vec3(1.0/2.2)),1.0));
     return;
   }
   n          = normalize(n);
   if (dot(n,face)*dot(face,view) < 0.0) n = -n;
   // Light thrown back by the ground falls on what faces down and comes from
   // whatever hides the sky. In shadow only what the sky gave is left of it.
-  vec3 own    = interpolateAttr(first,6u,w);
-  float open  = (n.y*0.5+0.5)*skylit(at,n), cloud = cloudlit(at);
-  vec3 direct = u.sunc.rgb*(max(0.0,u.sun.y)*0.95*cloud), dim = u.sky.rgb*0.434;
-  vec3 thrown = u.ground.rgb*(dim+direct*glow(at,n))/max(dim+direct,vec3(1e-6))*min(0.5+0.5*own/vec3(0.27,0.24,0.20),vec3(1.0));
-  float facing = max(0.0,dot(n,u.sun.xyz)), beam = facing > 0.0 ? sunlit(at,n)*cloud : 0.0;
-  vec3 color  = own*(0.62*mix(thrown,u.sky.rgb,open)+u.sunc.rgb*facing*0.95*beam+lamplight(at,n));
-  vec3 film   = vec3(v[indices[first]*10u+9u],v[indices[first+1u]*10u+9u],v[indices[first+2u]*10u+9u]);
   Map o       = u.open;
   float rows[16] = float[](o.x.x,o.x.y,o.x.z,o.x.w,o.y.x,o.y.y,o.y.z,o.y.w,o.z.x,o.z.y,o.z.z,o.z.w,o.info.x,o.info.y,o.info.z,o.info.w);
-  vec4 wet    = shine(rows,at,n,normalize(view),length(view),dot(film,w),u.sun.xyz,u.sunc.rgb*beam,u.ground.rgb*0.3+direct*0.06);
-  color       = mix(color*wet.w+wet.rgb,far,f3)*fog.w+fog.rgb;
+  vec3 own    = interpolateAttr(first,6u,w);
+  vec4 mat    = vec4(interpolateAttr(first,10u,w),dot(vec3(v[indices[first]*14u+13u],v[indices[first+1u]*14u+13u],v[indices[first+2u]*14u+13u]),w));
+  float sees  = skylit(at,n), cloud = cloudlit(at);
+  float shade = dot(n,u.sun.xyz) > 0.0 ? sunlit(at,n) : 0.0;
+  vec3 direct = u.sunc.rgb*(max(0.0,u.sun.y)*0.95*cloud), dim = u.sky.rgb*0.434;
+  vec3 thrown = u.ground.rgb*(dim+direct*glow(rows,at,n))/max(dim+direct,vec3(1e-6))*min(0.5+0.5*own/vec3(0.27,0.24,0.20),vec3(1.0));
+  vec3 color  = surface_light(own,mat,n,normalize(view),u.sun.xyz,u.sunc.rgb*(0.95*shade*cloud),u.sky.rgb,thrown,sees,lamplight(at,n));
+  vec3 film   = vec3(v[indices[first]*14u+9u],v[indices[first+1u]*14u+9u],v[indices[first+2u]*14u+9u]);
+  vec4 wet    = shine(rows,at,n,normalize(view),length(view),dot(film,w),u.sun.xyz,u.sunc.rgb*(shade*cloud),u.ground.rgb*0.3+direct*0.06);
+  color       = (mix(color*wet.w+wet.rgb,far,f3)*fog.w+fog.rgb)*u.eye.w;
   rgba[i]    = packUnorm4x8(vec4(pow(clamp(color,0.0,1.0),vec3(1.0/2.2)),1.0));
 #else
   // Resolve depth and equal-depth ties separately; no racing colour writes.

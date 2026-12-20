@@ -37,6 +37,15 @@ struct Skin {
 
 constexpr float kOpenWater = 2;
 
+// How a surface reflects, 0..1 each. Roughness is perceptual: its square is
+// the width of the lobe of the reflection. Metal turns the colour into the
+// colour of the reflection. Sheen is the grey rim of cloth, fur and dust.
+// Specular is the strength of the reflection of glass-like matter (index of
+// refraction 1.5, 4% straight on); 0 leaves a plain matte surface.
+struct Material {
+  float roughness = 1, metal = 0, sheen = 0, specular = 0;
+};
+
 // Neutral render packets: what a renderer needs, nothing about how.
 struct Mesh {
   std::string name;
@@ -46,6 +55,10 @@ struct Mesh {
   // Water that mirrors the sky, one value a vertex, or none: 0 dry .. 1 a full
   // film on a surface; open water is kOpenWater, down to 1.55 under foam.
   std::vector<float> film;
+  // Material of each vertex, four values as in Material, or none: then
+  // `material` holds for the whole mesh.
+  std::vector<float> materials;
+  Material material;
   std::vector<uint32_t> indices;
   bool double_sided = false;
   bool casts_shadow = true;  // false for rain, snow and other effects

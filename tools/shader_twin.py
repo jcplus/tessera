@@ -15,7 +15,8 @@ ENGINES = pathlib.Path(__file__).resolve().parent.parent / "engines"
 TWINS = (
     ("render/surface.inl", "render/raster.comp", "SURFACE_LAWS", (
         (r"static inline ", ""), (r"device const float\* (q|depth), ", ""), (r"constant float\* m", "float m[16]"), (r"\((q|depth), ", "("),
-        (r"\(m, depth, ", "(m, "), (r"\bq\[", "around["), (r"\bdepth\[", "openMap["))),
+        (r"\(m, depth, ", "(m, "), (r"\bq\[", "around["), (r"\bdepth\[", "openMap["),
+        (r"device const float\* sunmap, ", ""), (r"\(sunmap, ", "("), (r"\bsunmap\[", "shadowMap["))),
     ("render/smoke.inl", "render/smoke.comp", "SMOKE_LAWS", ((r"\b(HELP|FIELDS|HERE) ", ""),)),
     ("fire/flow.inl", "fire/flow.comp", "FLOW_LAWS", ((r"\b(HELP|FIELDS|HERE) ", ""),)),
     ("hydro/spray.inl", "hydro/spray.comp", "SPRAY_LAWS", ((r"\b(HELP|FIELDS|HERE) ", ""),)),

@@ -446,6 +446,130 @@ def gpu_shadows_match_cpu():
     assert far < 410 * 410 * 3 * 0.002, far
 
 
+@test
+def near_shadows_keep_their_shape():
+    # A thin post on a wide map, seen from beside its shadow with the land up
+    # to the horizon in view: one map for all that smears the shadow, cascades
+    # near the camera keep it dark.
+    sun = (-58, 92, 38)
+    across = math.hypot(sun[0], sun[2])
+    away = (-sun[0] / across, -sun[2] / across)
+    def darkest(cascades, shadows=2048):
+        with Tessera(size=513) as w:
+            w.call("terrain.reset", height=0)
+            w.call("physics.add", position=[256, 3, 256], size=[.08, 6, .08])
+            shot = w.call("render.image", target=[256 + away[0] * 4, 0, 256 + away[1] * 4], distance=2.5, pitch=12, fov=40,
+                          yaw=math.degrees(math.atan2(-away[0], -away[1])), width=96, height=96, supersample=1, ignore_weather=True,
+                          occlusion=0, fog=0, cascades=cascades, shadows=shadows, encode="base64")
+            raw = png_ok(base64.b64decode(shot["png_base64"]), pixels=True)
+            return min(sum(raw[y * (96 * 3 + 1) + 1 + x * 3:y * (96 * 3 + 1) + 4 + x * 3]) for y in range(60, 96) for x in range(96))
+    lit, one, four = darkest(1, 0), darkest(1), darkest(4)
+    assert lit - four > 2 * (lit - one), (lit, one, four)
+    with Tessera("render") as r:
+        for bad in (0, 5):
+            try:
+                r.call("image", width=16, height=16, cascades=bad)
+                raise AssertionError("cascades %d should fail" % bad)
+            except TesseraError:
+                pass
+
+
+@test
+def exposure_follows_the_light():
+    with Tessera(size=129, seed=6) as w:
+        w.call("terrain.generate", preset="hills", seed=6)
+        w.call("weather.reset", hour=12)
+        w.call("weather.set", cloud=0, fog=0, rain=0)
+        view = dict(target=[64, 10, 64], distance=90, pitch=20, width=64, height=40, encode="base64")
+        light = lambda r: sum(png_ok(base64.b64decode(r["png_base64"]), pixels=True))
+        plain, doubled = (light(w.call("render.image", exposure=e, **view)) for e in (0, 1))
+        assert doubled > plain * 1.15, (plain, doubled)
+        day = w.call("render.image", exposure="auto", **view)
+        assert abs(day["exposure"]) < .6, day["exposure"]
+        w.call("weather.set", hour=23)
+        night = w.call("render.image", exposure="auto", **view)
+        assert night["exposure"] > day["exposure"] + 1 and night["exposure"] <= 1.5 + 1e-9, (day["exposure"], night["exposure"])
+        assert w.call("render.image", exposure="auto", limits=[-2, 4], **view)["exposure"] > night["exposure"]
+        # Coming out of the day the eye has not yet adapted.
+        w.call("weather.set", hour=12)
+        w.call("render.image", exposure="auto", **view)
+        w.call("weather.set", hour=23)
+        half = w.call("render.image", exposure="auto", seconds=.5, **view)["exposure"]
+        assert day["exposure"] < half < night["exposure"] - .3, (day["exposure"], half, night["exposure"])
+        for bad in ({"exposure": "bright"}, {"exposure": 20}, {"exposure": "auto", "limits": [2, 1]}, {"exposure": "auto", "low": .5, "high": .5}):
+            try:
+                w.call("render.image", width=16, height=16, **bad)
+                raise AssertionError("%s should fail" % bad)
+            except TesseraError:
+                pass
+
+
+def ball(name, x, color, material=None, seg=24):
+    positions, colors, indices = [], [], []
+    for j in range(seg + 1):
+        t = math.pi * j / seg
+        for i in range(2 * seg + 1):
+            a = math.pi * i / seg
+            positions += [x + math.sin(t) * math.cos(a), 1 + math.cos(t), 16 + math.sin(t) * math.sin(a)]
+            colors += color
+    for j in range(seg):
+        for i in range(2 * seg):
+            k = j * (2 * seg + 1) + i
+            indices += [k, k + 2 * seg + 1, k + 1, k + 1, k + 2 * seg + 1, k + 2 * seg + 2]
+    mesh = {"name": name, "positions": positions, "colors": colors, "indices": indices}
+    if material is not None:
+        mesh["material"] = material
+    return mesh
+
+
+def balls_shot(device, *meshes):
+    with Tessera(size=33, device=device) as w:
+        w.call("terrain.reset", height=0)
+        w.call("weather.reset", hour=15)
+        w.call("weather.set", cloud=0, fog=0, rain=0)
+        w.call("render.submit", meshes=list(meshes))
+        r = w.call("render.image", width=96, height=48, target=[16, 1, 16], distance=8, pitch=10, yaw=180, fov=40, fog=0, supersample=2, encode="base64")
+        assert r["device"] == device
+        raw = png_ok(base64.b64decode(r["png_base64"]), pixels=True)
+        return [[tuple(raw[y * (96 * 3 + 1) + 1 + x * 3:y * (96 * 3 + 1) + 4 + x * 3]) for x in range(96)] for y in range(48)]
+
+
+@test
+def materials_reflect():
+    red = [.5, .08, .06]
+    # Without a material a mesh is the plain matte surface it always was.
+    assert balls_shot("cpu", ball("a", 16, red)) == balls_shot("cpu", ball("a", 16, red, {"roughness": 1, "metal": 0, "sheen": 0, "specular": 0}))
+    # A glossy surface adds the sky it mirrors.
+    within = lambda rows: [p for row in rows[21:29] for p in row[44:53]]
+    mean = lambda rows: sum(sum(p) for p in within(rows)) / len(within(rows))
+    matte = mean(balls_shot("cpu", ball("a", 16, red)))
+    glossy = mean(balls_shot("cpu", ball("a", 16, red, {"roughness": .15, "specular": 1})))
+    assert glossy > matte + 15, (matte, glossy)
+    # A metal takes its colour into the reflection: gold stays warm.
+    gold = balls_shot("cpu", ball("a", 16, [1, .77, .34], {"roughness": .3, "metal": 1}))
+    r, g, b = (sum(p[i] for p in within(gold)) for i in range(3))
+    assert r > b * 1.15, (r, g, b)
+    cloth = balls_shot("cpu", ball("a", 16, red, {"roughness": .6, "sheen": 1}))
+    assert cloth != balls_shot("cpu", ball("a", 16, red)), "sheen changes nothing"
+    with Tessera("render") as w:
+        for bad in ({"metal": 2}, {"roughness": -1}, "shiny"):
+            try:
+                w.call("submit", meshes=[dict(ball("b", 16, red), material=bad)])
+                raise AssertionError("%s should fail" % (bad,))
+            except TesseraError:
+                pass
+    with Tessera(size=33, device="auto") as probe:
+        if probe.call("devices")["in_use"] != "gpu":
+            return
+    many = [ball("g", 13, [1, .77, .34], {"roughness": .3, "metal": 1}), ball("p", 16, red, {"roughness": .3, "specular": 1}),
+            ball("c", 19, red, {"roughness": .6, "sheen": 1})]
+    cpu, gpu = balls_shot("cpu", *many), balls_shot("gpu", *many)
+    # Within the balls; their edges are smoothed otherwise.
+    inner = [(x, y) for cx in (23, 48, 73) for y in range(48) for x in range(96) if (x - cx) ** 2 + (y - 24) ** 2 <= 25]
+    far = sum(abs(p - q) > 12 for x, y in inner for p, q in zip(cpu[y][x], gpu[y][x]))
+    assert far < len(inner) * 3 * .01, far
+
+
 def sky_shot(w, **options):
     """Pixels of a picture as rows of (r, g, b), and what render.image said."""
     view = dict(width=160, height=100, pitch=-60, target=[16, 60, 16], distance=10, fov=100, encode="base64")

@@ -8,6 +8,7 @@
 //          and where its samples begin: top, extinction per metre, share of
 //          the sun that gets there, height of the land
 //   8..10  light of the sky in the mist      11..12 metres it has drifted
+//   13     where the table of sheen begins (0: none), 32 x 32 as in sheen.hpp
 //   14..22 wind in m/s, where it blows to, and the phase of seven small waves
 //   23     rain, 0..1      24..26 sunlight in the mist
 //   27     metres across a pixel for each metre from the eye

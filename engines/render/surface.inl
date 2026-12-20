@@ -1,7 +1,12 @@
-// Water on surfaces and mist over the land, written once in the language the
-// CPU and Metal compilers share. The part of raster.comp between the marks is
+// Water on surfaces, mist over the land, sun shadows and the light that
+// surfaces send to the eye, written once in the language the CPU and Metal
+// compilers share. The part of raster.comp between the marks is
 // its twin for Vulkan; tests/run.py compares them.
-// `q` is the table laid out in around.hpp.
+// `q` is the table laid out in around.hpp; `sunmap` the cascades of the sun's
+// shadow: a head of four (cascades, samples per side, share of a cascade over
+// which it passes into the next, 0), four cascades of sixteen (rows x, y and z
+// as in a depth map, then samples per side, metres per sample, 0, metres from
+// depth 0 to 1), then the depths of each cascade in turn.
 SURFACE_LAWS(
 static inline float lattice(int x, int y, int z) {
   uint h = uint(x) * 1597334677u ^ uint(y) * 3812015801u ^ uint(z) * 2654435761u;
@@ -221,5 +226,177 @@ static inline float4 shine(device const float* q, constant float* m, device cons
     light = light + beam * (amount * (.02f + .98f * pow(1 - clamp(dot(view, h), 0.f, 1.f), 5.f)) * min(8.f, a / (4 * e * e * max(max(up, dot(w, view)), .1f))));
   }
   return float4(light.x, light.y, light.z, own * (1 - back));
+}
+// Where a point falls in cascade k: texel x, texel y, depth.
+static inline float3 in_cascade(device const float* sunmap, int k, float3 p) {
+  int b = 4 + 16 * k;
+  return float3(sunmap[b] * p.x + sunmap[b + 1] * p.y + sunmap[b + 2] * p.z + sunmap[b + 3],
+                sunmap[b + 4] * p.x + sunmap[b + 5] * p.y + sunmap[b + 6] * p.z + sunmap[b + 7],
+                sunmap[b + 8] * p.x + sunmap[b + 9] * p.y + sunmap[b + 10] * p.z + sunmap[b + 11]);
+}
+// How far inside cascade k a point lies: 1 at its middle, 0 where its filter
+// would reach past the rim.
+static inline float inside(device const float* sunmap, int k, float3 p) {
+  float3 t = in_cascade(sunmap, k, p);
+  float half_side = sunmap[1] * .5f;
+  return 1 - max(abs(t.x - half_side), abs(t.y - half_side)) / (half_side - 6);
+}
+// Share of the sun reaching a point by cascade k: sixteen depth tests, smoothed
+// over three texels. The point is moved off the surface by two texels and in
+// depth by half of one, so that the far cascades do not stripe lit ground.
+static inline float cascade_lit(device const float* sunmap, int k, float3 p, float3 n) {
+  int size = int(sunmap[1]), b = 4 + 16 * k, at = 68 + k * size * size;
+  float texel = sunmap[b + 13];
+  float3 t = in_cascade(sunmap, k, p + n * (2 * texel));
+  float z = t.z - .5f * texel / sunmap[b + 15];
+  float gx = floor(t.x - .5f), gy = floor(t.y - .5f), tx = t.x - .5f - gx, ty = t.y - .5f - gy;
+  float lit = 0;
+  for (int j = 0; j < 4; ++j)
+    for (int i = 0; i < 4; ++i) {
+      int x = int(gx) + i - 1, y = int(gy) + j - 1;
+      float wx = i == 0 ? 1 - tx : i == 3 ? tx : 1, wy = j == 0 ? 1 - ty : j == 3 ? ty : 1;
+      if (x < 0 || y < 0 || x >= size || y >= size || z <= sunmap[at + y * size + x]) lit += wx * wy;
+    }
+  return lit / 9;
+}
+// Share of the sun reaching a point. The nearest cascade that holds it is
+// used; near its rim it passes into the next one.
+static inline float sunlit(device const float* sunmap, float3 p, float3 n) {
+  int count = int(sunmap[0]);
+  for (int k = 0; k < count; ++k) {
+    if (k == count - 1) return cascade_lit(sunmap, k, p, n);
+    float e = inside(sunmap, k, p);
+    if (e <= 0) continue;
+    float lit = cascade_lit(sunmap, k, p, n);
+    if (e >= sunmap[2]) return lit;
+    return mix(cascade_lit(sunmap, k + 1, p, n), lit, e / sunmap[2]);
+  }
+  return 1;
+}
+// Whether the sun reaches a point, one test in the nearest cascade that holds
+// it, two texels above the point.
+static inline float sun_at(device const float* sunmap, float3 p) {
+  int count = int(sunmap[0]), k = 0;
+  if (count == 0) return 1;
+  while (k + 1 < count && inside(sunmap, k, p) <= 0) ++k;
+  int size = int(sunmap[1]), at = 68 + k * size * size;
+  float3 t = in_cascade(sunmap, k, p + float3(0, 2 * sunmap[4 + 16 * k + 13], 0));
+  int x = int(floor(t.x)), y = int(floor(t.y));
+  return x < 0 || y < 0 || x >= size || y >= size || t.z <= sunmap[at + y * size + x] ? 1.f : 0.f;
+}
+// Share of the sun on the ground close by, from four steps away, read from the
+// map of the scene from above (`m`, `depth`). Ground that stands over the place
+// is passed over: its sunny top faces away.
+static inline float glow(constant float* m, device const float* depth, device const float* sunmap, float3 p, float3 n) {
+  int size = int(m[12]);
+  if (size == 0 || int(sunmap[0]) == 0) return .5f;  // not known
+  float texel = m[13];
+  float3 at = p + n * (1.5f * texel);
+  float qx = m[0] * at.x + m[1] * at.y + m[2] * at.z + m[3], qy = m[4] * at.x + m[5] * at.y + m[6] * at.z + m[7];
+  float qz = m[8] * at.x + m[9] * at.y + m[10] * at.z + m[11];
+  float sum = 0, known = 0;
+  for (int k = 0; k < 4; ++k) {
+    float dx = k == 0 ? 2.f : k == 1 ? -2.f : 0.f, dz = k == 2 ? 2.f : k == 3 ? -2.f : 0.f;
+    int x = int(floor(qx + dx / texel)), y = int(floor(qy + dz / texel));
+    if (x < 0 || y < 0 || x >= size || y >= size) continue;
+    float deep = depth[y * size + x];
+    if (deep >= 1) continue;  // nothing there
+    float rise = (qz - deep) * m[15], below = 1 - smoothstep(1.f, 3.f, rise);
+    sum += sun_at(sunmap, float3(p.x + dx, at.y + rise + .05f, p.z + dz)) * below;
+    known += below;
+  }
+  return known > .01f ? sum / known : 0;
+}
+
+// Materials: `mat` holds roughness, metal, sheen and specular, 0..1 each.
+// Roughness is perceptual (its square is the width of the microfacet lobe);
+// metal turns the colour into the colour of the reflection; sheen is the grey
+// rim of cloth, fur and dust, as rough as the surface; specular is the
+// strength of the reflection of a dielectric with index of refraction 1.5.
+// With no specular, no metal and no sheen a surface reflects as plain matte.
+static inline float pow5(float x) {
+  float y = x * x;
+  return y * y * x;
+}
+// Directional albedo of sheen of colour 1, from the table at q[13].
+static inline float sheen_albedo(device const float* q, float c, float rough) {
+  int at = int(q[13]);
+  if (at == 0) return 0;
+  float x = sqrt(clamp(c, 0.f, 1.f)) * 31, y = clamp(rough, 0.f, 1.f) * 31;
+  int i = min(int(x), 30), j = min(int(y), 30);
+  float fx = x - float(i), fy = y - float(j);
+  int a = at + j * 32 + i;
+  return mix(mix(q[a], q[a + 1], fx), mix(q[a + 32], q[a + 33], fx), fy);
+}
+// Share of the light that the reflection of a dielectric with 4% at normal
+// incidence takes, as a weight on its strength at grazing minus that at normal
+// incidence.
+static inline float fresnel_fit(float c, float alpha) {
+  float a2 = alpha * alpha, edge = pow5(1 - c), span = c + 3.5f * alpha;
+  return edge * span / (span + a2 * (12 + 38 * (edge + alpha)));
+}
+static inline float charlie_l(float x, float alpha) {
+  float t = (1 - alpha) * (1 - alpha);
+  return mix(21.5473f, 25.3245f, t) / (1 + mix(3.82987f, 3.32435f, t) * pow(x, mix(.19823f, .16801f, t))) + mix(-1.97760f, -1.27393f, t) * x +
+         mix(-4.32054f, -4.85967f, t);
+}
+static inline float charlie_lambda(float c, float alpha) {
+  return abs(c) < .5f ? exp(charlie_l(c, alpha)) : exp(2 * charlie_l(.5f, alpha) - charlie_l(1 - c, alpha));
+}
+// Light a surface sends towards `v` of what falls on it from `l`, as a share of
+// that light when it falls square on: pi times the BRDF times the cosine.
+// Microfacets with the GGX distribution and height-correlated Smith masking;
+// the matte part keeps what the reflection leaves; sheen with the Charlie
+// distribution.
+static inline float3 reflected(device const float* q, float3 pigment, float4 mat, float3 n, float3 v, float3 l) {
+  float nl = clamp(dot(n, l), 0.f, 1.f);
+  if (nl <= 0) return float3(0, 0, 0);
+  float nv = max(dot(n, v), .001f);
+  float3 h = normalize(l + v);
+  float nh = clamp(dot(n, h), 0.f, 1.f), lh = clamp(dot(h, l), 0.f, 1.f), nh2 = nh * nh;
+  float r = max(.072f, mat.x), alpha = r * r, a2 = alpha * alpha;
+  float s = (1 - nh2) + nh2 * a2, d = a2 / (3.14159265f * s * s);
+  float masking = .5f / max(.00001f, nl * sqrt(nv * nv * (1 - a2) + a2) + nv * sqrt(nl * nl * (1 - a2) + a2));
+  float f0 = .04f * mat.w, w = pow5(1 - lh);
+  float3 fr = mix(float3(1, 1, 1) * (f0 + (mat.w - f0) * w), pigment + (float3(1, 1, 1) - pigment) * w, mat.y);
+  float left = (1 - f0) - (mat.w - f0) * fresnel_fit(min(nl, nv), alpha);
+  float3 base = pigment * ((1 - mat.y) * left / 3.14159265f) + fr * (masking * d);
+  if (mat.z > 0) {
+    float inv = 1 / alpha;
+    float sd = (2 + inv) * pow(max(0.f, 1 - nh2), inv * .5f) / 6.28318531f;
+    float light = pow(charlie_lambda(nl, alpha), 1 + 2 * pow(1 - nl, 8.f));
+    float sv = 1 / ((1 + charlie_lambda(nv, alpha) + light) * 4 * nv);
+    float ev = sheen_albedo(q, nv, mat.x), el = sheen_albedo(q, nl, mat.x);
+    float sheen = sd * sv / max(1.f, max(ev, el)) / max(nl, 1e-5f);
+    base = float3(1, 1, 1) * (mat.z * sheen) + base * max(0.f, min(1 - mat.z * ev, 1 - mat.z * el));
+  }
+  return base * (nl * 3.14159265f);
+}
+// Light of a surface: its colour `pigment`, material `mat`, normal `n`, way to
+// the eye `v`. `beam` is the sunlight falling square on it from `sun`; `sky`
+// and `thrown` the light from the open sky and from what hides it, of which
+// `sees` is open; `lamps` what lamps cast on it.
+static inline float3 surface_light(device const float* q, float3 pigment, float4 mat, float3 n, float3 v, float3 sun, float3 beam, float3 sky, float3 thrown,
+                                   float sees, float3 lamps) {
+  float nv = max(dot(n, v), .001f), r = max(.072f, mat.x), alpha = r * r, f0 = .04f * mat.w;
+  float kept = (1 - mat.y) * ((1 - f0) - (mat.w - f0) * fresnel_fit(nv, alpha));
+  float up = (n.y * .5f + .5f) * sees;
+  float3 ambient = (sky * up + thrown * (1 - up)) * .62f;
+  float3 c = pigment * (ambient + lamps) * kept;
+  if (mat.y > 0 || mat.w > 0) {
+    // What lies in the mirror direction, weighed over the lobe.
+    float3 m = n * (2 * dot(n, v)) - v;
+    float um = (m.y * .5f + .5f) * sees;
+    float3 seen = (sky * um + thrown * (1 - um)) * .62f;
+    float ax = -min(mat.x, 1.f) + 1, ay = -.0275f * mat.x + .0425f, az = -.572f * mat.x + 1.04f, aw = .022f * mat.x - .04f;
+    float k = min(ax * ax, exp2(-9.28f * nv)) * ax + ay, ea = -1.04f * k + az, eb = 1.04f * k + aw;
+    float3 fr = mix(float3(f0, f0, f0), pigment, mat.y);
+    c = c + seen * (fr * ea + float3(1, 1, 1) * (mix(mat.w, 1.f, mat.y) * eb));
+  }
+  if (mat.z > 0) {
+    float e = sheen_albedo(q, nv, mat.x);
+    c = c * max(0.f, 1 - mat.z * e) + ambient * (mat.z * e);
+  }
+  return c + reflected(q, pigment, mat, n, v, sun) * beam;
 }
 )
