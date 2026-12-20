@@ -15,7 +15,7 @@ Json Settlement::describe() const {
   d["version"] = kVersion;
   d["summary"] = "Roads and buildings: whole places laid out by the planet's population and climate, single buildings, castles.";
   d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "hydro.depth", "flora.instances", "stone.instances", "planet.state", "weather.wet (display only)", "weather.state (display only)"});
-  d["writes"] = Json::list(std::vector<std::string>{"settlement.sites", "settlement.roads", "settlement.lots", "settlement.edge", "settlement.spill", "settlement.roof", "terrain.height (level roads and platforms)", "flora.instances", "stone.instances"});
+  d["writes"] = Json::list(std::vector<std::string>{"settlement.sites", "settlement.roads", "settlement.lots", "settlement.edge", "settlement.spill", "settlement.roof", "settlement.flues", "terrain.height (level roads and platforms)", "flora.instances", "stone.instances"});
 #ifdef TESSERA_MESH_COLLISION
   d["reads"].push("physics.bodies");
   d["writes"].push("settlement.colliders");
@@ -275,7 +275,17 @@ void Settlement::write(Context& ctx, const std::vector<Site>& sites, const std::
   ctx.records["settlement.roads"] = rl;
   mark_ground(ctx, read_roads(ctx), read_sites(ctx));  // as recorded: records are rounded
   mark_roofs(ctx, read_sites(ctx));
-  ctx.touch("settlement.sites"), ctx.touch("settlement.roads");
+  // Chimneys that smoke can come from: [x, y, z] of the mouth, and the site.
+  Json flues = Json::array();
+  for (size_t i = 0; i < sites.size(); ++i) {
+    const Site& b = sites[i];
+    P3 m;
+    if (!flue(b, m)) continue;
+    const double c = std::cos(b.yaw), s = std::sin(b.yaw);
+    flues.push(Json::list(std::vector<double>{b.x + c * m[0] + s * m[2], ctx.height(b.x, b.z) + m[1], b.z - s * m[0] + c * m[2], double(i)}));
+  }
+  ctx.records["settlement.flues"] = flues;
+  ctx.touch("settlement.sites"), ctx.touch("settlement.roads"), ctx.touch("settlement.flues");
 }
 
 Ground Settlement::ground(Context& ctx, const std::vector<Road>& roads) {

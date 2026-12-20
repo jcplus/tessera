@@ -11,6 +11,8 @@ jobs = {
     "hydro":  ("engines/hydro/transport.comp", ["sources", "outlets", "momentum", "flow", "apply", "boundary"]),
     "render": ("engines/render/raster.comp", ["map", "depth", "winner", "shade"]),
     "clouds": ("engines/render/clouds.comp", ["march_clouds"]),
+    "smoke":  ("engines/render/smoke.comp", ["march_smoke"]),
+    "fire":   ("engines/fire/flow.comp", ["run_" + s for s in ("advect", "turning", "keeping", "burning", "leaving", "relax", "coarsen", "refine", "press")]),
 }
 
 

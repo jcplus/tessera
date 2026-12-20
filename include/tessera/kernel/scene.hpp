@@ -66,7 +66,8 @@ struct Instance {
 
 // Something that shines at night: a lit pane or a lamp. `color` is what the eye
 // sees of it, linear and possibly above 1; `cast` is the light it throws on
-// what faces it one metre off, as a multiple of that colour.
+// what faces it one metre off, as a multiple of that colour. One without a size
+// only casts light.
 struct Lamp {
   float at[3] = {0, 0, 0};
   float color[3] = {1, 1, 1};
@@ -75,9 +76,22 @@ struct Lamp {
   float cast = 0, reach = 0;  // reach: metres at which its light has died away; 0 for none
 };
 
+// Smoke and flames as a box of cells, x running fastest, then y, then z.
+struct Volume {
+  std::string name;
+  int n[3] = {0, 0, 0};
+  float at[3] = {0, 0, 0}, cell = 1;  // the least corner and the size of a cell, metres
+  float albedo = .8f;                 // share of the light smoke meets that it sends on
+  float risen = 0;                    // metres the gas has gone up since the start, for its fine shapes
+  // 3 to a cell: what it takes from a beam, 1/m; kW/m3 burning there; kelvin
+  // above the air.
+  std::vector<float> cells;
+};
+
 struct Scene {
   std::vector<Mesh> meshes;
   std::vector<Lamp> lamps;
+  std::vector<Volume> volumes;
   // Instances reference a mesh by name. A mesh with no instances is drawn once
   // at the origin.
   std::map<std::string, std::vector<Instance>> instances;

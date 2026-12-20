@@ -1,0 +1,257 @@
+#version 450
+// The flow about a fire, for Vulkan.
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer Law { float p[]; };
+layout(std430,binding=1) readonly buffer Level { float l[]; };
+layout(std430,binding=2) buffer Now { float a[]; };
+layout(std430,binding=3) buffer Next { float b[]; };
+layout(std430,binding=4) buffer Turn { float c[]; };
+layout(std430,binding=5) buffer Keep { float d[]; };
+layout(std430,binding=6) buffer LetIn { float f[]; };
+layout(std430,binding=7) buffer Open { float w[]; };
+layout(std430,binding=8) buffer Press { float q[]; };
+layout(std430,binding=9) buffer Owed { float r[]; };
+
+// flow.inl begins
+int beside(int i) { return i == 0 ? 1 : i == 1 ? int(p[0]) : int(p[0]) * int(p[1]); }
+
+// The wind that blows past the box, by height in cells.
+float ambient(int i, float y) {
+  if (i != 0 && i != 2) return 0.0;
+  float high = max(p[13] + y * p[3], 0.0);
+  return (i == 0 ? p[11] : p[12]) * log((high + p[14]) / p[14]) * p[16];
+}
+
+// One of the numbers of a, at a point in cells, with the least and the most
+// of the eight about it.
+vec3 taken(int i, vec3 at) {
+  int nx = int(p[0]), ny = int(p[1]), nz = int(p[2]);
+  if (at.x < 0.0 || at.y < 0.0 || at.z < 0.0 || at.x > p[0] || at.y > p[1] || at.z > p[2]) {
+    float v = ambient(i, at.y);
+    return vec3(v, v, v);
+  }
+  float gx = clamp(at.x - (i == 0 ? 0.0 : 0.5), 0.0, p[0] - 1.001);
+  float gy = clamp(at.y - (i == 1 ? 0.0 : 0.5), 0.0, p[1] - 1.001);
+  float gz = clamp(at.z - (i == 2 ? 0.0 : 0.5), 0.0, p[2] - 1.001);
+  int x = int(gx), y = int(gy), z = int(gz);
+  float u = gx - float(x), v = gy - float(y), t = gz - float(z), sum = 0.0, lo = 1e9, hi = -1e9;
+  int k = ((z * ny + y) * nx + x) * 8 + i;
+  for (int e = 0; e < 8; ++e) {
+    float s = a[k + ((e & 1) + ((e >> 1) & 1) * nx + (e >> 2) * nx * ny) * 8];
+    sum += s * ((e & 1) != 0 ? u : 1.0 - u) * ((e & 2) != 0 ? v : 1.0 - v) * ((e & 4) != 0 ? t : 1.0 - t);
+    lo = min(lo, s);
+    hi = max(hi, s);
+  }
+  return vec3(sum, lo, hi);
+}
+vec3 speed(vec3 at) { return vec3(taken(0, at).x, taken(1, at).x, taken(2, at).x); }
+
+// Carries everything along with the flow, and makes good half the blur that
+// carrying it there and back again leaves.
+void advect(int id) {
+  int nx = int(p[0]), ny = int(p[1]), x = id % nx, y = id / nx % ny, z = id / (nx * ny), k = id * 8;
+  float step = p[4] / p[3];
+  vec3 mid = vec3(float(x) + 0.5, float(y) + 0.5, float(z) + 0.5);
+  b[k + 3] = a[k + 3];
+  b[k + 7] = 0.0;
+  for (int s = 0; s < 4; ++s) {
+    vec3 at = vec3(mid.x - (s == 0 ? 0.5 : 0.0), mid.y - (s == 1 ? 0.5 : 0.0), mid.z - (s == 2 ? 0.5 : 0.0));
+    vec3 from = at - speed(at) * step, back = from + speed(from) * step;
+    int most = s < 3 ? s : 6;
+    for (int i = s < 3 ? s : 4; i <= most; ++i) {
+      vec3 v = taken(i, from);
+      b[k + i] = clamp(v.x + 0.5 * (a[k + i] - taken(i, back).x), v.y, v.z);
+    }
+  }
+}
+
+// How the flow turns about each cell.
+void turning(int id) {
+  int nx = int(p[0]), ny = int(p[1]), nz = int(p[2]), x = id % nx, y = id / nx % ny, z = id / (nx * ny);
+  int east = x + 1 < nx ? 8 : 0, west = x > 0 ? 8 : 0, t = y + 1 < ny ? nx * 8 : 0, n = y > 0 ? nx * 8 : 0;
+  int e = z + 1 < nz ? nx * ny * 8 : 0, o = z > 0 ? nx * ny * 8 : 0, k = id * 8;
+  float g = 0.5 / p[3];
+  float wx = (b[k + t + 2] - b[k - n + 2]) - (b[k + e + 1] - b[k - o + 1]);
+  float wy = (b[k + e] - b[k - o]) - (b[k + east + 2] - b[k - west + 2]);
+  float wz = (b[k + east + 1] - b[k - west + 1]) - (b[k + t] - b[k - n]);
+  c[id * 4] = wx * g;
+  c[id * 4 + 1] = wy * g;
+  c[id * 4 + 2] = wz * g;
+  c[id * 4 + 3] = sqrt(wx * wx + wy * wy + wz * wz) * g;
+}
+// Eddies near the size of a cell fade too soon; this spins them up again.
+void keeping(int id) {
+  int nx = int(p[0]), ny = int(p[1]), nz = int(p[2]), x = id % nx, y = id / nx % ny, z = id / (nx * ny), k = id * 4;
+  d[k] = 0.0;
+  d[k + 1] = 0.0;
+  d[k + 2] = 0.0;
+  if (x == 0 || y == 0 || z == 0 || x + 1 == nx || y + 1 == ny || z + 1 == nz) return;
+  vec3 g = vec3(c[k + 4 + 3] - c[k - 4 + 3], c[k + nx * 4 + 3] - c[k - nx * 4 + 3], c[k + nx * ny * 4 + 3] - c[k - nx * ny * 4 + 3]);
+  float size = sqrt(dot(g, g));
+  if (size < 1e-5) return;
+  // Only where there is gas to see: still air stays still.
+  vec3 turn = cross(g * (1.0 / size), vec3(c[k], c[k + 1], c[k + 2])) * (p[9] * p[3] * min(1.0, b[id * 8 + 5] * 20.0));
+  d[k] = turn.x;
+  d[k + 1] = turn.y;
+  d[k + 2] = turn.z;
+}
+
+float lattice(int x, int y, int z) {
+  uint h = uint(x) * 73856093u ^ uint(y) * 19349663u ^ uint(z) * 83492791u;
+  h = (h ^ (h >> 13)) * 1540483477u;
+  h = (h ^ (h >> 15)) * 668265263u;
+  return float((h ^ (h >> 16)) & 65535u) / 65535.0;
+}
+float uneven(vec3 at) {
+  float fx = floor(at.x), fy = floor(at.y), fz = floor(at.z), u = at.x - fx, v = at.y - fy, t = at.z - fz, sum = 0.0;
+  u = u * u * (3.0 - 2.0 * u);
+  v = v * v * (3.0 - 2.0 * v);
+  t = t * t * (3.0 - 2.0 * t);
+  for (int e = 0; e < 8; ++e)
+    sum += lattice(int(fx) + (e & 1), int(fy) + ((e >> 1) & 1), int(fz) + (e >> 2)) * ((e & 1) != 0 ? u : 1.0 - u) * ((e & 2) != 0 ? v : 1.0 - v) * ((e & 4) != 0 ? t : 1.0 - t);
+  return sum;
+}
+
+// Fuel burns, hot gas rises, the wind leans on the rim of the box.
+void burning(int id) {
+  int nx = int(p[0]), ny = int(p[1]), nz = int(p[2]), x = id % nx, y = id / nx % ny, z = id / (nx * ny), k = id * 8;
+  float dt = p[4];
+  a[k + 3] = b[k + 3];
+  if (b[k + 3] > 0.5) {
+    for (int i = 0; i < 8; ++i)
+      if (i != 3) a[k + i] = 0.0;
+    return;
+  }
+  // No more burns than there is air for.
+  float fuel = b[k + 6] + f[id * 4] * dt, heat = b[k + 5], burnt = min(fuel * (1.0 - exp(-p[6] * dt)), max(0.0, p[15] - heat) / p[7]);
+  float gained = burnt * p[7] + f[id * 4 + 2] * dt, thin = 1.0 / (1.0 + gained);
+  // Gas that is heated takes up more room, and there is less of it in each cell.
+  a[k + 4] = (b[k + 4] + burnt * p[8] + f[id * 4 + 1] * dt) * thin;
+  a[k + 5] = min((heat + gained) * thin, 0.9);
+  a[k + 6] = (fuel - burnt) * thin;
+  a[k + 7] = burnt / dt;
+  float rim = float(min(min(x, nx - 1 - x), min(z, nz - 1 - z)));
+  float pull = rim < 2.0 ? 1.0 - exp(-3.0 * dt) : 0.0;
+  for (int i = 0; i < 3; ++i) {
+    int at = i == 0 ? x : i == 1 ? y : z, m = at > 0 ? id - beside(i) : id;
+    float v = b[k + i] + 0.5 * dt * (d[id * 4 + i] + d[m * 4 + i]);
+    if (i == 1) {
+      if (f[m * 4 + 3] > 0.0) v += (f[m * 4 + 3] - v) * (1.0 - exp(-20.0 * dt));
+      float warm = 0.5 * (heat + b[m * 8 + 5]);
+      if (warm > 0.0) {
+        vec3 spot = vec3(float(x) * p[3] / p[17], float(y) * p[3] / p[17] - p[10] * 2.0, float(z) * p[3] / p[17]);
+        v += p[5] * warm / (1.0 - warm) * (0.7 + 0.6 * uneven(spot)) * dt;
+      }
+    } else {
+      // Left to itself a still column would rise whole; pushed about unevenly
+      // it breaks up and draws in air at the rate measured over fires.
+      float warm = 0.5 * (heat + b[m * 8 + 5]);
+      if (warm > 0.0) {
+        vec3 spot = vec3(float(x) * p[3] / p[17] + float(i) * 31.0 + 7.0, float(y) * p[3] / p[17] - p[10] * 2.0, float(z) * p[3] / p[17]);
+        v += p[5] * warm / (1.0 - warm) * (0.45 * uneven(spot) - 0.225) * dt;
+      }
+      v += (ambient(i, float(y) + 0.5) - v) * pull;
+    }
+    a[k + i] = b[m * 8 + 3] > 0.5 ? 0.0 : v;
+  }
+}
+
+// What flows out of each cell and should not.
+void leaving(int id) {
+  int nx = int(p[0]), ny = int(p[1]), nz = int(p[2]), x = id % nx, y = id / nx % ny, z = id / (nx * ny), k = id * 8;
+  r[id] = 0.0;
+  if (a[k + 3] > 0.5) return;
+  float sum = 0.0;
+  // The far faces of the box have no numbers of their own: as much leaves
+  // as came in before the pressure acts.
+  sum += (x + 1 < nx ? a[k + 8] : a[k]) - a[k];
+  sum += (y + 1 < ny ? a[k + nx * 8 + 1] : a[k + 1]) - a[k + 1];
+  sum += (z + 1 < nz ? a[k + nx * ny * 8 + 2] : a[k + 2]) - a[k + 2];
+  r[id] = sum - (a[k + 7] * p[7] + f[id * 4 + 2]) * p[3];
+}
+
+// Pressure of the cells about a cell of a level, weighted by how open the
+// way is, and the sum of those weights. Outside the box it is nought.
+vec2 about(int x, int y, int z) {
+  int nx = int(l[0]), ny = int(l[1]), nz = int(l[2]), from = int(l[3]), k = from + (z * ny + y) * nx + x;
+  float own = w[k * 4 + 3], sum = 0.0, all = 0.0;
+  for (int i = 0; i < 3; ++i) {
+    int at = i == 0 ? x : i == 1 ? y : z, most = i == 0 ? nx : i == 1 ? ny : nz, off = i == 0 ? 1 : i == 1 ? nx : nx * ny;
+    float low = w[k * 4 + i], high = at + 1 < most ? w[(k + off) * 4 + i] : own;
+    all += low + high;
+    if (at > 0) sum += low * q[k - off];
+    if (at + 1 < most) sum += high * q[k + off];
+  }
+  return vec2(sum, all);
+}
+void relax(int id) {
+  int nx = int(l[0]), ny = int(l[1]), x = id % nx, y = id / nx % ny, z = id / (nx * ny), k = int(l[3]) + id;
+  if (((x + y + z) & 1) != int(l[8])) return;
+  vec2 n = about(x, y, z);
+  q[k] = n.y > 0.0 ? (n.x - r[k] / l[9]) / n.y : 0.0;
+}
+// What is still left to do, handed to the next coarser level.
+void coarsen(int id) {
+  int nx = int(l[4]), ny = int(l[5]), x = id % nx, y = id / nx % ny, z = id / (nx * ny);
+  float sum = 0.0;
+  for (int e = 0; e < 8; ++e) {
+    int i = x * 2 + (e & 1), j = y * 2 + ((e >> 1) & 1), m = z * 2 + (e >> 2), k = int(l[3]) + (m * int(l[1]) + j) * int(l[0]) + i;
+    vec2 n = about(i, j, m);
+    sum += r[k] - l[9] * (n.x - n.y * q[k]);
+  }
+  r[int(l[7]) + id] = sum / 8.0;
+  q[int(l[7]) + id] = 0.0;
+}
+void refine(int id) {
+  int nx = int(l[0]), ny = int(l[1]), x = id % nx, y = id / nx % ny, z = id / (nx * ny), k = int(l[3]) + id;
+  if (w[k * 4 + 3] <= 0.0) return;
+  int cx = int(l[4]), cy = int(l[5]), cz = int(l[6]);
+  float sum = 0.0;
+  for (int e = 0; e < 8; ++e) {
+    int i = x / 2 + (e & 1) * ((x & 1) * 2 - 1), j = y / 2 + ((e >> 1) & 1) * ((y & 1) * 2 - 1), m = z / 2 + (e >> 2) * ((z & 1) * 2 - 1);
+    if (i < 0 || j < 0 || m < 0 || i >= cx || j >= cy || m >= cz) continue;
+    float part = ((e & 1) != 0 ? 0.25 : 0.75) * ((e & 2) != 0 ? 0.25 : 0.75) * ((e & 4) != 0 ? 0.25 : 0.75);
+    sum += part * q[int(l[7]) + (m * cy + j) * cx + i];
+  }
+  q[k] += sum;
+}
+void press(int id) {
+  int nx = int(p[0]), ny = int(p[1]), x = id % nx, y = id / nx % ny, z = id / (nx * ny);
+  for (int i = 0; i < 3; ++i) {
+    int at = i == 0 ? x : i == 1 ? y : z;
+    if (w[id * 4 + i] > 0.0) a[id * 8 + i] -= q[id] - (at > 0 ? q[id - beside(i)] : 0.0);
+    else a[id * 8 + i] = 0.0;
+  }
+}
+// flow.inl ends
+
+void main() {
+  int id = int(gl_WorkGroupID.y * gl_NumWorkGroups.x * 64u + gl_GlobalInvocationID.x);
+#ifdef PASS_RUN_ADVECT
+  if (id < int(p[0] * p[1] * p[2])) advect(id);
+#endif
+#ifdef PASS_RUN_TURNING
+  if (id < int(p[0] * p[1] * p[2])) turning(id);
+#endif
+#ifdef PASS_RUN_KEEPING
+  if (id < int(p[0] * p[1] * p[2])) keeping(id);
+#endif
+#ifdef PASS_RUN_BURNING
+  if (id < int(p[0] * p[1] * p[2])) burning(id);
+#endif
+#ifdef PASS_RUN_LEAVING
+  if (id < int(p[0] * p[1] * p[2])) leaving(id);
+#endif
+#ifdef PASS_RUN_RELAX
+  if (id < int(l[0] * l[1] * l[2])) relax(id);
+#endif
+#ifdef PASS_RUN_COARSEN
+  if (id < int(l[4] * l[5] * l[6])) coarsen(id);
+#endif
+#ifdef PASS_RUN_REFINE
+  if (id < int(l[0] * l[1] * l[2])) refine(id);
+#endif
+#ifdef PASS_RUN_PRESS
+  if (id < int(p[0] * p[1] * p[2])) press(id);
+#endif
+}

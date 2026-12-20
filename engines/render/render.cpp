@@ -13,7 +13,8 @@
 
 #include "around.hpp"
 #include "clouds.hpp"
-#include "shading.hpp"
+#include "smoke.hpp"
+#include "tessera/kernel/shading.hpp"
 #include "tessera/body/body.hpp"
 #include "tessera/plant/plant.hpp"
 #include "tessera/kernel.hpp"
@@ -23,10 +24,11 @@ namespace {
 
 using render::Around;
 using render::Clouds;
+using render::Smoke;
 
 // The laws of surface.inl for the CPU.
 namespace laws {
-using namespace render::shared;
+using namespace shared;
 #define constant const
 #define device
 #define SURFACE_LAWS(...) __VA_ARGS__
@@ -318,6 +320,7 @@ class Render : public Engine {
  private:
   Scene extra_;
   Clouds clouds_;
+  Smoke smoke_;
   ShowerField showers_;
 
   struct Frame {
@@ -659,6 +662,58 @@ class Render : public Engine {
     }
   }
 
+  // Visits every sample that a triangle in view covers: visit(sample, depth,
+  // weights of the first two corners, triangle). What lies behind the eye is
+  // cut off first.
+  template <class Visit>
+  static void raster(const Triangles& all, const M4& m, int w, int h, Visit&& visit) {
+    constexpr double kNear = 1e-3;
+    struct Corner {
+      double c[4], q[3];
+    };
+    for (size_t t = 0; t + kTriangle <= all.seen; t += kTriangle) {
+      Corner in[3], cut[4];
+      int kept = 0;
+      for (size_t v = 0; v < 3; ++v) {
+        const float* p = &all.data[t + v * kVertex];
+        for (size_t i = 0; i < 4; ++i) in[v].c[i] = m[i] * p[0] + m[4 + i] * p[1] + m[8 + i] * p[2] + m[12 + i];
+        for (size_t i = 0; i < 3; ++i) in[v].q[i] = i == v;
+      }
+      for (size_t v = 0; v < 3; ++v) {
+        const Corner &a = in[v], &b = in[(v + 1) % 3];
+        if (a.c[3] > kNear) cut[kept++] = a;
+        if ((a.c[3] > kNear) != (b.c[3] > kNear)) {
+          const double k = (kNear - a.c[3]) / (b.c[3] - a.c[3]);
+          Corner& o = cut[kept++];
+          for (int i = 0; i < 4; ++i) o.c[i] = a.c[i] + k * (b.c[i] - a.c[i]);
+          for (int i = 0; i < 3; ++i) o.q[i] = a.q[i] + k * (b.q[i] - a.q[i]);
+        }
+      }
+      for (int part = 1; part + 1 < kept; ++part) {
+        const Corner* c[3] = {&cut[0], &cut[part], &cut[part + 1]};
+        double sx[3], sy[3], sz[3], iw[3];
+        for (int v = 0; v < 3; ++v) iw[v] = 1 / c[v]->c[3], sx[v] = (c[v]->c[0] * iw[v] * .5 + .5) * w, sy[v] = (1 - (c[v]->c[1] * iw[v] * .5 + .5)) * h, sz[v] = c[v]->c[2] * iw[v];
+        const double area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]);
+        if (std::fabs(area) < 1e-12) continue;
+        const int x0 = int(std::floor(clamp(std::min({sx[0], sx[1], sx[2]}), 0, w))), x1 = int(std::ceil(clamp(std::max({sx[0], sx[1], sx[2]}), -1, w - 1)));
+        const int y0 = int(std::floor(clamp(std::min({sy[0], sy[1], sy[2]}), 0, h))), y1 = int(std::ceil(clamp(std::max({sy[0], sy[1], sy[2]}), -1, h - 1)));
+        for (int y = y0; y <= y1; ++y)
+          for (int x = x0; x <= x1; ++x) {
+            const double px = x + .5, py = y + .5;
+            const double w0 = ((sx[1] - px) * (sy[2] - py) - (sx[2] - px) * (sy[1] - py)) / area, w1 = ((sx[2] - px) * (sy[0] - py) - (sx[0] - px) * (sy[2] - py)) / area, w2 = 1 - w0 - w1;
+            if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+            const double z = w0 * sz[0] + w1 * sz[1] + w2 * sz[2];
+            if (z < -1) continue;
+            const double k[3] = {w0 * iw[0], w1 * iw[1], w2 * iw[2]}, all_k = k[0] + k[1] + k[2];
+            double q[2] = {0, 0};
+            for (int v = 0; v < 3; ++v)
+              for (int i = 0; i < 2; ++i) q[i] += k[v] / all_k * c[v]->q[i];
+            visit(size_t(y) * size_t(w) + size_t(x), z, q[0], q[1], t);
+          }
+      }
+    }
+  }
+
   static void cpu(const Frame& fr, const Triangles& all, int ss, std::vector<float>& rgba) {
     const std::vector<float>& tris = all.data;
     std::vector<float> shadow, open;
@@ -671,38 +726,9 @@ class Render : public Engine {
       uint32_t tri = ~0u;
     };
     std::vector<Hit> hits(size_t(W) * H);
-    const M4& m = fr.vp;
-    for (size_t t = 0; t + kTriangle <= all.seen; t += kTriangle) {
-      double sx[3], sy[3], sz[3], iw[3];
-      bool skip = false;
-      for (int v = 0; v < 3; ++v) {
-        const float* p = &tris[t + v * kVertex];
-        double cx = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12], cy = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
-        double cz = m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14], cw = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
-        if (cw <= 1e-4) { skip = true; break; }
-        iw[v] = 1 / cw;
-        sx[v] = (cx * iw[v] * .5 + .5) * W, sy[v] = (1 - (cy * iw[v] * .5 + .5)) * H, sz[v] = cz * iw[v];
-      }
-      if (skip) continue;
-      double area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]);
-      if (std::fabs(area) < 1e-12) continue;
-      int x0 = std::max(0, int(std::floor(std::min({sx[0], sx[1], sx[2]})))), x1 = std::min(W - 1, int(std::ceil(std::max({sx[0], sx[1], sx[2]}))));
-      int y0 = std::max(0, int(std::floor(std::min({sy[0], sy[1], sy[2]})))), y1 = std::min(H - 1, int(std::ceil(std::max({sy[0], sy[1], sy[2]}))));
-      if (x0 > x1 || y0 > y1) continue;
-      for (int y = y0; y <= y1; ++y)
-        for (int x = x0; x <= x1; ++x) {
-          double px = x + .5, py = y + .5;
-          double w0 = ((sx[1] - px) * (sy[2] - py) - (sx[2] - px) * (sy[1] - py)) / area;
-          double w1 = ((sx[2] - px) * (sy[0] - py) - (sx[0] - px) * (sy[2] - py)) / area;
-          double w2 = 1 - w0 - w1;
-          if (w0 < 0 || w1 < 0 || w2 < 0) continue;
-          double z = w0 * sz[0] + w1 * sz[1] + w2 * sz[2];
-          Hit& hit = hits[size_t(y) * W + x];
-          if (z < -1 || z >= hit.depth) continue;
-          double q0 = w0 * iw[0], q1 = w1 * iw[1], qs = q0 + q1 + w2 * iw[2];
-          hit = {float(z), float(q0 / qs), float(q1 / qs), uint32_t(t / kTriangle)};
-        }
-    }
+    raster(all, fr.vp, W, H, [&](size_t at, double z, double q0, double q1, size_t t) {
+      if (z < hits[at].depth) hits[at] = {float(z), float(q0), float(q1), uint32_t(t / kTriangle)};
+    });
     rgba.assign(size_t(fr.w) * fr.h * 4, 0.f);
     for (int y = 0; y < H; ++y)
       for (int x = 0; x < W; ++x) {
@@ -981,6 +1007,7 @@ class Render : public Engine {
     Mesh m;
     m.name = "render.lamps", m.double_sided = true, m.casts_shadow = false, m.glows = true;
     for (const Lamp& l : scene.lamps) {
+      if (l.half_w <= 0) continue;  // only casts light
       double to[3], far = 0;
       for (int i = 0; i < 3; ++i) to[i] = L.eye[i] - l.at[i], far += to[i] * to[i];
       far = std::max(1e-3, std::sqrt(far));
@@ -1165,6 +1192,19 @@ class Render : public Engine {
       }
   }
 
+  // Metres along `look` to the first triangle in each pixel.
+  static std::vector<float> distances(const Triangles& all, const M4& m, const double eye[3], const double look[3], int w, int h) {
+    std::vector<float> far(size_t(w) * h, 1e9f);
+    raster(all, m, w, h, [&](size_t at, double, double q0, double q1, size_t t) {
+      const double q[3] = {q0, q1, 1 - q0 - q1};
+      double d = 0;
+      for (size_t v = 0; v < 3; ++v)
+        for (size_t i = 0; i < 3; ++i) d += q[v] * (all.data[t + v * kVertex + i] - eye[i]) * look[i];
+      far[at] = std::min(far[at], float(d));
+    });
+    return far;
+  }
+
   Json image(Context& ctx, const Json& a) {
     ctx.ensure_size();
     const int n = ctx.n;
@@ -1326,18 +1366,62 @@ class Render : public Engine {
     if (lightning && !ortho_view) halo(*flash, eye, look, side, rise, fr.w, fr.h, rgba, behind);
     if (!ortho_view) mist_over(fr.around, L, look, side, rise, fr.w, fr.h, rgba, behind);
     // Composited with premultiplied coverage.
-    std::vector<uint8_t> px(size_t(fr.w) * fr.h * 3);
-    for (size_t k = 0; k < px.size() / 3; ++k) {
+    std::vector<float>& shown = behind;
+    for (size_t k = 0; k < shown.size() / 3; ++k) {
       const float* c = &rgba[k * 4];
       for (int i = 0; i < 3; ++i) {
         const double bg = c[3] < 1 ? std::pow(clamp(behind[k * 3 + i], 0, 1), 1 / 2.2) : 0;
-        px[k * 3 + i] = uint8_t(std::lround(clamp(c[i] + bg * (1 - c[3]), 0, 1) * 255));
+        shown[k * 3 + i] = float(clamp(c[i] + bg * (1 - c[3]), 0, 1));
       }
     }
+    size_t smoke_rays = 0;
+    bool smoke_gpu = false;
+    if (!scene.volumes.empty()) {
+      // Laid over the rest in linear light.
+      for (float& v : shown) v = std::pow(v, 2.2f);
+      Smoke::Lit lit;
+      double day = 1;
+      if (weather.is_object() && weather.get("sun").size() == 3) day = daylight_at(weather.get("sun")[1].number()).day;
+      for (int i = 0; i < 3; ++i) lit.sun[i] = L.sun[i], lit.sun_color[i] = L.sun_color[i], lit.sky[i] = L.sky[i], lit.ground[i] = L.ground[i];
+      lit.day = day;
+      double wide[3], high[3];  // parallel views reach the rims of the land instead
+      for (int i = 0; i < 3; ++i) {
+        wide[i] = ortho_view ? view[i * 4] * n / 2.0 * std::max(1.0, aspect) : side[i];
+        high[i] = ortho_view ? view[i * 4 + 1] * n / 2.0 * std::max(1.0, 1 / aspect) : rise[i];
+      }
+      const Smoke::View from{eye, look, wide, high, ortho_view, fr.w, fr.h};
+      auto air = [&](const float p[3]) {
+        Smoke::Veil v;
+        double far = 0, along = 0;
+        for (int i = 0; i < 3; ++i) far += (p[i] - eye[i]) * (p[i] - eye[i]), along += (p[i] - eye[i]) * L.sun[i];
+        far = std::sqrt(far);
+        L.air(along / std::max(far, 1e-6), v.color);
+        const double d = far * L.density;
+        for (int i = 0; i < 3; ++i) v.share[i] = float(1 - std::exp(-d * d * (1 + (kVeil[i] - 1) * L.clear)));
+        return v;
+      };
+      auto see = [&] { return distances(tris, fr.vp, eye, look, fr.w, fr.h); };
+      smoke_gpu = device == "gpu";
+      const std::vector<float> before = smoke_gpu ? shown : std::vector<float>();
+      if (smoke_gpu) {
+        try {
+          smoke_rays = smoke_.over(scene.volumes, from, lit, air, see, shown, true);
+        } catch (const std::exception& e) {
+          if (ctx.gpu_required) throw Error(std::string("smoke gpu failed: ") + e.what());
+          ctx.notes.push_back(std::string("smoke gpu unavailable: ") + e.what());
+          shown = before, smoke_gpu = false;
+        }
+      }
+      if (!smoke_gpu) smoke_rays = smoke_.over(scene.volumes, from, lit, air, see, shown, false);
+      for (float& v : shown) v = std::pow(std::clamp(v, 0.f, 1.f), 1 / 2.2f);
+    }
+    std::vector<uint8_t> px(shown.size());
+    for (size_t k = 0; k < px.size(); ++k) px[k] = uint8_t(std::lround(clamp(shown[k], 0, 1) * 255));
     auto png = io::png(fr.w, fr.h, 3, 8, px);
     Json r = Json::object();
     r["width"] = fr.w, r["height"] = fr.h, r["device"] = device, r["triangles"] = tris.seen / kTriangle, r["cloud_rays"] = double(rays);
     if (rays) r["cloud_device"] = cloud_gpu ? "gpu" : "cpu";
+    if (smoke_rays) r["smoke_rays"] = double(smoke_rays), r["smoke_device"] = smoke_gpu ? "gpu" : "cpu";
     if (a.has("path")) {
       std::string path = a.text("path", "");
       std::ofstream f(path, std::ios::binary);

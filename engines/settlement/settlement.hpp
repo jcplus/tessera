@@ -298,6 +298,8 @@ struct Pane {
   bool shop;
 };
 std::vector<Pane> panes(const Site& b);
+// The mouth of the chimney over the middle of the house; false without one.
+bool flue(const Site& b, P3& mouth);
 
 // lights.cpp
 // Lit windows and street lamps at the time of weather.state.

@@ -10,6 +10,7 @@
 // from roofs and melting snow), weather.wet (0..1, how wet the surface is) and
 // weather.wind (m/s along x and z). Showers fall in shafts that cross the map
 // with the clouds; their mean over the region is what the forecast tells.
+#include <algorithm>
 #include <cmath>
 #include <map>
 

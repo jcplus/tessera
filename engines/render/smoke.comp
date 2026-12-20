@@ -1,0 +1,112 @@
+#version 450
+// The march through smoke and flames, for Vulkan.
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer Params { float k[]; };
+layout(std430,binding=1) readonly buffer Cells { float v[]; };
+layout(std430,binding=2) readonly buffer Rays { float s[]; };
+layout(std430,binding=3) writeonly buffer Seen { vec4 seen[]; };
+
+// smoke.inl begins
+float grain(int x, int y, int z) {
+  uint h = uint(x) * 73856093u ^ uint(y) * 19349663u ^ uint(z) * 83492791u;
+  h = (h ^ (h >> 13)) * 1540483477u;
+  h = (h ^ (h >> 15)) * 668265263u;
+  return float((h ^ (h >> 16)) & 65535u) / 65535.0;
+}
+// Three smooth random numbers, -1 to 1.
+vec3 stirred(vec3 at) {
+  float fx = floor(at.x), fy = floor(at.y), fz = floor(at.z), u = at.x - fx, o = at.y - fy, t = at.z - fz;
+  vec3 sum = vec3(0.0, 0.0, 0.0);
+  u = u * u * (3.0 - 2.0 * u);
+  o = o * o * (3.0 - 2.0 * o);
+  t = t * t * (3.0 - 2.0 * t);
+  for (int e = 0; e < 8; ++e) {
+    int x = int(fx) + (e & 1), y = int(fy) + ((e >> 1) & 1), z = int(fz) + (e >> 2);
+    float part = ((e & 1) != 0 ? u : 1.0 - u) * ((e & 2) != 0 ? o : 1.0 - o) * ((e & 4) != 0 ? t : 1.0 - t);
+    sum = sum + vec3(grain(x, y, z), grain(x + 57, y, z), grain(x, y, z + 91)) * part;
+  }
+  return vec3(sum.x * 2.0 - 1.0, sum.y * 2.0 - 1.0, sum.z * 2.0 - 1.0);
+}
+
+vec4 seen_through(int id) {
+  float a = (s[id * 3] + 0.5) / k[11] * 2.0 - 1.0, b = 1.0 - (s[id * 3 + 1] + 0.5) / k[15] * 2.0;
+  vec3 eye = vec3(k[0], k[1], k[2]), way = vec3(k[4], k[5], k[6]);
+  vec3 off = vec3(k[8], k[9], k[10]) * a + vec3(k[12], k[13], k[14]) * b;
+  if (k[7] > 0.5) eye = eye + off;
+  else way = way + off;
+  // In cells from the least corner; t counts metres along the middle view.
+  vec3 from = (eye - vec3(k[16], k[17], k[18])) * (1.0 / k[19]), go = way * (1.0 / k[19]);
+  float begin = 0.0, end = s[id * 3 + 2];
+  for (int i = 0; i < 3; ++i) {
+    float o = i == 0 ? from.x : i == 1 ? from.y : from.z, g = i == 0 ? go.x : i == 1 ? go.y : go.z, high = k[20 + i];
+    if (abs(g) < 1e-7) {
+      if (o < 0.0 || o > high) return vec4(0.0, 0.0, 0.0, 0.0);
+      continue;
+    }
+    float p = (0.0 - o) / g, q = (high - o) / g;
+    begin = max(begin, min(p, q));
+    end = min(end, max(p, q));
+  }
+  if (end <= begin) return vec4(0.0, 0.0, 0.0, 0.0);
+  float pace = sqrt(dot(go, go)), stretch = sqrt(dot(way, way));
+  int steps = min(int((end - begin) * pace * 2.0) + 1, 400);
+  float step = (end - begin) / float(steps), metres = step * stretch;
+  // How light turns in smoke: mostly on, a little back.
+  float along = (way.x * k[24] + way.y * k[25] + way.z * k[26]) / stretch, g2 = 1.16 - 0.8 * along;
+  float turned = min(0.7 * 0.84 / (g2 * sqrt(g2)) + 0.3, 1.1);
+  int nx = int(k[20]), ny = int(k[21]);
+  float left = 1.0;
+  vec3 smoke = vec3(0.0, 0.0, 0.0), glow = vec3(0.0, 0.0, 0.0);
+  for (int n = 0; n < steps && left > 0.004; ++n) {
+    vec3 at = from + go * (begin + (float(n) + 0.5) * step);
+    // Curls finer than the cells, carried up with the gas.
+    vec3 curl = stirred(vec3(at.x * 0.9, at.y * 0.55 - k[52] / k[19] * 0.55, at.z * 0.9));
+    float fade = min(1.0, min(min(min(at.x, k[20] - at.x), min(at.z, k[22] - at.z)), k[21] - at.y) / 5.0);
+    at = at + curl * 0.62;
+    float gx = clamp(at.x - 0.5, 0.0, k[20] - 1.001), gy = clamp(at.y - 0.5, 0.0, k[21] - 1.001), gz = clamp(at.z - 0.5, 0.0, k[22] - 1.001);
+    int x = int(gx), y = int(gy), z = int(gz);
+    float u = gx - float(x), o = gy - float(y), t = gz - float(z);
+    float dense = 0.0, sun = 0.0, sky = 0.0, soot = 0.0, red = 0.0, green = 0.0, blue = 0.0, fire = 0.0;
+    for (int e = 0; e < 8; ++e) {
+      int c = (((z + (e >> 2)) * ny + y + ((e >> 1) & 1)) * nx + x + (e & 1)) * 8;
+      float part = ((e & 1) != 0 ? u : 1.0 - u) * ((e & 2) != 0 ? o : 1.0 - o) * ((e & 4) != 0 ? t : 1.0 - t);
+      dense += part * v[c];
+      sun += part * v[c + 1];
+      sky += part * v[c + 2];
+      soot += part * v[c + 3];
+      red += part * v[c + 4];
+      green += part * v[c + 5];
+      blue += part * v[c + 6];
+      fire += part * v[c + 7];
+    }
+    dense = dense * max(0.0, 1.0 + 0.45 * curl.y) * fade;
+    if (soot > 0.0) {
+      // Flames are sheets that part and close, drawn out upwards.
+      vec3 lick = stirred(vec3(at.x * 0.62 + 31.0, at.y * 0.26 - k[52] / k[19] * 0.3, at.z * 0.62));
+      float torn = soot / (soot + k[53]) * 1.5 + lick.x * 0.75 + curl.x * 0.3 - 0.5;
+      torn = clamp(torn * 1.7, 0.0, 1.5);
+      soot = soot * torn;
+      red = red * torn;
+      green = green * torn;
+      blue = blue * torn;
+    }
+    float all = dense + soot;
+    if (all < 1e-5) continue;
+    float kept = exp(-all * metres), part = left * (1.0 - kept) / all;
+    vec3 lit = vec3(k[28], k[29], k[30]) * (sun * turned) + vec3(k[32], k[33], k[34]) * sky + vec3(k[36], k[37], k[38]) + vec3(k[40], k[41], k[42]) * fire;
+    smoke = smoke + lit * (part * dense * k[23]);
+    glow = glow + vec3(red, green, blue) * (part * fade);
+    left = left * kept;
+  }
+  float hides = 1.0 - left;
+  // Light too strong to show goes pale.
+  glow = vec3(1.0 - exp(-glow.x), 1.0 - exp(-glow.y), 1.0 - exp(-glow.z));
+  return vec4((smoke.x + glow.x) * (1.0 - k[48]) + k[44] * k[48] * hides, (smoke.y + glow.y) * (1.0 - k[49]) + k[45] * k[49] * hides,
+                (smoke.z + glow.z) * (1.0 - k[50]) + k[46] * k[50] * hides, hides);
+}
+// smoke.inl ends
+
+void main() {
+  int id = int(gl_WorkGroupID.y * gl_NumWorkGroups.x * 64u + gl_GlobalInvocationID.x);
+  if (id < int(k[54])) seen[id] = seen_through(id);
+}

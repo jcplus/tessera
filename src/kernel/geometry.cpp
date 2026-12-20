@@ -31,6 +31,7 @@ void Mesh::compute_normals() {
 Mesh lamp_mesh(const std::vector<Lamp>& lamps) {
   MeshBuilder b;
   for (const Lamp& l : lamps) {
+    if (l.half_w <= 0) continue;
     const double c[3] = {l.color[0], l.color[1], l.color[2]};
     const float* f = l.face;
     const uint32_t i = uint32_t(b.m.positions.size() / 3);

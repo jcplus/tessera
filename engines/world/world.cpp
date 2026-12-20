@@ -16,7 +16,7 @@ namespace tessera {
 namespace {
 
 // Dependency order: producers before consumers.
-const char* kOrder[] = {"planet", "terrain", "weather", "hydro", "sand", "stone", "flora", "settlement", "navigation", "fauna", "people", "physics", "render"};
+const char* kOrder[] = {"planet", "terrain", "weather", "hydro", "sand", "stone", "flora", "settlement", "fire", "navigation", "fauna", "people", "physics", "render"};
 
 class World : public Engine {
  public:
@@ -215,6 +215,8 @@ class World : public Engine {
     }
     for (auto& [name, list] : scene.instances)
       for (auto& in : list) in.y -= float(drop(in.x, in.z));
+    for (Lamp& l : scene.lamps) l.at[1] -= float(drop(l.at[0], l.at[2]));
+    for (Volume& v : scene.volumes) v.at[1] -= float(drop(v.at[0] + v.n[0] * v.cell / 2, v.at[2] + v.n[2] * v.cell / 2));
   }
 
   bool tick_all(Context& ctx, double dt) {

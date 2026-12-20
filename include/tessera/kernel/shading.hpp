@@ -1,13 +1,14 @@
-// The few names of the shading language the march is written in.
+// The few names of the shading language in which the laws shared by CPU and GPU
+// are written (the .inl files of render and fire).
 #pragma once
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 
-namespace tessera::render::shared {
+namespace tessera::shared {
 using uint = uint32_t;
-using std::abs, std::atan2, std::cos, std::exp, std::floor, std::max, std::min, std::pow, std::sin, std::sqrt;
+using std::abs, std::atan2, std::cos, std::exp, std::floor, std::log, std::max, std::min, std::pow, std::sin, std::sqrt;
 struct float2 {
   float x, y;
   float2(float a, float b) : x(a), y(b) {}
@@ -39,4 +40,4 @@ inline float smoothstep(float a, float b, float v) {
 }
 inline float fract(float v) { return v - std::floor(v); }
 
-}  // namespace tessera::render::shared
+}  // namespace tessera::shared

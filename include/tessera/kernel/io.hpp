@@ -17,6 +17,7 @@ std::vector<uint8_t> png(int w, int h, int channels, int bits, const std::vector
 std::vector<uint8_t> glb(const Scene& scene, const Json& options);
 std::string obj(const Scene& scene, const Json& options);
 std::string base64(const uint8_t* data, size_t size);
+std::vector<float> unbase64(const std::string& text);  // of 32-bit numbers
 // Files collected in memory, then written as a directory or a zip.
 struct Bundle {
   std::vector<std::pair<std::string, std::vector<uint8_t>>> files;

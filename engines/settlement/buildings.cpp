@@ -14,6 +14,36 @@ uint32_t barn_wall(const Style& s) {
   return id == "nordic" ? 0xa63a2c : id == "desert" || id == "mediterranean" ? 0xb9a27f : id == "tropical" ? 0x8b6a45 : 0x8a5a38;
 }
 
+namespace {
+// What the roof of a building is, and how it lies: l metres along the ridge,
+// a across.
+struct Frame {
+  Roof roof;
+  double pitch, l, a;
+  bool along_x;
+};
+Frame frame_of(const Site& b, const Kind& k, const Style& s) {
+  const bool plain = std::string(k.id) == "barn" || std::string(k.id) == "chapel";
+  Frame f;
+  f.roof = k.flat ? kFlat : plain ? kGable : s.roof_kind;
+  f.pitch = s.roof_kind == kFlat ? .45 : s.pitch;
+  f.along_x = f.roof == kHip ? b.w >= b.d : !plain;
+  f.l = f.along_x ? b.w : b.d, f.a = f.along_x ? b.d : b.w;
+  return f;
+}
+}  // namespace
+
+bool flue(const Site& b, P3& mouth) {
+  const Kind* k = is_fort(b.type) ? nullptr : kind_of(b.type);
+  if (!k || !k->home) return false;
+  const Style& s = kStyles[std::max(0, style_index(b.style))];
+  const Frame f = frame_of(b, *k, s);
+  if (f.roof == kFlat) return false;
+  const double l = f.l * .28, a = -f.a * .18, top = plan_of(*k, s, b.w, b.d, b.floors).height + f.pitch * f.a / 2 + .9;
+  mouth = f.along_x ? P3{l, top, a} : P3{a, top, l};
+  return true;
+}
+
 Mesh building(const Site& b, SolidParts* solid) {
   const Kind& k = *kind_of(b.type);
   const Style& s = kStyles[std::max(0, style_index(b.style))];
@@ -78,12 +108,10 @@ Mesh building(const Site& b, SolidParts* solid) {
         }
     }
   }
-  // Roof.
-  Roof roof = k.flat ? kFlat : (barn || chapel) ? kGable : s.roof_kind;
-  double pitch = s.roof_kind == kFlat ? .45 : s.pitch;
-  if (s.roof_kind == kFlat && !barn && !chapel) roof = kFlat;
-  bool along_x = roof == kHip ? w >= d : !(barn || chapel);
-  double L = along_x ? w : d, A = along_x ? d : w;
+  const Frame frame = frame_of(b, k, s);
+  const Roof roof = frame.roof;
+  const double pitch = frame.pitch, L = frame.l, A = frame.a;
+  const bool along_x = frame.along_x;
   auto pt = [&](double l, double y, double a) -> P3 { return along_x ? P3{l, y, a} : P3{a, y, l}; };
   double top = H;
   if (roof == kGable) {
@@ -115,10 +143,9 @@ Mesh building(const Site& b, SolidParts* solid) {
     }
     if (k.flat) kit.box(w * .12, H + .15, -d * .1, w * .3, office ? 2.6 : 1.8, d * .3, 0x9a9a9a, MeshBuilder::kNoBottom);
   }
-  if (roof != kFlat && k.home) {  // chimney
-    P3 c = pt(L * .28, 0, -A * .18);
+  if (P3 mouth; flue(b, mouth)) {  // chimney
     double y0 = top - pitch * A * .18 - .4;
-    kit.box(c[0], y0, c[2], .6, top - y0 + .9, .6, 0x8c6c5c, MeshBuilder::kNoBottom);
+    kit.box(mouth[0], y0, mouth[2], .6, mouth[1] - y0, .6, 0x8c6c5c, MeshBuilder::kNoBottom);
   }
   if (chapel) {  // steeple over the back
     P3 c = pt(-L / 2 + 1.7, 0, 0);

@@ -837,6 +837,169 @@ def gpu_wet_and_misty_match_cpu():
     assert sum(off) / len(off) < 1.5 and sum(v > 24 for v in off) < .02 * len(off), (sum(off) / len(off), max(off), sum(v > 24 for v in off) / len(off))
 
 
+def fire_on_a_plain(device="auto", size=65, wind=None, **fire):
+    w = Tessera(size=size, seed=3, device=device)
+    w.call("channel", name="terrain.height", fill=5)
+    if wind is not None:
+        w.call("weather.set", hour=12, cloud=.2, wind_speed=wind, wind_dir=0)
+    w.call("fire.light", x=(size - 1) / 2, z=(size - 1) / 2, **fire)
+    return w
+
+
+@test
+def flames_stand_as_high_as_measured():
+    # Height of flames over a fire of so many kW and so wide: 0.235 Q^0.4 - 1.02 D.
+    for kw, r in ((20, .15), (60, .17), (60, .25), (2500, .9)):
+        with fire_on_a_plain(kw=kw, radius=r) as w:
+            w.call("fire.simulate", seconds=5)
+            m = w.call("fire.measure", seconds=8)
+            law = .235 * kw ** .4 - 2.04 * r
+            assert .75 * law < m["flame_height"] < 1.3 * law and .88 * kw < m["kw"] < 1.02 * kw, (kw, r, law, m)
+
+
+@test
+def hot_gas_rises_as_measured():
+    # Over the flames speed falls as z^-1/3 and heat as z^-5/3.
+    kw = 60
+    heights = [s * kw ** .4 for s in (.2, .3, .5)]
+    with fire_on_a_plain(kw=kw, radius=.17) as w:
+        w.call("fire.simulate", seconds=6)
+        m = w.call("fire.measure", seconds=10, points=[[32, 5 + h, 32] for h in heights])["points"]
+    for h, p in zip(heights, m):
+        s = h / kw ** .4
+        speed, rise = kw ** .2 * 1.1 * s ** (-1 / 3), 21.6 * s ** (-5 / 3)
+        assert .6 * speed < p["flow"][1] < 1.35 * speed and .5 * rise < p["rise"] < 1.6 * rise, (h, p, speed, rise)
+
+
+@test
+def chimney_smoke_bends_over_in_the_wind():
+    up = (0, .4, .8, 1.6, 2.4, 3.2, 4, 5, 6)
+    for wind in (.8, 2.5):
+        with fire_on_a_plain(size=129, wind=wind, kind="hearth", y=20) as w:
+            w.call("fire.simulate", seconds=12)
+            p = w.call("fire.measure", seconds=10, points=[[72, 20 + y, 64] for y in up])["points"]
+            high = sum(q["smoke"] * y for q, y in zip(p, up)) / sum(q["smoke"] for q in p)
+            law = 1.6 * (9.81 * 6.3 / 353 / math.pi) ** (1 / 3) * 8 ** (2 / 3) / wind
+            assert .6 * law < high < 1.4 * law, (wind, high, law)
+            upwind = w.call("fire.measure", seconds=1, points=[[61.5, 20, 64]])["points"][0]
+            assert upwind["smoke"] < 1e-3
+
+
+@test
+def smoke_goes_round_what_stands_in_the_way():
+    with fire_on_a_plain(size=65, wind=1.5, kind="smoulder") as w:
+        h = [5] * 65 * 65
+        for z in range(22, 43):
+            for x in range(35, 38):
+                h[z * 65 + x] = 9
+        w.call("channel", name="terrain.height", values=h)
+        w.call("fire.reset")
+        w.call("fire.light", kind="smoulder", x=32, z=32)
+        w.call("fire.simulate", seconds=10)
+        inside, over = w.call("fire.measure", seconds=2, points=[[36, 6.5, 32], [36, 9.6, 32]])["points"]
+        assert inside["smoke"] == 0 and max(map(abs, inside["flow"])) < 1e-3 and over["flow"][0] > .5, (inside, over)
+        f = w.call("fire.state")["fires"][0]
+        assert f["leak"] < .05 and f["smoke_in_air"] > .2, f
+
+
+@test
+def fires_go_out_and_leave_clear_air():
+    with fire_on_a_plain(seconds=3) as w:
+        w.call("fire.simulate", seconds=2.5)
+        f = w.call("fire.state")["fires"][0]
+        assert f["burning_kw"] > 20 and f["out"] == -1
+        w.call("fire.simulate", seconds=6)
+        f = w.call("fire.state")["fires"][0]
+        assert f["out"] > 0 and f["burning_kw"] < .5, f
+        w.call("fire.simulate", seconds=32)
+        assert w.call("fire.state")["fires"] == []
+        for bad in (dict(x=1, z=1, kw=0), dict(x=500, z=1), dict(x=1, z=1, kind="sun"), dict(), dict(site=0), dict(mesh=dict(positions=[0, 0, 0], indices=[0, 1, 2]))):
+            try:
+                w.call("fire.light", **bad)
+            except TesseraError:
+                continue
+            raise AssertionError(bad)
+        assert w.call("fire.state")["fires"] == []
+        r = w.call("fire.light", kind="blaze", kw=500, mesh=dict(positions=[20, 5, 20, 24, 5, 20, 20, 8, 20], indices=[0, 1, 2]))
+        f = w.call("fire.state")["fires"][0]
+        assert f["points"] == 240 and abs(f["x"] - 22) < .1 and f["y"] < 5.1 and abs(f["z"] - 20) < 1e-6, (r, f)
+
+
+@test
+def hearths_smoke_from_the_chimneys():
+    with Tessera(size=129, seed=4) as w:
+        w.call("settlement.develop", density="village", seed=3)
+        w.call("weather.set", hour=7, wind_speed=1)
+        flues, sites = (w.call("record", name="settlement." + n)["value"] for n in ("flues", "sites"))
+        assert len(flues) > 5
+        roof = w.channel("settlement.roof")
+        for x, y, z, i in flues:
+            s = sites[int(i)]
+            assert math.hypot(x - s["x"], z - s["z"]) < max(s["w"], s["d"]) / 2 and s["type"] not in ("barn", "chapel")
+        fires = w.call("fire.hearths", share=1, most=3)["fires"]
+        assert len(fires) == 3 and all(f["kind"] == "hearth" and any(abs(f["x"] - a[0]) + abs(f["y"] - a[1]) + abs(f["z"] - a[2]) < 1e-3 for a in flues) for f in fires)
+        w.call("fire.simulate", seconds=2)
+        assert all(f["smoke_in_air"] > .05 for f in w.call("fire.state")["fires"])
+        w.call("fire.hearths", on=False)
+        assert all(f["out"] >= 0 for f in w.call("fire.state")["fires"])
+        # A burning house: flames on its roof.
+        w.call("fire.reset")
+        b = w.call("fire.light", site=0)
+        assert b["kw"] > 1000 and w.call("fire.state")["fires"][0]["points"] == 240
+
+
+@test
+def fires_survive_saving():
+    with fire_on_a_plain(device="cpu", wind=1) as w, Tessera(size=65, device="cpu") as v:
+        w.call("fire.simulate", seconds=1)
+        v.call("load", data=w.call("save"))
+        a, b = (t.call("fire.simulate", seconds=1)["fires"][0] for t in (w, v))
+        assert a["steps"] == b["steps"] and a["cells"] == b["cells"]
+        assert all(abs(a[k] - b[k]) <= 1e-5 * abs(a[k]) for k in ("burning_kw", "smoke_in_air", "heat_in_air", "fastest", "flame_height")), (a, b)
+
+
+@test
+def flames_are_seen_and_hidden_by_walls():
+    with fire_on_a_plain(device="cpu", wind=1) as w:
+        w.call("weather.set", hour=22)
+        view = dict(target=[32, 5.5, 32], distance=4, pitch=12, yaw=0, fog=0)
+        before = sky_shot(w, **view)[0]
+        w.call("fire.simulate", seconds=4)
+        after, r = sky_shot(w, **view)
+        assert r["smoke_rays"] > 100
+        hot = [p for row in after for p in row if p[0] > 200 and p[0] > 1.6 * p[2]]
+        assert len(hot) > 20, len(hot)
+        ground = lambda rows: sum(rows[-6][x][0] for x in range(60, 100))  # noqa: E731
+        assert ground(after) > 1.2 * ground(before), (ground(after), ground(before))
+        # A wall before it hides all of it.
+        wall = [26, 3, 33.5, 38, 3, 33.5, 38, 30, 33.5, 26, 30, 33.5]
+        shade = dict(meshes=[dict(name="wall", positions=wall, indices=[0, 1, 2, 0, 2, 3])])
+        w.call("render.submit", **shade)
+        masked = sky_shot(w, **dict(view, pitch=2))[0]
+        assert not [p for row in masked for p in row if p[0] > 1.6 * p[2] + 30]
+
+
+@test
+def gpu_fire_matches_cpu():
+    with Tessera(size=33, device="auto") as probe:
+        if probe.call("devices")["in_use"] != "gpu":
+            return
+    seen, air = [], []
+    for device in ("cpu", "gpu"):
+        with fire_on_a_plain(device=device, wind=1) as w:
+            w.call("fire.simulate", seconds=1.5)
+            f = w.call("fire.state")["fires"][0]
+            assert f["device"] == device, f
+            air.append(f)
+            rows, r = sky_shot(w, target=[32, 5.6, 32], distance=5, pitch=10, fog=0)
+            assert r["smoke_device"] == device, r
+            seen.append([c for row in rows for p in row for c in p])
+    for k in ("burning_kw", "smoke_in_air", "heat_in_air", "fastest"):
+        assert abs(air[0][k] - air[1][k]) < .02 * air[0][k], (k, air)
+    off = [abs(a - b) for a, b in zip(*seen)]
+    assert sum(off) / len(off) < 3 and sum(v > 24 for v in off) < .03 * len(off), (sum(off) / len(off), sum(v > 24 for v in off) / len(off))
+
+
 @test
 def vulkan_twin_is_up_to_date():
     r = subprocess.run([sys.executable, os.path.join(HERE, "..", "tools", "shader_twin.py"), "--check"], capture_output=True, text=True)

@@ -19,6 +19,7 @@ Licence: Apache License 2.0.
 | `stone` | Loose stones cut along joints and bedding: boulders, blocks, slabs, shards and pebbles in granite, sandstone or limestone. Scree rolls down steep faces and gathers at the foot, streams sort and round what they move, and every stone rests on the ground or on others. Cliffs, outcrops and steep slopes are bare rock with beds, cracks and overhangs, joined to the ground without a seam | `libtessera_stone` |
 | `flora` | Vegetation: 27 species in six archetypes (broadleaf, conifer, palm, shrub, herb, succulent), grown from branch skeletons with ages, seasons and detail levels; layered woodland by climate; scattered by style mix, density, clustering, and slope, altitude and shoreline rules; avenues, thinning, replacing, clearing. `look` changes how any species looks; plants sway with the wind speed | `libtessera_flora` |
 | `settlement` | Roads and buildings: `develop` grows a farmstead, village, town or city from the population density and climate at the planet location (graded road network, the land between the roads cut into plots that all front a road, front doors facing the road with a path to it, levelled road beds and foundations). Facades place windows by floor and keep doors and windows apart; single buildings, added roads, castles | `libtessera_settlement` |
+| `fire` | Flames and smoke as a flow of hot gas: campfires, bonfires, burning houses, chimneys that smoke when homes cook or heat. The wind carries the smoke, land and roofs turn it aside | `libtessera_fire` |
 | `navigation` | Walkable grid, A* path finding, reachability checks | `libtessera_navigation` |
 | `fauna` | Animals: deer, sheep, foxes, flocks of birds, shoals of fish and sea fish. Placed by habitat; they roam in groups, graze, rest at night and flee from people. Sea fish swim in and out from the virtual sea and drift with the current. Looks come from the body archetypes (quadruped, winged, finned) and can be changed with `look`; motion clips follow speed | `libtessera_fauna` |
 | `people` | Residents: they live in settlement buildings, sleep, go to work, gather at the village centre in the evening and go home, walking along A* paths. Each is a biped body (men, women, young and old, build, clothing); `looks` replaces the pool of looks | `libtessera_people` |
@@ -146,7 +147,7 @@ CPU by default. Pass `device` when opening a host:
 - `"auto"`: uses the GPU when available, otherwise the CPU, with a note in `notes`.
 - `"cpu"`: CPU only.
 
-The Metal backend currently covers water simulation and rendering. `tessera devices` shows what was detected.
+The Metal backend currently covers water simulation, fire and rendering. `tessera devices` shows what was detected.
 
 ## Layout
 

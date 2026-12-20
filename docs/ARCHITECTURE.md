@@ -65,9 +65,22 @@ Kernel：Json、Channel、Record、Mesh/Instance/Scene、Skin/Clip、MeshBuilder
 
 **灯光**：引擎把发光的窗格和灯写成中立的 `Scene::lamps`（位置、颜色、朝向、大小、照射距离）。render 把每盏灯画成发光面；小于一个像素时放大到一个像素，并按面积比减暗，所以远处城镇不闪也不消失。有照射距离的灯按 8 米一格列表，每格至多 16 盏，照亮附近的面。导出 glb 与 obj 时，灯成为名为 `lamps` 的网格。
 
+**烟与火**：引擎把烟和火焰写成中立的 `Scene::volumes`（格子、每格消光、燃烧功率、温升）。render 先在 CPU 上算每格受到的阳光、天光和火光，再让每个像素的视线穿过盒子，直到被场景挡住；火焰颜色按黑体温度取。火光用没有面积的 `Scene::lamps` 照亮附近的面。亮度是显示取值，不是光度值。烟不在地面投影，也不导出到 glb 与 obj。
+
 **雨幕**：有阵雨时，render 沿视线累加雨区里的雨强，按雨的消光系数遮住后面的天空。这一步只在 CPU 上按 8 像素一块计算，GPU 与 CPU 设备用的是同一份结果。
 
 **闪电**：`weather.state.flash` 给出通道两端、主干折线、亮度和照到地面的光。render 在闪光亮过太阳时让它代替太阳投影，同时照亮体积云，并在主干周围画散射光晕。通道本身是 weather 产出的网格，`Mesh::glows` 表示颜色就是发出的光；导出 glTF 时用 `KHR_materials_unlit`。
+
+## 火与烟
+
+`engines/fire`：每处火有一个自己的空气盒，格子大小由火的功率决定（约为特征直径的三分之一）。
+
+- **求解**（`flow.inl`）：交错网格；带修正的半拉格朗日平流，燃料燃烧放热，热气按 `g·ΔT/T0` 上升，加涡旋增强与不均匀扰动，最后用多重网格求压力。盒子四周开放，边缘的气流趋近 `weather.state` 的风（对数风廓线、含阵风）。
+- **对照**：火焰高度、羽流中心线的速度与温升、烟囱烟在风中的抬升都有实测规律作测试。火焰区内的速度和温度偏低：格子内取了平均，扰动幅度按中心线数据调定。
+- **阻挡**：地面与 `settlement.roof` 以下为实心，气流绕行。屋顶按 1 米取样，屋檐下也算实心。
+- **火种**：地面、建筑屋顶或任意网格的表面，按面积均匀取点。`fire.hearths` 让 `settlement.flues` 中的烟囱冒烟，按钟点与气温决定哪几家生火。默认世界不自动点火。
+- **取值**：火堆的发烟率按明火木材的实测值；烟囱、阴燃、失火的发烟量按观感选定，未核实。
+- **未做**：火势蔓延、雨水浇灭、盒子之间的相互影响。烟囱的烟不随存档保存，载入后重新生成。
 
 ## 地形与路基
 
@@ -111,6 +124,7 @@ Kernel：Json、Channel、Record、Mesh/Instance/Scene、Skin/Clip、MeshBuilder
 
 - `hydro.simulate` / tick：输运分为 sources、momentum、flow、apply、outlets、boundary 六个计算核。涌浪由 boundary 核逐步施加。测试 `gpu_matches_cpu` 对比水量和湿格数，`gpu_swell_matches_cpu` 逐格对比水深。泡沫与 `sand` 只在 CPU 上计算。
 - `render.image`：Metal 或 Vulkan。测试 `gpu_raster_matches_cpu` 对比解压后的图像与 CPU 输出，`gpu_clouds_match_cpu` 对比云。
+- `fire`：求解的九个计算核与 render 的烟火步进。测试 `gpu_fire_matches_cpu` 对比火的总量与画面。`tools/shader_twin.py` 由同一份 `.inl` 生成 Vulkan 版本；Vulkan 版本尚未编译和运行过。
 
 ## 语言与框架
 
@@ -235,7 +249,7 @@ Kernel：Json、Channel、Record、Mesh/Instance/Scene、Skin/Clip、MeshBuilder
 ## 阶段
 
 1. **已完成**：内核、C ABI、world 与六个分支引擎、Metal GPU（水体、渲染）、九种导出配置、Python/C# 绑定、命令行、外部引擎接口、测试。
-1.5 **v1 已完成**：世界核心引擎补齐为地形、水、建筑、植被、天气、动物、人。world 顺序为 terrain → weather → hydro → sand → stone → flora → settlement → navigation → fauna → people → physics → render。耦合只经由通道与记录：`weather.state` 驱动水体降雨、风浪、渲染光照、动物与居民的作息；`weather.snow` 让地形变白；`people.agents` 让动物逃跑。效果为可用级别，未做精调（动物与人后来改为身体大类，见下文）。
+1.5 **v1 已完成**：世界核心引擎补齐为地形、水、建筑、植被、天气、动物、人。world 顺序为 terrain → weather → hydro → sand → stone → flora → settlement → fire → navigation → fauna → people → physics → render。耦合只经由通道与记录：`weather.state` 驱动水体降雨、风浪、渲染光照、动物与居民的作息；`weather.snow` 让地形变白；`people.agents` 让动物逃跑。效果为可用级别，未做精调（动物与人后来改为身体大类，见下文）。
 1.6 **星球虚拟模式已完成**：`planet` 引擎随 world 自动加载，默认 1:1 地球，地图中心锚定在某个经纬度（可按气候带自动选纬度）。星球不产生网格，只发布 `planet.state`：日月方向、昼长、潮汐与海平面、重力、气候带、弧度。游戏时钟上移到内核（`Context::clock`，宿主操作 `clock`），天文计算上移到内核（`sky_at`），天气只读取它们。水体的地图边界默认开放，水会流出图外；也可设为海、湖、上游入口或墙（`hydro.edge`），海面随潮汐升降，重力来自星球。world 在 present 末尾按星球半径统一弯曲地面与实例。真实模式（星球或星系做成几何）尚未实现，`mode:"real"` 会报错。虚拟海洋：`planet.state.ocean` 给出外海漂流（按纬度带，可覆盖）、涨落潮、海温和鱼群丰度；水体输出 `hydro.sea`（与外海连通的水域）和 `hydro.current`（流速场，外海漂流叠加在海域上）；海鱼（`sea_fish`）只在海域里活动，成群从海边界游入、随洋流漂移、停留一段时间后游出（`fauna.ocean` 控制数量与停留时间）。地形工具与区域填充现在覆盖地图最外圈，海岸和河谷可以挖到边界。
 2. **下一步：核心引擎初步细化**。星球、海洋等辅助系统停在粗糙可用的程度。每个核心引擎做一轮初步细化，可用即转下一个：
    - 地形（已完成初步）：`generate` 预设 plains / hills / mountains / coast 由河流下切生成（见"地形与路基"），液滴侵蚀 `erode` 供细节使用，`paint` 按坡度、水边、雪线自动铺岩石、碎土、沙、雪。

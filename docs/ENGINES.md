@@ -51,6 +51,26 @@ Animals: herds, flocks and schools that graze, wander, rest at night and flee fr
 | `fauna.stats` | Counts by species and state, and the ocean exchange. | — |
 | `fauna.look` | Read or change how a species looks: a body of its archetype (quadruped on land, winged in the air, finned in water). Returns every look and the archetype catalogue. | `kind`: species to change, optional<br>`body`: preset name or {preset\|archetype, params, colors, pattern}<br>`reset`: bool: back to the default look |
 
+## fire
+
+Flames and smoke as a flow of hot gas: campfires, bonfires, burning houses, smouldering heaps and the smoke of chimneys, blown by the wind and turned aside by land and roofs.
+
+- 读取：`terrain.height`, `hydro.depth`, `settlement.roof`, `settlement.flues`, `settlement.sites`, `weather.state`
+- 写入：`fire.fires`, `fire.hearths`
+- 自带 present（渲染数据包）：是
+- GPU：Metal or Vulkan compute, same laws as the CPU
+- kinds：`campfire`, `bonfire`, `blaze`, `smoulder`, `hearth`
+
+| 操作 | 说明 | 参数 |
+| --- | --- | --- |
+| `fire.reset` | Put out every fire and clear its smoke. | — |
+| `fire.light` | Light a fire. It stands on the ground at x, z, covers the roof of a building, or burns evenly over the surface of a mesh. | `kind`: campfire (default) \| bonfire \| blaze \| smoulder \| hearth<br>`x`: metres<br>`z`: metres<br>`y`: default the ground<br>`site`: or the zero-based settlement.sites index of a building to set on fire<br>`mesh`: or {positions[], indices[]} in world metres<br>`kw`: rate of heat, 0.5..50000; default by kind, for a building 250 for each square metre of floor<br>`radius`: metres, 0.05..20, default by kind<br>`smoke`: times the usual smoke of its kind, 0..20, default 1<br>`seconds`: how long it burns, default 0 for ever<br>`detail`: finer cells, 0.5..2, default 1; twice the detail costs about sixteen times as much |
+| `fire.hearths` | Keep fires on the hearths of homes: smoke rises from settlement.flues. Which homes have one follows the hour and the cold, or a fixed share. | `on`: default true<br>`share`: of the homes, 0..1, or auto (default)<br>`most`: fires at a time, 1..64, default 10; each costs as much as a campfire |
+| `fire.out` | Put fires out. Their smoke drifts off within half a minute. | `id`: one fire; default all but the hearths |
+| `fire.simulate` | Let the fires burn for a while. | `seconds`: 0..600, default 8 |
+| `fire.measure` | Let one fire burn and average what instruments in its air would read: flow in m/s, kelvin above the air, g/m3 of smoke; and the fire itself: kW, and the height of its flames. | `id`: default the first fire<br>`points`: [[x,y,z],...]<br>`seconds`: 0..120, default 5 |
+| `fire.state` | Every fire as it is now. | — |
+
 ## flora
 
 Vegetation placement by species mix, density, clustering and site rules.
@@ -210,7 +230,7 @@ Loose sand on the ground: slopes that slide to rest, damp sand that stands and d
 Roads and buildings: whole places laid out by the planet's population and climate, single buildings, castles.
 
 - 读取：`terrain.height`, `terrain.cover`, `hydro.depth`, `flora.instances`, `stone.instances`, `planet.state`, `weather.wet (display only)`, `weather.state (display only)`
-- 写入：`settlement.sites`, `settlement.roads`, `settlement.lots`, `settlement.edge`, `settlement.spill`, `settlement.roof`, `terrain.height (level roads and platforms)`, `flora.instances`, `stone.instances`
+- 写入：`settlement.sites`, `settlement.roads`, `settlement.lots`, `settlement.edge`, `settlement.spill`, `settlement.roof`, `settlement.flues`, `terrain.height (level roads and platforms)`, `flora.instances`, `stone.instances`
 - 自带 present（渲染数据包）：是
 - styles：`alpine`, `nordic`, `temperate`, `mediterranean`, `desert`, `tropical`, `brick`, `concrete`, `glass`
 - types：`house`, `farmhouse`, `barn`, `terrace`, `shop`, `inn`, `chapel`, `apartment`, `office`, `gate`, `keep`, `tower`, `wall`, `well`

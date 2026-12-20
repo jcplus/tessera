@@ -44,6 +44,29 @@ std::string base64(const uint8_t* d, size_t n) {
   return out;
 }
 
+std::vector<float> unbase64(const std::string& s) {
+  static int8_t table[256];
+  static bool init = false;
+  if (!init) {
+    std::memset(table, -1, sizeof table);
+    const char* a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (int i = 0; i < 64; ++i) table[uint8_t(a[i])] = int8_t(i);
+    init = true;
+  }
+  std::vector<uint8_t> bytes;
+  uint32_t acc = 0;
+  int bits = 0;
+  for (unsigned char c : s) {
+    if (table[c] < 0) continue;
+    acc = acc << 6 | uint32_t(table[c]);
+    bits += 6;
+    if (bits >= 8) bits -= 8, bytes.push_back(uint8_t(acc >> bits));
+  }
+  std::vector<float> out(bytes.size() / 4);
+  std::memcpy(out.data(), bytes.data(), out.size() * 4);
+  return out;
+}
+
 
 // ---------------------------------------------------------------- png
 // Wrap raw DEFLATE in a zlib stream, using stored blocks for incompressible rows.

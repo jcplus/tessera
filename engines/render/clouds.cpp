@@ -1,6 +1,6 @@
 // Cloud voxels: their shape, their light, the march and the shade they cast.
 #include "clouds.hpp"
-#include "shading.hpp"
+#include "tessera/kernel/shading.hpp"
 
 #include <algorithm>
 #include <array>

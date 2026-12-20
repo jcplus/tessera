@@ -18,7 +18,7 @@ endif()
 include(cmake/Backends.cmake)
 
 # Every builtin engine: one directory each under engines/.
-set(TESSERA_ENGINES world planet terrain weather hydro sand stone flora settlement navigation fauna people physics render)
+set(TESSERA_ENGINES world planet terrain weather hydro sand stone flora settlement fire navigation fauna people physics render)
 
 # Kernel: protocol, JSON, host, C ABI, file formats, device layer, bodies.
 file(GLOB KERNEL_SOURCES CONFIGURE_DEPENDS src/kernel/*.cpp src/kernel/io/*.cpp src/body/*.cpp src/plant/*.cpp src/rock/*.cpp)
@@ -33,7 +33,7 @@ if(TESSERA_VULKAN)
   set(spirv "${CMAKE_CURRENT_BINARY_DIR}/pipelines.inc")
   add_custom_command(OUTPUT "${spirv}"
     COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spirv.py" "${TESSERA_GLSLC}" "${spirv}"
-    DEPENDS tools/embed_spirv.py src/kernel/vulkan/probe.comp engines/hydro/transport.comp engines/render/raster.comp engines/render/clouds.comp
+    DEPENDS tools/embed_spirv.py src/kernel/vulkan/probe.comp engines/hydro/transport.comp engines/render/raster.comp engines/render/clouds.comp engines/fire/flow.comp engines/render/smoke.comp
     VERBATIM)
   list(APPEND KERNEL_SOURCES src/kernel/vulkan/backend.cpp "${spirv}")
 elseif(APPLE AND TESSERA_GPU)
@@ -65,6 +65,10 @@ if(TESSERA_VULKAN)
   target_link_libraries(tessera_kernel PRIVATE Vulkan::Vulkan)
 endif()
 
+if(NOT EMSCRIPTEN)
+  find_package(Threads REQUIRED)
+  set(TESSERA_THREADS Threads::Threads)
+endif()
 function(tessera_link target)
   target_include_directories(${target} PUBLIC include)
   if(TESSERA_VULKAN)
@@ -72,7 +76,7 @@ function(tessera_link target)
   elseif(APPLE AND TESSERA_GPU)
     target_link_libraries(${target} PRIVATE "-framework Metal" "-framework Foundation")
   endif()
-  target_link_libraries(${target} PRIVATE ${CMAKE_DL_LIBS})
+  target_link_libraries(${target} PRIVATE ${CMAKE_DL_LIBS} ${TESSERA_THREADS})
   # Object libraries are linked directly, so forward the matching static dependencies.
   if(TESSERA_WITH_JOLT AND target MATCHES "^tessera(_physics|_cli|_web|_godot)?$")
     target_link_libraries(${target} PRIVATE Jolt)

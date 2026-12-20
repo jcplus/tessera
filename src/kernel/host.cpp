@@ -12,29 +12,6 @@ namespace tessera {
 static std::string b64(const std::vector<float>& v) {
   return io::base64(reinterpret_cast<const uint8_t*>(v.data()), v.size() * 4);
 }
-static std::vector<float> unb64(const std::string& s) {
-  static int8_t table[256];
-  static bool init = false;
-  if (!init) {
-    std::memset(table, -1, sizeof table);
-    const char* a = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    for (int i = 0; i < 64; ++i) table[uint8_t(a[i])] = int8_t(i);
-    init = true;
-  }
-  std::vector<uint8_t> bytes;
-  uint32_t acc = 0;
-  int bits = 0;
-  for (unsigned char c : s) {
-    if (table[c] < 0) continue;
-    acc = acc << 6 | uint32_t(table[c]);
-    bits += 6;
-    if (bits >= 8) bits -= 8, bytes.push_back(uint8_t(acc >> bits));
-  }
-  std::vector<float> out(bytes.size() / 4);
-  std::memcpy(out.data(), bytes.data(), out.size() * 4);
-  return out;
-}
-
 Host::Host(const std::string& engine, const Json& options) {
   ctx_.n = options.integer("size", 0);
   if (ctx_.n && (ctx_.n < 17 || ctx_.n > 8193)) throw Error("size must be between 17 and 8193");
@@ -180,7 +157,7 @@ Json Host::call(const std::string& op_in, const Json& args) {
     ctx_.records.clear();
     for (const auto& [k, c] : s.get("channels").members()) {
       Channel& ch = ctx_.channel(k, c.integer("comps", 1));
-      auto v = unb64(c.text("f32", ""));
+      auto v = io::unbase64(c.text("f32", ""));
       if (v.size() != ch.data.size()) throw Error("channel " + k + " has the wrong size");
       ch.data = std::move(v);
     }
