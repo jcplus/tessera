@@ -154,7 +154,7 @@ class Flora : public Engine {
     d["name"] = "flora";
     d["version"] = kVersion;
     d["summary"] = "Vegetation placement by species mix, density, clustering and site rules.";
-    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "hydro.depth", "settlement.sites", "settlement.roads", "stone.instances", "planet.state", "weather.state", "weather.snow"});
+    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "hydro.depth", "settlement.sites", "settlement.roads", "stone.instances", "planet.state", "weather.state", "weather.snow", "weather.wind"});
     d["writes"] = Json::list(std::vector<std::string>{"flora.instances"});
     d["presents"] = true;
     d["kinds"] = Json::array();
@@ -300,7 +300,8 @@ class Flora : public Engine {
     // Plants sway with the wind: calm air, a breeze or a gale.
     const char* air = wind < 3 ? "calm" : wind < 10 ? "breeze" : "gale";
     const double seconds = ctx.clock.t / std::max(1e-6, ctx.clock.scale);
-    const Channel* snow = ctx.find("weather.snow");
+    const Gusts gusts(ws != ctx.records.end() ? ws->second : Json());
+    const Channel *snow = ctx.find("weather.snow"), *flow = ctx.find("weather.wind");
     for (const Tree& t : trees) {
       if (ctx.depth(t.x, t.z) > .2) continue;
       double seed = std::sin(t.x * 32.67 + t.z * 91.33 + t.kind) * 4709.22;
@@ -314,6 +315,14 @@ class Flora : public Engine {
       in.sx = in.sz = float(s * width), in.sy = float(s);
       in.r = in.g = float(tint), in.b = float(1.05 - tint * .1);
       if (g.skin) in.clip = g.skin->clip(air), in.time = float(seconds + frac * 9);
+      if (g.skin && flow && flow->n == ctx.n) {
+        // Gusts run through the stand; each plant gives way in its own time.
+        const float* v = flow->cell(ctx.index(t.x, t.z));
+        const double speed = std::hypot(v[0], v[1]), own = std::fabs(std::fmod(seed * 7, 1.0));
+        const double load = g.skin->give * (.82 + .36 * own) * .2 * speed * speed / (144 + speed * speed) * gusts.bend(t.x, t.z, .9 + .45 * std::sqrt(t.size), .035 * (own - .5));
+        const double aside = t.size * load / (1 + std::fabs(load)) / std::max(1e-6, speed);
+        in.lean_x = float(v[0] * aside), in.lean_z = float(v[1] * aside);
+      }
       if (snow && snow->n == ctx.n) {
         float w = float(clamp(snow->data[size_t(ctx.index(t.x, t.z))] * 20, 0, .7));
         in.r += (1.5f - in.r) * w, in.g += (1.5f - in.g) * w, in.b += (1.6f - in.b) * w;

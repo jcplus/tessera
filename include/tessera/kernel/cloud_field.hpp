@@ -28,6 +28,8 @@ const CloudKind& cloud_kind(const std::string& type);
 // 1 at scattered points, falling to 0 half way between them; repeats after
 // `cells` in each direction.
 double billow(double x, double y, double z, int cells, uint32_t seed);
+// Smooth noise over a tile, 0..1 about .5, with so many lumps each way.
+double swell(double x, double z, int cells_x, int cells_z, uint32_t seed);
 // Cover in the steps in which clouds are built.
 double cloud_cover(double cover);
 // Strength of the cloud over each column of a tile of n x n: above 0 there is

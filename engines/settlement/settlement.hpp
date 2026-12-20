@@ -10,10 +10,10 @@
 // places), lots.cpp (land between the roads), place.cpp (single roads and
 // buildings, castles), roads.cpp
 // (routes), roadbed.cpp (cut and fill under roads), pavement.cpp (road
-// surfaces), sites.cpp (records, footprints, facade plan), buildings.cpp
-// (geometry), ground.cpp (ground checks and levelling).
+// surfaces), lights.cpp (windows and street lamps at night), sites.cpp
+// (records, footprints, facade plan), buildings.cpp (geometry), ground.cpp (ground checks and levelling).
 // Reads terrain.height, hydro.depth, flora.instances, stone.instances,
-// planet.state. Writes
+// planet.state, and for display weather.wet and weather.state. Writes
 // settlement.sites, settlement.roads, settlement.lots, settlement.edge (metres inside a road),
 // settlement.spill (what roads shed on the ground), settlement.roof (height
 // of roofs over the ground), terrain.height (level road
@@ -289,6 +289,19 @@ constexpr double kPanelInset = 0;
 // buildings.cpp
 Mesh building(const Site& b, SolidParts* solid = nullptr);
 Mesh fortification(const Site& b, SolidParts* solid = nullptr);
+// The glass of a building, in its own axes: the middle of each pane, the way
+// it faces, half its size, and its floor. `shop`: a shop window or a lobby.
+struct Pane {
+  P3 at, face;
+  double half_w, half_h;
+  int floor;
+  bool shop;
+};
+std::vector<Pane> panes(const Site& b);
+
+// lights.cpp
+// Lit windows and street lamps at the time of weather.state.
+void present_lights(const Context& ctx, const std::vector<Road>& roads, const std::vector<Site>& sites, Scene& scene);
 
 // ground.cpp
 // Style of the place from the climate band and the height above the sea.

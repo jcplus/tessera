@@ -148,6 +148,25 @@ Mesh building(const Site& b, SolidParts* solid) {
   return m;
 }
 
+std::vector<Pane> panes(const Site& b) {
+  std::vector<Pane> out;
+  const Faces fc{b.w, b.d};
+  if (b.type == "tower" || b.type == "keep") {
+    for (int f = 0; f < b.floors; ++f)
+      for (int s : {-1, 1})
+        for (int t : {-1, 1}) out.push_back({{s * b.w * .315, 1.52 + f * 2.25, t * (b.d / 2 + .1)}, {0, 0, double(t)}, .26, .34, f, false});
+  } else if (const Kind* k = is_fort(b.type) ? nullptr : kind_of(b.type)) {
+    const Style& s = kStyles[std::max(0, style_index(b.style))];
+    for (const Opening& o : plan_of(*k, s, b.w, b.d, b.floors).open) {
+      if (o.kind == 1) continue;
+      const P3 at = fc.at(o.face, o.u, o.y + o.h / 2, (o.kind == 2 ? .04 : .035) - kPanelInset), on = fc.at(o.face, o.u, o.y + o.h / 2, 1.0 - kPanelInset);
+      const double l = std::hypot(on[0] - at[0], on[2] - at[2]);
+      out.push_back({at, {(on[0] - at[0]) / l, 0, (on[2] - at[2]) / l}, o.w / 2, o.h / 2, o.floor, o.kind == 2});
+    }
+  }
+  return out;
+}
+
 // Fortification pieces: keep, tower, gate, wall, well.
 struct Facade {
   uint32_t plaster, wood, roof, shade, accent;
@@ -160,7 +179,7 @@ const Facade kFacades[] = {{0xffe2ad, 0x633f32, 0xb94d31, 0x85352d, 0x43887b},
 Mesh fortification(const Site& b, SolidParts* solid) {
   const Facade& f = kFacades[std::clamp(b.theme, 0, 2)];
   const uint32_t plaster = f.plaster, wood = f.wood, roof = f.roof, shade = f.shade, accent = f.accent;
-  const uint32_t stone = 0xa79480, trim = 0xe1ceb1, dark = 0x392b32, gold = 0xffcd70;
+  const uint32_t stone = 0xa79480, trim = 0xe1ceb1, dark = 0x392b32, glass = 0x3b3a42;
   const double w = b.w, d = b.d;
   const int floors = b.floors;
   Kit kit;
@@ -193,7 +212,7 @@ Mesh fortification(const Site& b, SolidParts* solid) {
     for (int s : {-1, 1})
       for (int t : {-1, 1}) {
         box(s * w * .315, y + .73, t * d / 2, .73, .99, .16, wood);
-        box(s * w * .315, y + .86, t * (d / 2 + .05), .52, .68, .1, gold);
+        box(s * w * .315, y + .86, t * (d / 2 + .05), .52, .68, .1, glass);
       }
   };
   const double h = .32 + 2.25 * floors;

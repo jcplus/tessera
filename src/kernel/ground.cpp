@@ -5,8 +5,48 @@
 #include <cmath>
 
 #include "tessera/kernel/clip.hpp"
+#include "tessera/kernel/shape.hpp"
 
 namespace tessera {
+namespace {
+
+double wave(double x, double z, double length, double salt) {  // -1..1
+  return 2 * noise3({x / length + salt * 7.31, salt * 3.7, z / length - salt * 4.17}) - 1;
+}
+double step(double a, double b, double v) { return eased((v - a) / (b - a)); }
+
+// Light and dark of the ground, -1..1, in waves of 128 to 8 metres: shorter
+// ones would not survive on points a metre apart.
+double ground_tone(double x, double z) { return clamp(.42 * (wave(x, z, 128, 1) + wave(x, z, 32, 2) + wave(x, z, 8, 3)), -1, 1); }
+
+// Share of level ground not under stones too small to be placed one by one.
+// They come in six sizes from 10 to 1 cm; among rocks they lie closer.
+double bare_of_gravel(double rock) {
+  double bare = 1;
+  for (int size = 0; size < 6; ++size) bare *= 1 - .16 * (.3 * (1 - step(1.5, 4.5, size)) * (1 - rock) + .75 * rock);
+  return bare;
+}
+
+// Colour of ground that nothing covers, as shown: grass where it is level
+// enough, soil and broken stone where it is not, gravel averaged in.
+// `rise` is the upward part of its normal.
+void bare_ground(double x, double z, double rise, double tone, double out[3]) {
+  static const double kStone[3] = {.262, .236, .205}, kSoil[3] = {.205, .140, .080};
+  static const double kGrass[2][3] = {{.200, .310, .065}, {.345, .450, .115}};
+  const double rough = step(.35, 1.1, wave(x, z, 16, 4) * .7 + wave(x, z, 7, 5) * .35 + 3 * (1 - rise));  // how rocky
+  const double lush = .5 + .5 * clamp(wave(x, z, 23, 6) + .4 * wave(x, z, 9, 7), -1, 1);
+  const double level = step(.70, .90, rise + .10 * tone) * (1 - .6 * rough);
+  const double gravel = step(.55, .75, rise) * (1 - bare_of_gravel(rough));
+  for (int k = 0; k < 3; ++k) {
+    const double earth = kStone[k] * (1 + .4 * tone) + (kSoil[k] * (1 + .5 * tone) - kStone[k] * (1 + .4 * tone)) * .65;
+    const double grass = (kGrass[0][k] + (kGrass[1][k] - kGrass[0][k]) * lush) * (1 + .35 * tone);
+    double c = earth + (grass - earth) * level;
+    c += (kStone[k] * .75 - c) * gravel;  // stones lean and shade each other
+    out[k] = std::pow(clamp(c, 0, 1), 1 / 2.2);
+  }
+}
+
+}  // namespace
 
 std::vector<float> face_relief(const Context& ctx) {
   const Channel* face = ctx.find("stone.face");
@@ -40,6 +80,7 @@ Mesh ground_mesh(const Context& ctx, bool level) {
   m.name = "terrain";
   m.positions.resize(size_t(n) * n * 3);
   m.colors.resize(m.positions.size());
+  if (wet || damp) m.film.assign(size_t(n) * n, 0.f);
   for (int z = 0; z < n; ++z)
     for (int x = 0; x < n; ++x) {
       int k = z * n + x;
@@ -55,17 +96,22 @@ Mesh ground_mesh(const Context& ctx, bool level) {
     int x = k % n, z = k / n;
     double ny = m.normals[k * 3 + 1];
     double a = cover ? cover->cell(k)[3] : 0;
-    double slope = level ? 0 : clamp((.94 - ny) * 2, 0, 1) * (1 - a);
     double bank = depth ? clamp(depth->data[k] * 6, 0, 1) : 0;
-    double grain = .5 + .5 * std::sin(x * .74 + std::sin(z * .65) * 2) * std::cos(z * .41 - x * .23);
-    double rgb[3] = {(151 + 18 * grain) / 255.0, (191 + 10 * grain) / 255.0, (87 - 8 * grain) / 255.0};
+    const double tone = ground_tone(x, z);
+    double rgb[3];
+    bare_ground(x, z, level ? 1 : ny, tone, rgb);
     // Sand darkens as its pores fill.
     static const double kSand[3] = {0xec / 255.0, 0xc7 / 255.0, 0x80 / 255.0};
     const double beach = sand ? clamp(sand->data[k] * 8, 0, 1) : 0, soaked = damp ? eased(damp->data[k]) : 0;
-    double tint[3] = {1 - .10 * slope, 1 - .56 * slope - .2 * bank, 1 + .11 * slope};
+    const double tint[3] = {1, 1 - .2 * bank, 1};
+    if (!m.film.empty()) {
+      // Grass and soil hide most of the water they hold; soaked sand shines.
+      const double white = snow && snow->n == n ? clamp(snow->data[k] * 25, 0, 1) : 0;
+      m.film[k] = float((1 - white) * std::max(wet ? .35 * wet->data[k] * (1 - beach) : 0, .9 * beach * eased((soaked - .6) / .4)));
+    }
     for (int j = 0; j < 3; ++j) {
       double c = rgb[j] * tint[j];
-      if (cover) c = c * (1 - a) + cover->cell(k)[j] * a;
+      if (cover) c = c * (1 - a) + cover->cell(k)[j] * (1 + .1 * tone) * a;
       if (wet) c *= 1 - .24 * wet->data[k];  // wet ground is darker
       if (beach > 0) c += (kSand[j] * (1 - .42 * soaked) - c) * beach;
       if (spill) c += (spill->cell(k)[j] - c) * spill->cell(k)[3];

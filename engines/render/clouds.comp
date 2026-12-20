@@ -55,12 +55,13 @@ float lumps(vec3 p) {
   return v / 255;
 }
 
-// Noise eats into the thin rim of a cloud and leaves its core.
+// Noise eats into the thin rim of a cloud and leaves its core. Ice is smooth.
 float eroded(vec3 p, float dense) {
   if (dense <= 0) return 0;
   if (dense > 0.996) return 1;
   vec3 q = vec3(p.x - a.tile[0], p.y - a.tile[3], p.z - a.tile[1]) * (1 / a.form[3]);
   float eaten = a.form[2] * (1 - 0.62 * lumps(q) - 0.38 * lumps(q * 3.1));
+  eaten = eaten * (1 - 0.85 * smoothstep(a.sun[3] - 0.12, a.sun[3] + 0.04, (p.y - a.tile[3]) / a.form[0]));
   return clamp((dense - eaten) / (1 - eaten), 0.0, 1.0);
 }
 float dense_at(vec3 p) {
@@ -112,7 +113,9 @@ vec4 march(uint pixel) {
       float beyond = q.y < a.tile[3] + a.form[0] ? voxel(q).sun : 0;
       float deep = near * a.form[1] + beyond, high = clamp((p.y - a.tile[3]) / a.form[0], 0.0, 1.0);
       float direct = first * exp(-deep) + second * exp(-0.3 * deep) + 0.7 / (1 + 0.1125 * deep);
-      vec3 light = a.sun_color.xyz * (0.62 * direct) + a.sky.xyz * (0.17 + 0.38 / (1 + 0.1125 * s.up)) + a.ground.xyz * (0.12 * (1 - high));
+      vec3 light = a.sun_color.xyz * (0.62 * direct) + a.sky.xyz * (0.07 + 0.48 / (1 + 0.1125 * s.up));
+      // What lies in a hollow of the underside gets less from the ground.
+      if (high < 0.4) light = light + a.ground.xyz * (0.14 * (1 - 2.5 * high) * (1 - 0.8 * dense_at(p - vec3(0, a.form[0] * 0.03, 0))));
       // A flash lights the cloud from within, less through more of it.
       vec3 off = p - a.flash.xyz;
       light = light + vec3(0.75, 0.85, 1.0) * (a.flash[3] / (1 + dot(off, off) / 360000.0));

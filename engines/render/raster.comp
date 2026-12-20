@@ -15,6 +15,7 @@ layout(std430,binding=2) readonly buffer Uniforms {
   vec4 eye, sun, sky, ground, sunc, fog;
   Map shadow, open;
   vec4 window, slant;
+  vec4 even, gas, haze, rim;
 } u;
 layout(std430,binding=3) buffer Visibility { uvec2 hits[]; };
 layout(std430,binding=4) writeonly buffer OutputPixels { uint rgba[]; };
@@ -22,10 +23,11 @@ layout(std430,binding=5) readonly buffer Frame { uvec2 size; uint triangles, cle
 layout(std430,binding=6) readonly buffer ShadowMap { float shadowMap[]; };
 layout(std430,binding=7) readonly buffer OpenMap { float openMap[]; };
 layout(std430,binding=8) readonly buffer CloudLight { float cloudLight[]; };
+layout(std430,binding=9) readonly buffer Around { float around[]; };  // see around.hpp
 #endif
 
 vec3 attr(uint vertex, uint offset) {
-  uint k = indices[vertex]*9u + offset;
+  uint k = indices[vertex]*10u + offset;
   return vec3(v[k],v[k+1u],v[k+2u]);
 }
 vec3 interpolateAttr(uint first, uint offset, vec3 weights) {
@@ -84,6 +86,256 @@ float skylit(vec3 p, vec3 n) {
   }
   return 1.0-u.open.info.z*hidden/8.0;
 }
+// The air between: its colour by direction.
+vec3 air(vec3 view) {
+  float nu   = dot(view,u.sun.xyz), g = 0.6084;
+  float gas  = 0.05968310*(1.0+nu*nu);
+  float haze = 2.0*gas*(1.0-g)/((2.0+g)*pow(max(1e-6,1.0+g-1.56*nu),1.5));
+  return max(vec3(0),u.fog.rgb+u.rim.w*(1.0-exp(-(u.even.rgb+u.gas.rgb*gas+u.haze.rgb*haze))-u.rim.rgb));
+}
+// Share of the sun on the ground close by, from four steps away. Ground that
+// stands over the place is passed over: its sunny top faces away.
+float glow(vec3 p, vec3 n) {
+  int size = int(u.open.info.x), wide = int(u.shadow.info.x);
+  if (size == 0 || wide == 0) return 0.5;  // not known
+  vec3 q    = project(u.open,p+n*(1.5*u.open.info.y));
+  float sum = 0.0, known = 0.0;
+  const vec2 steps[4] = vec2[](vec2(2,0),vec2(-2,0),vec2(0,2),vec2(0,-2));
+  for (int k = 0; k < 4; ++k) {
+    ivec2 c = ivec2(floor(q.xy+steps[k]/u.open.info.y));
+    if (any(lessThan(c,ivec2(0))) || any(greaterThanEqual(c,ivec2(size)))) continue;
+    float deep = openMap[c.y*size+c.x];
+    if (deep >= 1.0) continue;
+    float rise  = (q.z-deep)*u.open.info.w, below = 1.0-smoothstep(1.0,3.0,rise);
+    vec3 s      = project(u.shadow,vec3(p.x+steps[k].x,p.y+n.y*1.5*u.open.info.y+rise+0.05+2.0*u.shadow.info.y,p.z+steps[k].y));
+    ivec2 t     = ivec2(floor(s.xy));
+    bool clear  = any(lessThan(t,ivec2(0))) || any(greaterThanEqual(t,ivec2(wide))) || s.z <= shadowMap[t.y*wide+t.x];
+    sum        += clear ? below : 0.0;
+    known      += below;
+  }
+  return known > 0.01 ? sum/known : 0.0;
+}
+// surface.inl begins
+float lattice(int x, int y, int z) {
+  uint h = uint(x) * 1597334677u ^ uint(y) * 3812015801u ^ uint(z) * 2654435761u;
+  h = (h ^ (h >> 15)) * 2246822519u;
+  h ^= h >> 13;
+  return float(h >> 8) / 16777216.0;
+}
+// Smooth noise, 0..1, a lump to a unit.
+float lumpy(vec3 p) {
+  float fx = floor(p.x), fy = floor(p.y), fz = floor(p.z);
+  float tx = p.x - fx, ty = p.y - fy, tz = p.z - fz;
+  int x = int(fx), y = int(fy), z = int(fz);
+  tx = tx * tx * (3 - 2 * tx);
+  ty = ty * ty * (3 - 2 * ty);
+  tz = tz * tz * (3 - 2 * tz);
+  float a = mix(mix(lattice(x, y, z), lattice(x + 1, y, z), tx), mix(lattice(x, y + 1, z), lattice(x + 1, y + 1, z), tx), ty);
+  float b = mix(mix(lattice(x, y, z + 1), lattice(x + 1, y, z + 1), tx), mix(lattice(x, y + 1, z + 1), lattice(x + 1, y + 1, z + 1), tx), ty);
+  return mix(a, b, tz);
+}
+float forward(float mu, float g) { return (1 - g * g) / pow(max(1 + g * g - 2 * g * mu, 1e-4), 1.5); }
+
+// Light, and the share of what lies behind that still shows, of mist along
+// `len` metres of a ray.
+vec4 mist(vec3 eye, vec3 ray, float len, vec3 sun) {
+  int n = int(around[4]);
+  if (n == 0) return vec4(0, 0, 0, 1);
+  float high = around[6] + 3, from = 0, to = len;
+  if (ray.y > 1e-5) to = min(to, (high - eye.y) / ray.y);
+  else if (eye.y > high) {
+    if (ray.y > -1e-5) return vec4(0, 0, 0, 1);
+    from = (high - eye.y) / ray.y;
+  }
+  // It thins out past the edge of the land.
+  float wide = (around[4] - 1) * around[5], rim = 9;
+  for (int i = 0; i < 2; ++i) {
+    float o = i == 0 ? eye.x : eye.z, d = i == 0 ? ray.x : ray.z;
+    if (abs(d) < 1e-6) {
+      if (o < -rim || o > wide + rim) return vec4(0, 0, 0, 1);
+      continue;
+    }
+    float a = (-rim - o) / d, b = (wide + rim - o) / d;
+    from = max(from, min(a, b));
+    to = min(to, max(a, b));
+  }
+  if (to <= from) return vec4(0, 0, 0, 1);
+  vec3 gained = vec3(0, 0, 0);
+  float left = 1, lobe = 0.26 + 0.06 * min(forward(dot(ray, sun), 0.6), 8.0);
+  for (int i = 0; i < 20 && left > 0.01; ++i) {
+    float u = (float(i) + 0.5) / 20;
+    vec3 p = eye + ray * (from + (to - from) * u * u);
+    float step = (to - from) * 2 * u / 20;
+    float gx = clamp(p.x / around[5], 0.0, around[4] - 1.001), gz = clamp(p.z / around[5], 0.0, around[4] - 1.001);
+    int cx = int(gx), cz = int(gz), k = int(around[7]) + (cz * n + cx) * 4;
+    float tx = gx - float(cx), tz = gz - float(cz);
+    float a = (1 - tx) * (1 - tz), b = tx * (1 - tz), c = (1 - tx) * tz, d = tx * tz;
+    int m = k + n * 4;
+    float top = around[k] * a + around[k + 4] * b + around[m] * c + around[m + 4] * d;
+    float thick = around[k + 1] * a + around[k + 5] * b + around[m + 1] * c + around[m + 5] * d;
+    float lit = around[k + 2] * a + around[k + 6] * b + around[m + 2] * c + around[m + 6] * d;
+    float land = around[k + 3] * a + around[k + 7] * b + around[m + 3] * c + around[m + 7] * d;
+    if (thick <= 0 || p.y > top + 3) continue;
+    float out_x = max(max(-p.x, p.x - wide), 0.0), out_z = max(max(-p.z, p.z - wide), 0.0);
+    thick = thick * (1 - smoothstep(0.0, rim, sqrt(out_x * out_x + out_z * out_z))) * smoothstep(-4.0, -1.0, p.y - land);
+    // Its upper side is heaped by the air that drags over it.
+    vec3 s = vec3(p.x - around[11], p.y * 2.2, p.z - around[12]);
+    float lump = 0.65 * lumpy(s * 0.036) + 0.35 * lumpy(s * 0.12);
+    float below = top + (lump - 0.5) * 5 - p.y;
+    float dense = thick * smoothstep(-0.8, 1.8, below) * (0.4 + 1.2 * lump);
+    if (dense <= 0) continue;
+    float over = dense * max(below, 0.0), tau = over / max(sun.y, 0.2);
+    float direct = lit * lobe * (0.6 * exp(-tau) + 0.4 * exp(-0.25 * tau)), soft = 0.45 + 0.55 * exp(-0.3 * over);
+    float kept = exp(-dense * step);
+    gained = gained + (vec3(around[8], around[9], around[10]) * soft + vec3(around[24], around[25], around[26]) * direct) * (left * (1 - kept));
+    left *= kept;
+  }
+  return vec4(gained.x, gained.y, gained.z, left);
+}
+
+// The open sky in a direction.
+vec3 sky_seen(vec3 r) {
+  int w = int(around[1]), h = int(around[2]);
+  float x = atan(r.z, r.x) * 0.15915494 * around[1], y = sqrt(clamp(r.y, 0.0, 1.0)) * (around[2] - 1.001);
+  if (x < 0) x += around[1];
+  int x0 = min(int(x), w - 1), y0 = int(y), x1 = x0 + 1 == w ? 0 : x0 + 1;
+  float tx = x - float(x0), ty = y - float(y0);
+  int a = int(around[3]) + (y0 * w + x0) * 3, b = int(around[3]) + (y0 * w + x1) * 3, up = w * 3;
+  if (y0 + 1 == h) up = 0;
+  vec3 low = vec3(around[a], around[a + 1], around[a + 2]) * (1 - tx) + vec3(around[b], around[b + 1], around[b + 2]) * tx;
+  vec3 top = vec3(around[a + up], around[a + up + 1], around[a + up + 2]) * (1 - tx) + vec3(around[b + up], around[b + up + 1], around[b + up + 2]) * tx;
+  return low * (1 - ty) + top * ty;
+}
+
+// Slope of the small waves that the wind raises, and how much slope is left
+// out because the waves are finer than `foot` metres. Longer waves are in the
+// mesh. Short waves bend round the slope of the ones before.
+vec3 ripples(vec2 p, float foot) {
+  float part = sqrt((0.002 + 0.00512 * around[14]) * 0.28571429) * (0.55 + 0.9 * lumpy(vec3(p.x * 0.07, 3, p.y * 0.07)));
+  float gx = 0, gz = 0, lost = 0, k = 2.1;
+  for (int i = 0; i < 7; ++i) {
+    float turn = around[15] + 1.1 * sin(float(i) * 2.4 + 1), x = cos(turn), z = sin(turn);
+    float seen = exp(-k * k * foot * foot * 0.36), s = part * cos(k * (p.x * x + p.y * z) - around[16 + i]);
+    gx += x * s * seen;
+    gz += z * s * seen;
+    lost += part * part * 0.5 * (1 - seen * seen);
+    p = p + vec2(x, z) * (s * seen * 1.8 / k);
+    k *= 1.6;
+  }
+  return vec3(gx, gz, lost);
+}
+
+// Slope of the rings that drops make. Each patch of water takes one drop
+// after another, every time in another place.
+vec2 rings(vec2 p, float foot) {
+  vec2 sum = vec2(0, 0);
+  if (around[23] <= 0 || foot > 0.06) return sum;
+  float wide = 0.42;
+  for (int s = 0; s < 2; ++s) {
+    float gx = floor(p.x / wide), gz = floor(p.y / wide);
+    int x = int(gx), z = int(gz);
+    float beat = around[28] * 1.5 + lattice(x, 71 + s, z);
+    int drop = int(floor(beat));
+    float age = beat - floor(beat);
+    if (lattice(x, drop * 4 + s, z) < 0.25 + 0.75 * around[23]) {
+      float dx = p.x / wide - gx - 0.3 - 0.4 * lattice(x, drop * 4 + 2, z + s * 57);
+      float dz = p.y / wide - gz - 0.3 - 0.4 * lattice(x + s * 57, drop * 4 + 3, z);
+      float far = sqrt(dx * dx + dz * dz) + 1e-4, off = far - 0.3 * sqrt(age);
+      float tall = 0.5 * sin(60 * off) * exp(-off * off * 240) * smoothstep(0.0, 0.08, age) * (1 - smoothstep(0.35, 1.0, age)) * (1 - foot / 0.06);
+      sum = sum + vec2(dx / far, dz / far) * tall;
+    }
+    wide = 0.27;
+  }
+  return sum;
+}
+
+// Whether a ray from a surface meets something, looked up in the map of the
+// scene from above. 1: free.
+float clear_way(float m[16], vec3 p, vec3 r) {
+  int size = int(m[12]);
+  if (size == 0) return 1;
+  float t = 0.6, open = 1;
+  for (int i = 0; i < 20 && open > 0; ++i) {
+    vec3 w = p + r * t;
+    float x = m[0] * w.x + m[1] * w.y + m[2] * w.z + m[3], y = m[4] * w.x + m[5] * w.y + m[6] * w.z + m[7];
+    float z = m[8] * w.x + m[9] * w.y + m[10] * w.z + m[11];
+    if (x < 0 || y < 0 || x >= m[12] || y >= m[12] || z < 0) return open;
+    // The edge of what is far is soft, as ripples blur it.
+    float under = (z - openMap[int(y) * size + int(x)]) * m[15] - 0.25 - m[13];
+    open = min(open, max(1 - smoothstep(0.0, 0.12 * t, under), smoothstep(40.0, 80.0, t)));
+    t *= 1.3;
+  }
+  return open;
+}
+
+// Light of the lamps about a point on what lies there.
+vec3 lamplight(vec3 p, vec3 n) {
+  vec3 sum = vec3(0, 0, 0);
+  int wide = int(around[29]);
+  if (wide == 0) return sum;
+  int x = int(floor(p.x / around[30])), z = int(floor(p.z / around[30]));
+  if (x < 0 || z < 0 || x >= wide || z >= wide) return sum;
+  int cell = int(around[31]) + (z * wide + x) * 16;
+  for (int i = 0; i < 16; ++i) {
+    int k = int(around[cell + i]);
+    if (k == 0) return sum;
+    vec3 to = vec3(around[k] - p.x, around[k + 1] - p.y, around[k + 2] - p.z);
+    float d = dot(to, to), reach = around[k + 3] * around[k + 3];
+    if (d >= reach) continue;
+    float far = sqrt(d + 0.01), fade = 1 - d * d / (reach * reach);
+    vec3 face = vec3(around[k + 7], around[k + 8], around[k + 9]);
+    float gets = max((dot(n, to) / far + 0.12) / 1.12, 0.0);
+    if (dot(face, face) > 0.5) gets = gets * max(-dot(face, to) / far, 0.0);
+    sum = sum + vec3(around[k + 4], around[k + 5], around[k + 6]) * (gets * fade * fade / (d + 0.5));
+  }
+  return sum;
+}
+
+// What the water on a surface mirrors, and the share of the surface's own
+// light that is left. `film` as in Mesh; `view` points to the eye, `beam` is
+// the sunlight that gets here, `dark` the look of what hides the sky.
+vec4 shine(float m[16], vec3 p, vec3 n, vec3 view, float away, float film,
+                           vec3 sun, vec3 beam, vec3 dark) {
+  if (film < 0.02 || around[0] == 0) return vec4(0, 0, 0, 1);
+  float smooth_part = 1, rough = 0, amount = 1, own = 1;
+  float foot = away * around[27] / sqrt(max(dot(n, view), 0.05));
+  vec3 wave = ripples(vec2(p.x, p.z), foot);
+  vec2 drops = rings(vec2(p.x, p.z), foot);
+  if (film > 1.5) {
+    amount = min(1.0, (film - 1.5) * 2);
+    rough = wave.z + around[23] * 0.01;
+  } else {
+    // On paving water gathers where it lies lowest; elsewhere it only coats
+    // the grains.
+    float low = 0.62 * lumpy(vec3(p.x * 0.55, 11, p.z * 0.55)) + 0.38 * lumpy(vec3(p.x * 1.9, 17, p.z * 1.9));
+    smooth_part = smoothstep(0.0, 0.10, film - 0.42 - low) * smoothstep(0.985, 0.997, n.y);
+    wave = wave * (0.12 * smooth_part);
+    drops = drops * smooth_part;
+    amount = mix(film * 0.4, 1.0, smooth_part);
+    rough = mix(0.09, 0.0005 + around[23] * 0.004, smooth_part);
+    own = 1 - 0.35 * smooth_part;
+  }
+  vec3 w = normalize(n + vec3(-wave.x - drops.x, 0, -wave.y - drops.y));
+  float facing = clamp(dot(w, view) + 0.35 * sqrt(rough), 0.02, 1.0);
+  float back = amount * (0.02 + 0.98 * pow(1 - facing, 5.0) * (1 - min(sqrt(rough), 0.35)));
+  vec3 r = w * (2 * dot(w, view)) - view;
+  // Where the waves are too fine to see, the faces turned to the eye mirror
+  // a higher part of the sky.
+  // Faces turned away mirror other waves, which are darker.
+  float sees = 0.4 + 0.6 * smoothstep(-0.14, 0.04, r.y), lift = 0.02 + 0.5 * rough;
+  r.y = 0.5 * (r.y + sqrt(r.y * r.y + lift)) + 0.5 * sqrt(rough);
+  r = normalize(r);
+  float open = clear_way(m, p, r) * sees;
+  vec3 light = (sky_seen(r) * open + dark * (1 - open)) * back;
+  float up = dot(w, sun);
+  if (up > 0) {
+    vec3 h = normalize(sun + view);
+    float c = clamp(dot(w, h), 0.0, 1.0), a = 0.0012 + 2 * rough, e = 1 - c * c + a * c * c;
+    light = light + beam * (amount * (0.02 + 0.98 * pow(1 - clamp(dot(view, h), 0.0, 1.0), 5.0)) * min(8.0, a / (4 * e * e * max(max(up, dot(w, view)), 0.1))));
+  }
+  return vec4(light.x, light.y, light.z, own * (1 - back));
+}
+// surface.inl ends
 #endif
 
 void main() {
@@ -128,15 +380,27 @@ void main() {
   vec3 face  = cross(attr(first+1u,0u)-attr(first,0u),attr(first+2u,0u)-attr(first,0u));
   vec3 n     = interpolateAttr(first,3u,w);
   float d    = length(view)*u.fog.w;
+  vec3 f3    = 1.0-exp(-d*d*mix(vec3(1),vec3(0.78,1.0,1.5),u.rim.w)), far = air(-normalize(view));
+  vec4 fog   = mist(u.eye.xyz,-normalize(view),length(view),u.sun.xyz);
   if (dot(n,n) < 1e-6) {  // without a normal the colour is light given off, on top of the air before it
-    rgba[i] = packUnorm4x8(vec4(pow(clamp(interpolateAttr(first,6u,w)+u.fog.rgb*(1.0-exp(-d*d)),0.0,1.0),vec3(1.0/2.2)),1.0));
+    rgba[i] = packUnorm4x8(vec4(pow(clamp((interpolateAttr(first,6u,w)+far*f3)*fog.w+fog.rgb,0.0,1.0),vec3(1.0/2.2)),1.0));
     return;
   }
   n          = normalize(n);
   if (dot(n,face)*dot(face,view) < 0.0) n = -n;
-  vec3 hemi  = mix(u.ground.rgb,u.sky.rgb,n.y*0.5+0.5);
-  vec3 color = interpolateAttr(first,6u,w)*(hemi*0.62*skylit(at,n)+u.sunc.rgb*max(0.0,dot(n,u.sun.xyz))*0.95*sunlit(at,n)*cloudlit(at));
-  color      = mix(color,u.fog.rgb,1.0-exp(-d*d));
+  // Light thrown back by the ground falls on what faces down and comes from
+  // whatever hides the sky. In shadow only what the sky gave is left of it.
+  vec3 own    = interpolateAttr(first,6u,w);
+  float open  = (n.y*0.5+0.5)*skylit(at,n), cloud = cloudlit(at);
+  vec3 direct = u.sunc.rgb*(max(0.0,u.sun.y)*0.95*cloud), dim = u.sky.rgb*0.434;
+  vec3 thrown = u.ground.rgb*(dim+direct*glow(at,n))/max(dim+direct,vec3(1e-6))*min(0.5+0.5*own/vec3(0.27,0.24,0.20),vec3(1.0));
+  float facing = max(0.0,dot(n,u.sun.xyz)), beam = facing > 0.0 ? sunlit(at,n)*cloud : 0.0;
+  vec3 color  = own*(0.62*mix(thrown,u.sky.rgb,open)+u.sunc.rgb*facing*0.95*beam+lamplight(at,n));
+  vec3 film   = vec3(v[indices[first]*10u+9u],v[indices[first+1u]*10u+9u],v[indices[first+2u]*10u+9u]);
+  Map o       = u.open;
+  float rows[16] = float[](o.x.x,o.x.y,o.x.z,o.x.w,o.y.x,o.y.y,o.y.z,o.y.w,o.z.x,o.z.y,o.z.z,o.z.w,o.info.x,o.info.y,o.info.z,o.info.w);
+  vec4 wet    = shine(rows,at,n,normalize(view),length(view),dot(film,w),u.sun.xyz,u.sunc.rgb*beam,u.ground.rgb*0.3+direct*0.06);
+  color       = mix(color*wet.w+wet.rgb,far,f3)*fog.w+fog.rgb;
   rgba[i]    = packUnorm4x8(vec4(pow(clamp(color,0.0,1.0),vec3(1.0/2.2)),1.0));
 #else
   // Resolve depth and equal-depth ties separately; no racing colour writes.

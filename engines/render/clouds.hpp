@@ -19,7 +19,8 @@ namespace tessera::render {
 // What a march needs to know, laid out alike for CPU and GPU.
 struct Air {
   float eye[4], look[4], side[4], rise[4];  // side and rise reach the rims of the picture
-  float sun[4], sun_color[4], sky[4], ground[4];
+  float sun[4];    // and the share of the height from which on the cloud is ice
+  float sun_color[4], sky[4], ground[4];
   float tile[4];   // drift x and z, side length, height of the base: metres
   float form[4];   // thickness in metres, extinction per metre, erosion, metres to a tile of detail
   float grid[4];   // voxels across, voxels up, samples of detail across, most steps
@@ -53,15 +54,22 @@ class Clouds {
   };
   Shade shade(const double lo[3], const double hi[3]) const;
 
+  // Whether the sun gets between the clouds to a point under them, 1: freely;
+  // less the mean over the sky. Coarse: from the voxels alone.
+  double beam(double x, double y, double z) const;
+  double base() const { return air_.tile[3]; }
+
  private:
   bool on_ = false;
   Air air_{};
   std::string shape_, lit_;
   std::vector<float> dense_;
+  std::vector<float> beams_;  // what gets through under each column
+  double beams_mean_ = 0;
   std::vector<uint8_t> clear_;
   std::vector<uint32_t> cells_;  // dense, sun, overhead, clear: a byte each
   mutable std::shared_ptr<gpu::Buffer> sent_;  // cells_ on the device, once asked for
-  void build(const std::string& type, double cover, uint32_t seed);
+  void build(const std::string& type, double cover, uint32_t seed, double toward);
   void light();
 };
 

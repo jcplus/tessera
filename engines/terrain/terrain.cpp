@@ -14,7 +14,7 @@ namespace tessera {
 namespace {
 
 const std::map<std::string, uint32_t> kSoils = {
-    {"grass", 0x98bf57}, {"dirt", 0xaa744c}, {"sand", 0xecc780}, {"rock", 0x898995}, {"snow", 0xeaf5ff}};
+    {"grass", 0x98bf57}, {"dirt", 0x86705a}, {"sand", 0xecc780}, {"rock", 0x88837b}, {"snow", 0xeaf5ff}};
 
 struct Cell {
   int x, z, k;
@@ -207,6 +207,7 @@ class Terrain : public Engine {
         if (!added) continue;
         for (auto* list : {&m.positions, &m.normals, &m.colors})
           for (int k = 0; k < 3; ++k) list->push_back(float((*list)[v[a] * 3 + size_t(k)] * w[size_t(a)] + (*list)[v[b] * 3 + size_t(k)] * w[size_t(b)]));
+        if (!m.film.empty()) m.film.push_back(float(m.film[v[a]] * w[size_t(a)] + m.film[v[b]] * w[size_t(b)]));
       }
       for (int i = 1; i + 1 < p.count; ++i) kept.insert(kept.end(), {ids[0], ids[i], ids[i + 1]});
     }
@@ -218,7 +219,9 @@ class Terrain : public Engine {
       if (id[i]) continue;
       id[i] = count++;
       for (auto* list : {&m.positions, &m.normals, &m.colors}) std::copy_n(list->begin() + long(i * 3), 3, list->begin() + long(id[i]) * 3);
+      if (!m.film.empty()) m.film[id[i]] = m.film[i];
     }
+    if (!m.film.empty()) m.film.resize(count);
     for (auto* list : {&m.positions, &m.normals, &m.colors}) list->resize(size_t(count) * 3);
     for (uint32_t& i : kept) i = id[i];
     m.indices = std::move(kept);

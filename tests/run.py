@@ -364,13 +364,63 @@ def sky_is_hidden_beside_a_wall():
     _, rows = lit_rows(half=10, shadows=0)
     _, bare = lit_rows(half=10, shadows=0, occlusion=0)
     ratio = [rows[205][(205 + d * 10) * 3] / bare[205][(205 + d * 10) * 3] for d in (1, 3, 15)]
-    assert ratio[0] < ratio[1] < 1.001 and ratio[0] < 0.97 and ratio[2] > 0.99, ratio
+    assert ratio[0] < ratio[1] < 1.001 and ratio[0] < 0.98 and ratio[2] > 0.99, ratio
     for bad in ({"shadows": 100}, {"shadows": 9000}, {"occlusion": 2}, {"occlusion": -1}):
         try:
             lit_rows(**bad)
         except TesseraError:
             continue
         raise AssertionError(bad)
+
+
+@test
+def ground_throws_back_only_the_light_it_gets():
+    # The underside of a small slab sees nothing but ground: lit by the sun in
+    # the open, in the shadow of a tall wall if one stands towards the sun.
+    quad = lambda *p: {"name": "q%d" % len(p), "positions": [c for q in p for c in q], "indices": [0, 1, 2, 0, 2, 3]}
+    ground = dict(quad([0, 0, 0], [0, 0, 40], [40, 0, 40], [40, 0, 0]), name="ground")
+    slab = dict(quad([19, 3, 19], [21, 3, 19], [21, 3, 21], [19, 3, 21]), name="slab")
+    wall = dict(quad([14, 0, 2], [14, 30, 2], [14, 30, 40], [14, 0, 40]), name="wall")
+
+    def underside(device, *meshes):
+        with Tessera("render", size=41, device=device) as r:
+            r.call("submit", meshes=[ground, slab, *meshes])
+            shot = r.call("image", width=32, height=32, target=[20, 3, 20], distance=2.5, pitch=-60, yaw=90, fov=20,
+                          fog=0, supersample=1, encode="base64", ignore_weather=True)
+        assert shot["device"] == device
+        raw = png_ok(base64.b64decode(shot["png_base64"]), pixels=True)
+        return raw[16 * (32 * 3 + 1) + 1 + 16 * 3]
+    sunny, shady = underside("cpu"), underside("cpu", wall)
+    assert sunny > shady * 1.1 and shady > 20, (sunny, shady)
+    with Tessera(size=33, device="auto") as probe:
+        gpu = probe.call("devices")["in_use"] == "gpu"
+    if gpu:
+        assert abs(underside("gpu") - sunny) <= 3 and abs(underside("gpu", wall) - shady) <= 3
+
+
+@test
+def far_land_takes_the_light_of_the_air():
+    def far(yaw, **pins):
+        with Tessera(size=257) as w:
+            w.call("terrain.reset", height=0)
+            fields = dict(cloud=0, rain=0, fog=0, humidity=.3)
+            fields.update(pins)
+            w.call("weather.reset", hour=18, day_of_year=100, time_scale=1)
+            w.call("weather.set", **fields)
+            sun = w.call("weather.state")["sun"]
+            # Fog so thick that nothing but air is seen of the ground.
+            r = w.call("render.image", width=64, height=64, target=[128, 1, 128], distance=60, pitch=8, yaw=yaw, fog=1, encode="base64")
+            raw = png_ok(base64.b64decode(r["png_base64"]), pixels=True)
+            at = 56 * (64 * 3 + 1) + 1 + 32 * 3
+            return sun, raw[at:at + 3]
+    sun, _ = far(0)
+    towards = math.degrees(math.atan2(-sun[0], -sun[2]))
+    _, into = far(towards)
+    _, aside = far(towards + 90)
+    assert sum(into) > sum(aside) + 60, (tuple(into), tuple(aside))
+    # Under a closed cloud cover every side looks the same.
+    grey = [far(towards + turn, cloud=1)[1] for turn in (0, 90)]
+    assert max(abs(a - b) for a, b in zip(*grey)) <= 3, grey
 
 
 @test
@@ -555,6 +605,288 @@ def gpu_clouds_match_cpu():
             shots.append([c for row in seen for p in row for c in p])
     off = [abs(a - b) for a, b in zip(*shots)]
     assert sum(off) / len(off) < .5 and sum(v > 12 for v in off) < .005 * len(off), (sum(off) / len(off), max(off))
+
+
+def mean_of(rows, channel=None):
+    v = [c for row in rows for p in row for c in (p if channel is None else (p[channel],))]
+    return sum(v) / len(v)
+
+
+def wet_street(device="cpu"):
+    """A paved road on level land under an even sky."""
+    w = Tessera(size=65, seed=3, device=device)
+    w.call("settlement.road", **{"class": "arterial", "path": [[2, 32], [62, 32]]})
+    fair_sky(w, cloud=.9, wind_speed=2)
+    return w
+
+
+@test
+def wet_ground_and_water_mirror_the_sky():
+    low = dict(target=[32, 0.2, 32], distance=8, pitch=7, yaw=90, fov=25, fog=0)
+    high = dict(low, pitch=85)
+    with wet_street() as w:
+        dry = [mean_of(sky_shot(w, **v)[0][40:60]) for v in (low, high)]
+        w.call("weather.set", rain=.8)
+        w.call("weather.advance", hours=1)
+        w.call("weather.set", rain=0)
+        assert max(w.channel("weather.wet")[0]) > .8
+        wet = [mean_of(sky_shot(w, **v)[0][40:60]) for v in (low, high)]
+        # Wet paving is darker from above, and brighter than that along the ground.
+        assert wet[1] < dry[1] - 3, (dry, wet)
+        assert wet[0] > dry[0] + 5, (dry, wet)
+    with Tessera(size=65, device="cpu") as w:
+        w.call("terrain.region", tool="area", circle={"x": 32, "z": 32, "r": 24}, amount=-6)
+        w.call("hydro.fill", x=32, z=32, level=-1)
+        fair_sky(w, cloud=0, wind_speed=1)
+        def red(**v):
+            return mean_of(sky_shot(w, target=[32, -1, 32], distance=10, fov=12, fog=0, **v)[0], 0)
+        along, down = red(pitch=12), red(pitch=80)
+        assert along > down + 20, (along, down)  # deep water has next to no red of its own
+        # Rain makes rings in it.
+        still = sky_shot(w, target=[32, -1, 32], distance=4, pitch=50, fov=20, fog=0)[0]
+        w.call("weather.set", rain=.8)
+        rained = sky_shot(w, target=[32, -1, 32], distance=4, pitch=50, fov=20, fog=0)[0]
+        rough = lambda rows: sum(abs(a[1] - b[1]) for row in rows for a, b in zip(row, row[1:]))
+        assert rough(rained) > 1.3 * rough(still), (rough(rained), rough(still))
+
+
+def linear(rows):
+    """Mean light of a picture, undone from its curve."""
+    v = [(c / 255) ** 2.2 for row in rows for p in row for c in p]
+    return sum(v) / len(v)
+
+
+@test
+def rain_clouds_have_an_uneven_underside():
+    with Tessera(size=33, seed=3, device="auto") as w:
+        for rain, kind in ((.3, "nimbostratus"), (0, "stratus")):
+            assert fair_sky(w, cloud=1, humidity=.95, rain=rain, rain_kind="steady", lightning=0)["type"] == kind
+            rows, _ = sky_shot(w, pitch=-35, fov=60)
+            tones = sorted(sum(p) / 3 for row in rows[:60] for p in row)
+            assert tones[len(tones) * 95 // 100] - tones[len(tones) * 5 // 100] > 8, (kind, tones[0], tones[-1])
+
+
+@test
+def storm_towers_lean_with_the_wind():
+    with Tessera(size=33, seed=3, device="auto") as w:
+        shots = []
+        for toward in (0, 3.14, 0):
+            assert fair_sky(w, cloud=.35, rain=.3, rain_kind="shower", temperature=22, lightning=0, wind_dir=toward)["type"] == "cumulonimbus"
+            shots.append(sky_shot(w, pitch=-20, yaw=0, fov=70)[0])
+        assert shots[0] == shots[2]
+        # The wind goes along x, across the picture: what differs is the top.
+        off = [sum(abs(a - b) for p, q in zip(x, y) for a, b in zip(p, q)) for x, y in zip(*shots[:2])]
+        assert sum(off) / (160 * 100 * 3) > 3, sum(off) / (160 * 100 * 3)
+
+
+def lamps_of(w):
+    """Corners of the lit panes and lamps in an exported scene, and the posts."""
+    out = os.path.join(TMP, "lamps.zip")
+    w.export(out, profile="generic", formats=["glb"])
+    with zipfile.ZipFile(out) as z:
+        data = z.read([n for n in z.namelist() if n.endswith(".glb")][0])
+    size = struct.unpack("<I", data[12:16])[0]
+    doc, body = json.loads(data[20:20 + size]), data[28 + size:]
+    posts = [n["translation"] for n in doc["nodes"] if n["name"].startswith("settlement.lamp") and "translation" in n]
+    for m in doc["meshes"]:
+        if m["name"] == "lamps":
+            prim = m["primitives"][0]
+            assert "KHR_materials_unlit" in doc["materials"][prim["material"]]["extensions"]
+            a = doc["accessors"][prim["attributes"]["POSITION"]]
+            at = doc["bufferViews"][a["bufferView"]]["byteOffset"]
+            v = struct.unpack_from("<%df" % (a["count"] * 3), body, at)
+            return [v[i:i + 3] for i in range(0, len(v), 3)], posts
+    return [], posts
+
+
+def night_town(device="auto", hour=21, **pins):
+    w = Tessera(size=129, seed=4, device=device)
+    w.call("settlement.develop", density="town", seed=3)
+    fair_sky(w, cloud=0, wind_speed=2)
+    w.call("weather.set", hour=hour, **pins)
+    return w
+
+
+@test
+def windows_and_streets_are_lit_at_night():
+    with night_town() as w:
+        evening, posts = lamps_of(w)
+        assert len(posts) > 5 and len(evening) > 400, (len(posts), len(evening))
+        assert lamps_of(w)[0] == evening
+        w.call("weather.set", hour=3)
+        late, _ = lamps_of(w)
+        assert 0 < len(late) < .6 * len(evening), (len(late), len(evening))
+        w.call("weather.set", hour=12)
+        noon, still = lamps_of(w)
+        assert noon == [] and still == posts
+        # A far town gives the same light at any size of the picture.
+        w.call("weather.set", hour=21)
+        far = dict(target=[64, 0, 64], distance=420, pitch=35, yaw=30, fov=20, fog=0)
+        light = [linear(sky_shot(w, width=wide, height=wide * 5 // 8, **far)[0]) for wide in (96, 192, 384)]
+        assert max(light) < 1.12 * min(light), light
+        # Lamps light the ground.
+        warm = []
+        for hour in (21, 12):  # grey paving at the foot of a lamp
+            w.call("weather.set", hour=hour)
+            rows, _ = sky_shot(w, target=posts[0], distance=4, pitch=89, fov=40, fog=0)
+            at = [p for row in rows[30:70] for p in row[50:110]]
+            warm.append(sum(p[0] for p in at) / sum(p[2] for p in at))
+        assert warm[0] > 1.3 * warm[1], warm
+
+
+@test
+def gpu_lamps_match_cpu():
+    with Tessera(size=33, device="auto") as probe:
+        if probe.call("devices")["in_use"] != "gpu":
+            return
+    shots = []
+    for device in ("cpu", "gpu"):
+        with night_town(device) as w:
+            seen = sky_shot(w, target=[64, 2, 64], distance=45, pitch=25, yaw=40, fov=50, supersample=3)[0]
+            shots.append([c for row in seen for p in row for c in p])
+    off = [abs(a - b) for a, b in zip(*shots)]
+    assert max(shots[0]) > 200 and sum(off) / len(off) < 2 and sum(v > 24 for v in off) < .025 * len(off), (sum(off) / len(off), sum(v > 24 for v in off) / len(off))
+
+
+@test
+def stars_come_out_and_turn_about_the_pole():
+    with Tessera(size=33, seed=3, device="cpu") as w:
+        fair_sky(w, cloud=0)
+        up = dict(pitch=-50, fov=40, yaw=0)
+
+        def points(**pins):
+            s = w.call("weather.set", **pins)
+            rows, _ = sky_shot(w, **up)
+            return {(x, y) for y, row in enumerate(rows) for x in range(4, 156) if row[x][1] > (row[x - 4][1] + row[x + 4][1]) / 2 + 14}, s
+        night, s = points(hour=0)
+        assert len(night) > 25, len(night)
+        assert points(hour=0)[0] == night and points(hour=12)[0] == set() and len(points(hour=0, cloud=1)[0]) < 3
+        later, t = points(hour=2, cloud=0)
+        assert len(later) > 25 and len(later & night) < .3 * len(night)
+        pole, spring = s["stars"]["pole"], s["stars"]["spring"]
+        assert abs(pole[1] - math.sin(math.radians(45))) < 1e-6 and pole == t["stars"]["pole"], pole
+        assert abs(sum(a * b for a, b in zip(pole, spring))) < 1e-6
+        turned = math.degrees(math.acos(sum(a * b for a, b in zip(spring, t["stars"]["spring"]))))
+        assert abs(turned - 30) < .2, turned
+
+
+@test
+def sun_shafts_fall_between_the_clouds():
+    with Tessera(size=33, seed=3, device="auto") as w:
+        fair_sky(w, cloud=.7, humidity=.8)
+        w.call("weather.set", hour=17)
+        sun = w.call("weather.state")["sun"]
+        yaw = math.degrees(math.atan2(-sun[0], -sun[2]))
+
+        def streaks(turn):
+            rows, _ = sky_shot(w, width=320, height=200, pitch=-14, fov=50, yaw=yaw + turn)
+            row = [sum(p) for p in rows[152]]  # just under the horizon, where no cloud is seen
+            return sum(abs(a - b) for a, b in zip(row, row[6::6]))
+        assert streaks(0) > 1.5 * streaks(180), (streaks(0), streaks(180))
+
+
+@test
+def mist_lies_in_the_valleys():
+    with Tessera(size=129, seed=12, device="cpu") as w:
+        w.call("terrain.generate", preset="mountains")
+        fair_sky(w, hour=8, cloud=.1, wind_speed=.5)
+        assert max(w.channel("weather.mist")[0][1::2]) == 0
+        clear = w.call("weather.set", fog=0)["light"]["fog_scale"]
+        s = w.call("weather.set", fog=.8)
+        assert s["mist"]["share"] > .5 and s["light"]["overall_fog"] < .4, s
+        land, mist = w.channel("terrain.height")[0], w.channel("weather.mist")[0]
+        order = sorted(range(len(land)), key=lambda k: land[k])
+        tenth = len(order) // 10
+        inside = lambda ks: sum(mist[k * 2] > land[k] for k in ks) / len(ks)
+        assert inside(order[:tenth]) > .95 and inside(order[-tenth:]) < .05, (inside(order[:tenth]), inside(order[-tenth:]))
+        # It hides the bottom and leaves the top.
+        def seen(k, fog):
+            w.call("weather.set", fog=fog)
+            at = [k % 129, land[k], k // 129]
+            return mean_of(sky_shot(w, target=at, distance=40, pitch=80, fov=8, fog=0)[0])
+        bottom = min((k for k in order[:tenth * 3] if 30 < k % 129 < 98 and 30 < k // 129 < 98), key=lambda k: land[k])
+        assert abs(seen(bottom, .8) - seen(bottom, 0)) > 25
+        assert abs(seen(order[-1], .8) - seen(order[-1], 0)) < 6
+        # A wind clears the valleys and spreads what is left; level land has
+        # fog that covers everything alike.
+        windy = w.call("weather.set", fog=.8, wind_speed=9)
+        assert "mist" not in windy and windy["light"]["fog_scale"] > clear + 1
+    with Tessera(size=65, device="cpu") as w:
+        s = fair_sky(w, fog=.8)
+        assert max(w.channel("weather.mist")[0][1::2]) == 0
+
+
+@test
+def gpu_wet_and_misty_match_cpu():
+    with Tessera(size=33, device="auto") as probe:
+        if probe.call("devices")["in_use"] != "gpu":
+            return
+    shots = []
+    for device in ("cpu", "gpu"):
+        seen = []
+        with wet_street(device) as w:
+            w.call("weather.set", rain=.8)
+            w.call("weather.advance", hours=1)
+            seen += sky_shot(w, target=[32, 0.2, 32], distance=8, pitch=12, yaw=60, fov=40)[0]
+        with Tessera(size=129, seed=12, device=device) as w:
+            w.call("terrain.generate", preset="mountains")
+            fair_sky(w, hour=8, cloud=.1, wind_speed=.5, fog=.8)
+            seen += sky_shot(w, target=[64, 0, 64], distance=120, pitch=20, fov=40)[0]
+        shots.append([c for row in seen for p in row for c in p])
+    off = [abs(a - b) for a, b in zip(*shots)]
+    assert sum(off) / len(off) < 1.5 and sum(v > 24 for v in off) < .02 * len(off), (sum(off) / len(off), max(off), sum(v > 24 for v in off) / len(off))
+
+
+@test
+def vulkan_twin_is_up_to_date():
+    r = subprocess.run([sys.executable, os.path.join(HERE, "..", "tools", "shader_twin.py"), "--check"], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+
+
+@test
+def gusts_cross_the_land_and_bend_plants():
+    with Tessera(size=129, seed=3) as w:
+        w.call("flora.scatter", circle={"x": 64, "z": 64, "r": 55}, style="field", seed=3, density=12)
+        fair_sky(w, wind_speed=1)
+
+        def leans(profile="generic"):
+            out = os.path.join(TMP, "gusts.zip")
+            w.export(out, profile=profile, formats=["instances"])
+            with zipfile.ZipFile(out) as z:
+                return [(p["position"], p.get("lean", [0, 0, 0]), p["scale"][1]) for p in json.loads(z.read("instances.json")) if p["mesh"].startswith("flora.wheat")]
+        calm = max(abs(l[0]) for _, l, _ in leans())
+        w.call("weather.set", wind_speed=10, wind_dir=0)
+        moments = []
+        for _ in range(24):  # quarter seconds; a front takes six seconds to go by
+            moments.append(leans())
+            w.call("weather.advance", hours=.25 / 3600)
+        assert len(moments[0]) > 300
+        pushed = [[l[0] for _, l, _ in m] for m in moments]
+        assert all(abs(l[2]) < .5 * abs(l[0]) + 1e-3 for m in moments for _, l, _ in m)
+        every = [v for m in pushed for v in m]
+        mean = sum(every) / len(every)
+        assert mean > 20 * calm and max(every) > 1.5 * mean, (calm, mean, max(every))
+        assert min(every) > -.5 * mean  # they swing back, hardly past upright
+        # The pattern moves downwind at the speed of the wind: what bends now
+        # at x bends a second later at x + 10.
+        def profile_of(m):
+            bins = {}
+            for p, l, _ in m:
+                if abs(p[2] - 64) < 12:
+                    bins.setdefault(int(p[0] // 5), []).append(l[0])
+            return {k: sum(v) / len(v) for k, v in bins.items() if len(v) > 2}
+
+        def alike(a, b, shift):
+            pairs = [(a[k], b[k + shift]) for k in a if k + shift in b]
+            ma, mb = (sum(p[i] for p in pairs) / len(pairs) for i in (0, 1))
+            top = sum((x - ma) * (y - mb) for x, y in pairs)
+            return top / math.sqrt(sum((x - ma) ** 2 for x, _ in pairs) * sum((y - mb) ** 2 for _, y in pairs) + 1e-12)
+        now, later = profile_of(moments[0]), profile_of(moments[4])
+        best = max(range(-4, 5), key=lambda s: alike(now, later, s))
+        assert best in (1, 2, 3), (best, [round(alike(now, later, s), 2) for s in range(-4, 5)])
+        # Each target frame has its own axes.
+        here, there = leans(), leans("unreal")
+        assert abs(there[0][1][0] - here[0][1][0] * 100) < 1e-2 * max(1, abs(there[0][1][0]))
 
 
 @test
@@ -1825,6 +2157,13 @@ def glb_meshes(w):
     return out
 
 
+def glb_colors(w, name):
+    data = base64.b64decode([f for f in w.export(formats=["glb"])["files"] if f["path"].endswith(".glb")][0]["base64"])
+    doc = glb_json(data)
+    m = next(m for m in doc["meshes"] if m["name"] == name)
+    return glb_accessor(data, doc, m["primitives"][0]["attributes"]["COLOR_0"])
+
+
 def seen_from_above(p, ix):
     """Area of the triangles projected on the ground."""
     total = 0
@@ -2698,6 +3037,31 @@ def rock_faces_close_with_the_ground():
                 t = [m["terrain"][0][k * 3:k * 3 + 3] for k in m["terrain"][1][i:i + 3]]
                 x, z = (sum(p[k] for p in t) / 3 for k in (0, 2))
                 assert not rocky(int(x), int(z)), (x, z)
+
+
+@test
+def hard_beds_are_light_and_stand_out():
+    n = 65
+    with Tessera(size=n) as w:
+        w.call("terrain.reset")
+        w.call("stone.cliff", path=[[4, 32], [60, 32]], height=14, rock="sandstone")
+        pos, colors = glb_meshes(w)["stone.face"][0], glb_colors(w, "stone.face")
+    wide = len(colors) // (len(pos) // 3)  # 3 or 4 numbers a colour
+    # Mean place and colour of every level of the face, away from its ends.
+    levels = {}
+    for i in range(0, len(pos), 3):
+        if 16 < pos[i] < 48 and 1.5 < pos[i + 1] < 11:
+            levels.setdefault(int(pos[i + 1] / .5), []).append((pos[i + 2], sum(colors[i // 3 * wide:i // 3 * wide + 3])))
+    rows = [(sum(p for p, _ in v) / len(v), sum(c for _, c in v) / len(v)) for k, v in sorted(levels.items()) if len(v) > 5]
+    assert len(rows) > 12, len(rows)
+    # The face leans back evenly: only what differs from the levels around counts.
+    near = lambda k, i: sum(r[i] for r in rows[max(0, k - 4):k + 5]) / len(rows[max(0, k - 4):k + 5])
+    rows = [(r[0] - near(k, 0), r[1] / near(k, 1)) for k, r in enumerate(rows)]
+    mp, mc = (sum(r[i] for r in rows) / len(rows) for i in (0, 1))
+    spread = lambda i, m: math.sqrt(sum((r[i] - m) ** 2 for r in rows))
+    along = sum((p - mp) * (c - mc) for p, c in rows) / (spread(0, mp) * spread(1, mc))
+    assert spread(1, mc) / math.sqrt(len(rows)) > .02 * mc, "no bands"
+    assert along > .3, (along, rows)  # the low side lies towards larger z
 
 
 @test

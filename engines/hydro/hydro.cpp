@@ -350,6 +350,7 @@ class Hydro : public Engine {
         white = std::max(white, clamp(f[0], 0, 1));
       }
       for (double& v : c) v += (.97 - v) * white;
+      m.film.push_back(float(kOpenWater - .45 * white));
       remap[i] = int(m.positions.size() / 3);
       const double last = n - 1;
       m.positions.insert(m.positions.end(), {float(clamp(i % n + w.x, 0, last)), float(level + .009 + w.y), float(clamp(i / n + w.z, 0, last))});

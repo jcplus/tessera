@@ -31,8 +31,11 @@ struct Skin {
   std::vector<uint16_t> joint_ids;  // 4 per vertex
   std::vector<float> weights;       // 4 per vertex, summing to 1
   std::vector<Clip> clips;
+  float give = 0;  // how far it bends in the wind; 0 for what does not
   int clip(const std::string& name) const;  // -1 when missing
 };
+
+constexpr float kOpenWater = 2;
 
 // Neutral render packets: what a renderer needs, nothing about how.
 struct Mesh {
@@ -40,6 +43,9 @@ struct Mesh {
   std::vector<float> positions;  // xyz, Y-up, metres
   std::vector<float> normals;    // xyz
   std::vector<float> colors;     // linear rgb
+  // Water that mirrors the sky, one value a vertex, or none: 0 dry .. 1 a full
+  // film on a surface; open water is kOpenWater, down to 1.55 under foam.
+  std::vector<float> film;
   std::vector<uint32_t> indices;
   bool double_sided = false;
   bool casts_shadow = true;  // false for rain, snow and other effects
@@ -54,10 +60,24 @@ struct Instance {
   float r = 1, g = 1, b = 1;  // tint
   int clip = -1;               // rigged meshes: motion clip, -1 for the rest pose
   float time = 0;              // seconds into the clip
+  float film = 0;              // added to the film of the mesh
+  float lean_x = 0, lean_z = 0;  // metres by which wind pushes the top aside
+};
+
+// Something that shines at night: a lit pane or a lamp. `color` is what the eye
+// sees of it, linear and possibly above 1; `cast` is the light it throws on
+// what faces it one metre off, as a multiple of that colour.
+struct Lamp {
+  float at[3] = {0, 0, 0};
+  float color[3] = {1, 1, 1};
+  float face[3] = {0, 0, 0};  // outward normal of a pane, level; 0 for a lamp that shines all round
+  float half_w = .1f, half_h = .1f;
+  float cast = 0, reach = 0;  // reach: metres at which its light has died away; 0 for none
 };
 
 struct Scene {
   std::vector<Mesh> meshes;
+  std::vector<Lamp> lamps;
   // Instances reference a mesh by name. A mesh with no instances is drawn once
   // at the origin.
   std::map<std::string, std::vector<Instance>> instances;
@@ -67,6 +87,9 @@ struct Scene {
   }
   const Mesh* find(const std::string& name) const;
 };
+
+// Lamps as a mesh that glows, at their true size, for files.
+Mesh lamp_mesh(const std::vector<Lamp>& lamps);
 
 // Joint transforms of a pose: per joint the local rotation (x y z w) and the
 // world matrix (column-major 4x4) in model space.

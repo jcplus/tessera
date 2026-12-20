@@ -183,6 +183,7 @@ void rig(Mesh& m, const Growth& g, const std::vector<float>& at_height) {
   const double at[kJ] = {0, .25, .55, .8}, share[kJ] = {.1, .25, .3, .35};
   const char* names[kJ] = {"base", "stem", "crown", "top"};
   auto skin = std::make_shared<Skin>();
+  skin->give = float(g.flex);
   for (int j = 0; j < kJ; ++j) {
     Joint jt;
     jt.name = names[j], jt.parent = j - 1;

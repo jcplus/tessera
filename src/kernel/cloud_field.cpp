@@ -16,15 +16,8 @@ uint32_t mixed(uint32_t a, uint32_t b, uint32_t c, uint32_t seed) {
 }
 double unit(uint32_t a, uint32_t b, uint32_t c, uint32_t seed) { return mixed(a, b, c, seed) / 4294967296.0; }
 
-// Smooth noise over the tile, 0..1 about .5.
-double swell(double x, double z, int cells_x, int cells_z, uint32_t seed) {
-  const double i = std::floor(x), j = std::floor(z), u = eased(x - i), v = eased(z - j);
-  auto g = [&](int a, int b) { return unit(uint32_t(((int(i) + a) % cells_x + cells_x) % cells_x), uint32_t(((int(j) + b) % cells_z + cells_z) % cells_z), 7, seed); };
-  return (g(0, 0) * (1 - u) + g(1, 0) * u) * (1 - v) + (g(0, 1) * (1 - u) + g(1, 1) * u) * v;
-}
-
 const CloudKind kKinds[] = {
-    {"stratus", 9000, 5, 5, 0, .5, false, .03, .25, 900},         {"nimbostratus", 16000, 6, 6, 0, .5, false, .02, .25, 1600},
+    {"stratus", 9000, 5, 5, 0, .5, false, .05, .25, 900},         {"nimbostratus", 16000, 6, 6, 0, .5, false, .02, .25, 1600},
     {"stratocumulus", 12000, 12, 12, .75, .35, false, .035, .6, 600}, {"altocumulus", 14000, 26, 26, .9, .35, false, .02, .5, 700},
     {"cumulus", 12000, 12, 12, .5, .75, true, .04, .7, 520},       {"cumulonimbus", 36000, 9, 9, .4, .7, true, .025, .7, 1600},
     {"cirrus", 40000, 4, 18, 0, .9, false, .0022, .7, 5000},
@@ -37,6 +30,12 @@ float quantile(std::vector<float> v, double q) {
 }
 
 }  // namespace
+
+double swell(double x, double z, int cells_x, int cells_z, uint32_t seed) {
+  const double i = std::floor(x), j = std::floor(z), u = eased(x - i), v = eased(z - j);
+  auto g = [&](int a, int b) { return unit(uint32_t(((int(i) + a) % cells_x + cells_x) % cells_x), uint32_t(((int(j) + b) % cells_z + cells_z) % cells_z), 7, seed); };
+  return (g(0, 0) * (1 - u) + g(1, 0) * u) * (1 - v) + (g(0, 1) * (1 - u) + g(1, 1) * u) * v;
+}
 
 const CloudKind& cloud_kind(const std::string& type) {
   for (const CloudKind& k : kKinds)

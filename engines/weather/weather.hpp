@@ -92,6 +92,11 @@ class Ground {
   // Takes `fall` off covered cells; water runs to the edge of the roof and
   // drips, snow stays up.
   void roofs(std::vector<float>& fall, bool drips) const;
+  // Fog that gathers where cold air comes to rest: for every cell the height
+  // of its upper side and how much of a beam a metre of it takes. `fog` is how
+  // thick it is, 0..1. Returns the share of the fog that lies so, 0 on level
+  // land or in a wind, where it covers everything alike.
+  double mist(const Context& ctx, double fog, double speed, std::vector<float>& out) const;
 
  private:
   double toward_ = 1e9;

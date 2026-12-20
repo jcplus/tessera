@@ -28,6 +28,28 @@ void Mesh::compute_normals() {
     else normals[i + 1] = 1;
   }
 }
+Mesh lamp_mesh(const std::vector<Lamp>& lamps) {
+  MeshBuilder b;
+  for (const Lamp& l : lamps) {
+    const double c[3] = {l.color[0], l.color[1], l.color[2]};
+    const float* f = l.face;
+    const uint32_t i = uint32_t(b.m.positions.size() / 3);
+    if (f[0] == 0 && f[2] == 0) {
+      b.box(l.at[0], l.at[1], l.at[2], 2 * l.half_w, 2 * l.half_h, 2 * l.half_w, 0xffffff);
+      for (size_t k = size_t(i) * 3; k < b.m.colors.size(); ++k) b.m.colors[k] = l.color[k % 3];
+      continue;
+    }
+    for (int k = 0; k < 4; ++k) {
+      const double u = (k == 0 || k == 3 ? -1 : 1) * l.half_w, v = (k < 2 ? -1 : 1) * l.half_h;
+      b.vertex(l.at[0] + f[0] * .004 + f[2] * u, l.at[1] + v, l.at[2] + f[2] * .004 - f[0] * u, c);
+    }
+    b.m.indices.insert(b.m.indices.end(), {i, i + 1, i + 2, i, i + 2, i + 3});
+  }
+  Mesh m = b.done("lamps");
+  m.casts_shadow = false, m.glows = true;
+  return m;
+}
+
 const Mesh* Scene::find(const std::string& name) const {
   for (const auto& m : meshes)
     if (m.name == name) return &m;

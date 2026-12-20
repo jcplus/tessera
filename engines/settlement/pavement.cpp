@@ -55,6 +55,7 @@ struct Near {
 class Pavement {
  private:
   const Context& ctx_;
+  const Channel* wet_ = ctx_.find("weather.wet");
   const std::vector<Road>& roads_;
   int n_;
 
@@ -104,6 +105,7 @@ class Pavement {
     blocks.triangles(blocks.corners(true), [&](int a, int b, int c) { triangle(a, b, c); });
     for (size_t i = 0; i < roads_.size(); ++i) lines(int(i));
     out_.double_sided = true;
+    if (!out_.film.empty()) out_.film.resize(out_.positions.size() / 3, 0.f);
     return std::move(out_);
   }
 
@@ -388,8 +390,8 @@ class Pavement {
     uint32_t grain = 0;
     double amount = shed(road, k, grain);
     if (amount > 0) blend(c, rgb(grain), .8 * amount * (.4 + .6 * noise(x, z, 1.9, 6)));
-    if (const Channel* wet = ctx_.find("weather.wet"))
-      for (double& v : c.c) v *= 1 - .3 * wet->data[size_t(k)];
+    if (wet_)
+      for (double& v : c.c) v *= 1 - .3 * wet_->data[size_t(k)];
     return c;
   }
 
@@ -413,6 +415,13 @@ class Pavement {
     auto [it, added] = ids_.emplace(key, uint32_t(out_.positions.size() / 3));
     if (!added) return it->second;
     push(p, c);
+    if (wet_) {
+      // Loose stones and earth let water sink in.
+      double film = 0;
+      for (int i = 0; i < 3; ++i) film += w[size_t(i)] * wet_->data[size_t(t.v[i])];
+      out_.film.resize(out_.positions.size() / 3 - 1, 0.f);
+      out_.film.push_back(float(film * (surface_of(roads_[size_t(road)]).loose < .2 ? 1 : .45)));
+    }
     double nx = 0, nz = 0;
     for (int i = 0; i < 3; ++i) {
       int x = t.v[i] % n_, z = t.v[i] / n_;

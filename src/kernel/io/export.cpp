@@ -76,6 +76,14 @@ Json place(const Profile& p, const Instance& s, int n, double pixels) {
   o["position"] = Json::list(pos);
   o["yaw_degrees"] = yaw;
   o["scale"] = Json::list(scl);
+  if (s.lean_x != 0 || s.lean_z != 0) {  // how far the wind pushes the top aside
+    std::vector<double> lean = {s.lean_x, 0, s.lean_z};
+    if (p.id == "unreal") lean = {s.lean_x * 100, s.lean_z * 100, 0};
+    else if (p.id == "unity" || p.id == "c4d") lean[2] = -lean[2];
+    else if (p.id == "blender" || p.id == "max") lean = {s.lean_x, -s.lean_z, 0};
+    else if (p.id == "gamemaker") lean = {s.lean_x * pixels, s.lean_z * pixels, 0};
+    o["lean"] = Json::list(lean);
+  }
   return o;
 }
 }  // namespace
@@ -118,6 +126,7 @@ Json export_world(Context& ctx, Engine& root, const Json& args) {
   bool gathered = false;
   auto gather = [&]() -> Scene& {
     if (!gathered && ctx.gather) ctx.gather(scene);
+    if (!gathered && !scene.lamps.empty()) scene.add(lamp_mesh(scene.lamps));
     gathered = true;
     return scene;
   };

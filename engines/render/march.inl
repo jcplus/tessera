@@ -48,12 +48,13 @@ static inline float lumps(constant Air& a, device const uint* noise, float3 p) {
   return v / 255;
 }
 
-// Noise eats into the thin rim of a cloud and leaves its core.
+// Noise eats into the thin rim of a cloud and leaves its core. Ice is smooth.
 static inline float eroded(constant Air& a, device const uint* noise, float3 p, float dense) {
   if (dense <= 0) return 0;
   if (dense > .996f) return 1;
   float3 q = float3(p.x - a.tile[0], p.y - a.tile[3], p.z - a.tile[1]) * (1 / a.form[3]);
   float eaten = a.form[2] * (1 - .62f * lumps(a, noise, q) - .38f * lumps(a, noise, q * 3.1f));
+  eaten = eaten * (1 - .85f * smoothstep(a.sun[3] - .12f, a.sun[3] + .04f, (p.y - a.tile[3]) / a.form[0]));
   return clamp((dense - eaten) / (1 - eaten), 0.f, 1.f);
 }
 static inline float dense_at(constant Air& a, device const uint* cells, device const uint* noise, float3 p) {
@@ -105,7 +106,9 @@ static inline float4 march(constant Air& a, device const uint* cells, device con
       float beyond = q.y < a.tile[3] + a.form[0] ? voxel(a, cells, q).sun : 0;
       float deep = near * a.form[1] + beyond, high = clamp((p.y - a.tile[3]) / a.form[0], 0.f, 1.f);
       float direct = first * exp(-deep) + second * exp(-.3f * deep) + .7f / (1 + .1125f * deep);
-      float3 light = three(a.sun_color) * (.62f * direct) + three(a.sky) * (.17f + .38f / (1 + .1125f * s.up)) + three(a.ground) * (.12f * (1 - high));
+      float3 light = three(a.sun_color) * (.62f * direct) + three(a.sky) * (.07f + .48f / (1 + .1125f * s.up));
+      // What lies in a hollow of the underside gets less from the ground.
+      if (high < .4f) light = light + three(a.ground) * (.14f * (1 - 2.5f * high) * (1 - .8f * dense_at(a, cells, noise, p - float3(0, a.form[0] * .03f, 0))));
       // A flash lights the cloud from within, less through more of it.
       float3 off = p - three(a.flash);
       light = light + float3(.75f, .85f, 1.f) * (a.flash[3] / (1 + dot(off, off) / 360000.f));

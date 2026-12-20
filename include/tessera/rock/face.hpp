@@ -23,9 +23,8 @@ struct Bluff {
 // How far the rock stands back from its mean surface at a point, -1..1:
 // beds and their soft seams, joints, hollows.
 double recess(int rock, uint32_t seed, V3 p);
-// Light and dark of bare rock, around 1.
-double face_shade(int rock, uint32_t seed, V3 p);
-uint32_t rock_color(int rock);
+// Colour of bare rock at a point, in linear light.
+void face_color(int rock, uint32_t seed, V3 p, double out[3]);
 
 // The surface of all rock cells. It is open where they meet plain ground and
 // there follows the straight sides of the cells exactly.

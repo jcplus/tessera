@@ -160,6 +160,12 @@ double off(double up, double along, double sun_up) {  // cosine of the angle rou
 
 void sunbeam(double up, double out[3], double height) { beams().at(clamp(height, 0, kTop), up, out); }
 
+void air_lobes(double along, double& gas, double& haze) {
+  const double g = kLobe * kLobe;
+  gas = 3 * (1 + along * along) / (16 * M_PI);
+  haze = 2 * gas * (1 - g) / ((2 + g) * std::pow(std::max(1e-6, 1 + g - 2 * kLobe * along), 1.5));
+}
+
 Sky::Sky(double sun_up, int across, int around, int steps) : across_(across), around_(around), sun_up_(clamp(sun_up, -1, 1)), table_(size_t(across) * around * 9) {
   for (int x = 0; x < across; ++x) {
     const double up = Beams::sq(double(x) / (across - 1));
@@ -177,6 +183,21 @@ Sky::Sky(double sun_up, int across, int around, int steps) : across_(across), ar
   }
 }
 
+void Sky::parts(double up, double even[3], double gas[3], double haze[3]) const {
+  const double x = std::sqrt(clamp(up, 0, 1)) * (across_ - 1);
+  const int i = std::min(across_ - 2, int(x));
+  double* to[3] = {even, gas, haze};
+  for (int part = 0; part < 3; ++part)
+    for (int k = 0; k < 3; ++k) {
+      double sum = 0;
+      for (int z = 0; z < around_; ++z) {
+        const float* a = &table_[size_t(i * around_ + z) * 9 + size_t(part * 3 + k)];
+        sum += a[0] + (a[around_ * 9] - a[0]) * (x - i);
+      }
+      to[part][k] = sum / around_;
+    }
+}
+
 void Sky::at(double up, double along, double out[3]) const {
   up = clamp(up, 0, 1);
   const double x = std::sqrt(up) * (across_ - 1), z = std::sqrt((1 - off(up, along, sun_up_)) / 2) * (around_ - 1);
@@ -184,8 +205,8 @@ void Sky::at(double up, double along, double out[3]) const {
   const double u = x - i, v = z - j;
   const float* a = &table_[size_t(i * around_ + j) * 9];
   const float* b = a + around_ * 9;
-  const double gas = 3 * (1 + along * along) / (16 * M_PI), g = kLobe * kLobe;
-  const double haze = 2 * gas * (1 - g) / ((2 + g) * std::pow(std::max(1e-6, 1 + g - 2 * kLobe * along), 1.5));
+  double gas, haze;
+  air_lobes(along, gas, haze);
   const double lobe[3] = {1, gas, haze};
   for (int k = 0; k < 3; ++k) {
     out[k] = 0;

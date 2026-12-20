@@ -55,7 +55,7 @@ Animals: herds, flocks and schools that graze, wander, rest at night and flee fr
 
 Vegetation placement by species mix, density, clustering and site rules.
 
-- 读取：`terrain.height`, `terrain.cover`, `hydro.depth`, `settlement.sites`, `settlement.roads`, `stone.instances`, `planet.state`, `weather.state`, `weather.snow`
+- 读取：`terrain.height`, `terrain.cover`, `hydro.depth`, `settlement.sites`, `settlement.roads`, `stone.instances`, `planet.state`, `weather.state`, `weather.snow`, `weather.wind`
 - 写入：`flora.instances`
 - 自带 present（渲染数据包）：是
 - kinds：`oak`, `cedar`, `cherry`, `bush`, `bloom`, `reed`, `birch`, `maple`, `willow`, `poplar`, `pine`, `spruce`, `fir`, `cypress`, `larch`, `palm`, `date_palm`, `juniper`, `rose`, `berry_bush`, `grass`, `fern`, `wheat`, `lavender`, `cactus`, `barrel_cactus`, `agave`
@@ -174,7 +174,7 @@ The planet under the map (virtual): place on the globe, sun, moon, tides, gravit
 
 Shared renderer: draws render packets from all engines to PNG, CPU or GPU.
 
-- 读取：`render packets from every presenting engine`, `weather.state`
+- 读取：`render packets from every presenting engine`, `weather.state`, `weather.mist`
 - 写入：—
 - 自带 present（渲染数据包）：否
 - GPU：Metal 4x MSAA or Vulkan compute raster
@@ -209,7 +209,7 @@ Loose sand on the ground: slopes that slide to rest, damp sand that stands and d
 
 Roads and buildings: whole places laid out by the planet's population and climate, single buildings, castles.
 
-- 读取：`terrain.height`, `terrain.cover`, `hydro.depth`, `flora.instances`, `stone.instances`, `planet.state`, `weather.wet (display only)`
+- 读取：`terrain.height`, `terrain.cover`, `hydro.depth`, `flora.instances`, `stone.instances`, `planet.state`, `weather.wet (display only)`, `weather.state (display only)`
 - 写入：`settlement.sites`, `settlement.roads`, `settlement.lots`, `settlement.edge`, `settlement.spill`, `settlement.roof`, `terrain.height (level roads and platforms)`, `flora.instances`, `stone.instances`
 - 自带 present（渲染数据包）：是
 - styles：`alpine`, `nordic`, `temperate`, `mediterranean`, `desert`, `tropical`, `brick`, `concrete`, `glass`
@@ -277,7 +277,7 @@ Height field and surface cover: brushes, regions, routes, generation and import.
 Weather that follows the climate of the place: dry and wet spells, drizzle, steady rain, showers, thunderstorms with lightning, snow, fog, wind shaped by the land, snow cover, light.
 
 - 读取：`terrain.height`, `planet.state`, `hydro.depth`, `settlement.roof`, `settlement.edge`, `game clock`
-- 写入：`weather.state`, `weather.temperature`, `weather.snow`, `weather.rain`, `weather.wet`, `weather.wind`
+- 写入：`weather.state`, `weather.temperature`, `weather.snow`, `weather.rain`, `weather.wet`, `weather.wind`, `weather.mist`
 - 自带 present（渲染数据包）：是
 
 | 操作 | 说明 | 参数 |

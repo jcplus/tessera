@@ -144,7 +144,7 @@ const Mesh& Faces::mesh(const Context& ctx) {
     const size_t near = size_t(std::lround(p.z)) * n + size_t(std::lround(p.x));
     const int rock = kind_at(p);
     double base[3];
-    MeshBuilder::rgb(rock::rock_color(rock), rock::face_shade(rock, b.seed, p), base);
+    rock::face_color(rock, b.seed, p, base);
     // Soil and grass hold on ledges, in patches.
     const double ledge = eased((nn.y - .72 - .3 * (noise3(p * .9) - .5)) / .18);
     const double patch = eased((relief / .2 - .35 + 1.2 * (noise3(p * 1.7 + V3{3, 8, 1}) - .5)) / .4);
@@ -152,8 +152,9 @@ const Mesh& Faces::mesh(const Context& ctx) {
     const double white = snow && snow->n == n ? clamp(snow->data[near] * 25, 0, 1) * eased((nn.y - .35) / .4) : 0;
     mesh_.positions.insert(mesh_.positions.end(), {float(p.x), float(p.y), float(p.z)});
     mesh_.normals.insert(mesh_.normals.end(), {float(nn.x), float(nn.y), float(nn.z)});
+    if (wet) mesh_.film.push_back(float(.5 * wet->data[near] * (1 - white)));
     for (size_t q = 0; q < 3; ++q) {
-      double c = std::pow(clamp(base[q], 0, 1), 2.2) * (wet ? 1 - .3 * wet->data[near] : 1);
+      double c = base[q] * (wet ? 1 - .3 * wet->data[near] : 1);
       c += (.85 - c) * white;
       mesh_.colors.push_back(float(soil[q] + (c - soil[q]) * stone));
     }

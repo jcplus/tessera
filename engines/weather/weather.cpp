@@ -35,7 +35,7 @@ class Weather : public Engine {
     d["version"] = kVersion;
     d["summary"] = "Weather that follows the climate of the place: dry and wet spells, drizzle, steady rain, showers, thunderstorms with lightning, snow, fog, wind shaped by the land, snow cover, light.";
     d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "planet.state", "hydro.depth", "settlement.roof", "settlement.edge", "game clock"});
-    d["writes"] = Json::list(std::vector<std::string>{"weather.state", "weather.temperature", "weather.snow", "weather.rain", "weather.wet", "weather.wind"});
+    d["writes"] = Json::list(std::vector<std::string>{"weather.state", "weather.temperature", "weather.snow", "weather.rain", "weather.wet", "weather.wind", "weather.mist"});
     d["presents"] = true;
     Json& o = d["ops"];
     o["reset"] = op_spec("Restart the clock and the weather; clears snow and pinned fields.", Json::parse(R"({"hour":"0..24, default 9","day_of_year":"1..365, default 120","time_scale":"game seconds per simulated second, default 60","seed":"weather seed, default world seed"})"));
@@ -154,7 +154,7 @@ class Weather : public Engine {
   Json save(const Context&) const override {
     Json s = Json::object();
     s["laid"] = laid_, s["seed"] = double(seed_), s["clouds"] = clouds_, s["falls_as"] = double(int(falls_as_));
-    s["sail"] = Json::list(std::vector<double>{sailed_, sail_x_, sail_z_});
+    s["sail"] = Json::list(std::vector<double>{sailed_, sail_x_, sail_z_, blown_});
     Json pins = Json::object();
     for (const auto& [k, v] : pins_) pins[k] = v;
     s["pins"] = pins;
@@ -167,7 +167,7 @@ class Weather : public Engine {
     if (!s.is_object()) return;
     laid_ = s.num("laid", ctx.clock.t), seed_ = uint32_t(s.num("seed", 1));
     clouds_ = s.flag("clouds", true), falls_as_ = Rain(std::clamp(int(s.num("falls_as", 0)), 0, int(Rain::shower)));
-    if (const Json& v = s.get("sail"); v.size() == 3) sailed_ = v[0].number(), sail_x_ = v[1].number(), sail_z_ = v[2].number();
+    if (const Json& v = s.get("sail"); v.size() >= 3) sailed_ = v[0].number(), sail_x_ = v[1].number(), sail_z_ = v[2].number(), blown_ = v.size() > 3 ? v[3].number() : 0;
     pins_.clear();
     for (const auto& [k, v] : s.get("pins").members()) pins_[k] = v.number();
     called_.clear();
@@ -189,9 +189,11 @@ class Weather : public Engine {
   Days days_;
   Ground ground_;
   std::map<std::string, double> pins_;
+  double valley_ = 0;  // share of the fog that lies in the valleys
   double laid_ = 0;  // clock time up to which rain and snow have reached the ground
   bool clouds_ = true;
   double sailed_ = 0, sail_x_ = 0, sail_z_ = 0;  // metres the clouds have moved
+  double blown_ = 0;  // metres the air at the ground has moved
 
   Rain falls_as_ = Rain::none;  // kind of rain asked for
   ShowerField showers_;
@@ -677,7 +679,9 @@ class Weather : public Engine {
       wind.data[size_t(k) * 2] = float(std::cos(to) * v + shaft.y), wind.data[size_t(k) * 2 + 1] = float(std::sin(to) * v + shaft.z);
     }
     over_ /= double(n) * n;
-    for (const char* c : {"weather.temperature", "weather.snow", "weather.rain", "weather.wet", "weather.wind"}) ctx.touch(c);
+    Channel& mist = ctx.channel("weather.mist", 2);
+    valley_ = ground_.mist(ctx, s_.fog, s_.wind, mist.data);
+    for (const char* c : {"weather.temperature", "weather.snow", "weather.rain", "weather.wet", "weather.wind", "weather.mist"}) ctx.touch(c);
     publish(ctx);
   }
 
@@ -771,10 +775,11 @@ class Weather : public Engine {
     sheet["visible"] = clouds_, sheet["seed"] = double(seed_ % 1000);
     // Clouds sail with the wind aloft, at the pace of the simulation.
     const double gone = (ctx.clock.t - sailed_) / std::max(1e-6, ctx.clock.scale);
-    if (gone > 0 && gone < 86400) sail_x_ += 2 * s_.wind_x * gone, sail_z_ += 2 * s_.wind_z * gone;
+    if (gone > 0 && gone < 86400) sail_x_ += 2 * s_.wind_x * gone, sail_z_ += 2 * s_.wind_z * gone, blown_ += s_.wind * gone;
     sailed_ = ctx.clock.t;
     sheet["offset"] = Json::list(std::vector<double>{sail_x_, sail_z_});
     o["clouds"] = sheet;
+    o["gusts"]["gone"] = blown_;
     sail(ctx, ctx.clock.t);
     if (showers_.moving() && s_.mm_per_hour > 0) {
       // Shafts of rain under these clouds: the mean over the region, and
@@ -791,6 +796,8 @@ class Weather : public Engine {
     double sx = sun3[0], sy = sun3[1], sz = sun3[2];
     o["sun"] = Json::list(std::vector<double>{sx, sy, sz});
     o["moon"] = Json::list(std::vector<double>{moon3[0], moon3[1], moon3[2]}), o["moon_light"] = moon_light;
+    o["stars"]["pole"] = Json::list(std::vector<double>{over.pole[0], over.pole[1], over.pole[2]});
+    o["stars"]["spring"] = Json::list(std::vector<double>{over.spring[0], over.spring[1], over.spring[2]});
     const Daylight air = daylight_at(sy);
     const double day = air.day, dim = 1 - .7 * s_.cloud;
     auto mix3 = [](const double a[3], const double b[3], double t) {
@@ -798,7 +805,9 @@ class Weather : public Engine {
     };
     const double grey[3] = {.55 * day, .58 * day, .62 * day};
     const double moon[3] = {.06 + .12 * moon_light, .08 + .14 * moon_light, .14 + .2 * moon_light};
-    auto sky = mix3(air.sky, grey, s_.cloud), fog = mix3(air.horizon, grey, clamp(.1 + .7 * s_.cloud + .4 * hard + .6 * s_.fog, 0, 1));
+    const double even = s_.fog * (1 - valley_);  // fog that covers everything alike
+    const double murk = clamp(.1 + .7 * s_.cloud + .4 * hard + .6 * even, 0, 1);  // share of the far air that is cloud and mist
+    auto sky = mix3(air.sky, grey, s_.cloud), fog = mix3(air.horizon, grey, murk);
     const double night_sky[3] = {.05, .07, .14};
     for (size_t i = 0; i < 3; ++i) sky[i] += night_sky[i] * (1 - day), fog[i] += .5 * night_sky[i] * (1 - day);
     std::vector<double> sun(3), between(3);  // between: where no cloud is in the way
@@ -809,9 +818,10 @@ class Weather : public Engine {
     std::vector<double> night = moon3[1] > .15 ? std::vector<double>{moon3[0], moon3[1], moon3[2]} : std::vector<double>{.2, .9, .3};
     light["sun"] = sy > -.005 ? Json::list(std::vector<double>{sx, std::max(sy, .002), sz}) : Json::list(night);
     light["sun_color"] = Json::list(sun), light["sun_between_clouds"] = Json::list(between), light["sky"] = Json::list(sky), light["ground"] = Json::list(ground);
-    light["fog"] = Json::list(fog);
-    light["fog_scale"] = 1 + .7 * hard + .25 * s_.humidity * s_.cloud + 2.2 * s_.fog;
+    light["fog"] = Json::list(fog), light["clear"] = (1 - murk) * std::min(1.0, day * 25) * (1 - eased((s_.cloud - .6) / .4));  // how far the air shows where the sun is
+    light["fog_scale"] = 1 + .7 * hard + .25 * s_.humidity * s_.cloud + 2.2 * even, light["overall_fog"] = even;
     o["light"] = light;
+    if (valley_ > 0) o["mist"]["share"] = valley_;
     Strike hit;
     if (Flash f; flashing(ctx, hit, f)) {
       Json q = Json::object();

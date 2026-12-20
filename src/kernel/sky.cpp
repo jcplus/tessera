@@ -42,6 +42,7 @@ SkyState sky_at(const Clock& clock, double latitude, double heading, const Orbit
   double dec = orbit.tilt * rad * std::sin(season);
   s.declination = dec / rad;
   s.sun_altitude = aim(dec, H, s.sun);
+  aim(M_PI / 2, 0, s.pole), aim(0, H + season, s.spring);
   double c = clamp(-std::tan(phi) * std::tan(dec), -1, 1);
   s.daylight_hours = 24 * std::acos(c) / M_PI;
   if (orbit.moon && orbit.moon_days > 0) {

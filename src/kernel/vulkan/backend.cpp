@@ -17,7 +17,7 @@ struct Shader {
 };
 #include "pipelines.inc"
 
-constexpr uint32_t slots = 9, maxDispatches = 1024;
+constexpr uint32_t slots = 10, maxDispatches = 1024;
 void check(VkResult result, const char* op) {
   if (result != VK_SUCCESS) throw Error(std::string(op) + ": VkResult " + std::to_string(result));
 }

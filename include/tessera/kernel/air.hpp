@@ -19,12 +19,19 @@ class Sky {
   // `up` is the sine of the altitude looked at, `along` the cosine of the angle
   // between that direction and the sun.
   void at(double up, double along, double out[3]) const;
+  // What `at` adds up at that altitude, the mean of all sides: light scattered
+  // evenly, by gas and by haze, the last two before their lobes (air_lobes).
+  void parts(double up, double even[3], double gas[3], double haze[3]) const;
 
  private:
   int across_, around_;
   double sun_up_;
   std::vector<float> table_;  // scattered evenly, by gas without its lobe, by haze without its lobe
 };
+
+// How much more gas and haze send towards the eye from one side than another;
+// `along` is the cosine of the angle between the view and the sun.
+void air_lobes(double along, double& gas, double& haze);
 
 // The same light summed up and brought to a range that can be shown: the eye
 // follows most of the change from noon to night, not all of it.

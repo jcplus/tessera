@@ -11,7 +11,9 @@
 #include <map>
 #include <tuple>
 
+#include "around.hpp"
 #include "clouds.hpp"
+#include "shading.hpp"
 #include "tessera/body/body.hpp"
 #include "tessera/plant/plant.hpp"
 #include "tessera/kernel.hpp"
@@ -19,7 +21,22 @@
 namespace tessera {
 namespace {
 
+using render::Around;
 using render::Clouds;
+
+// The laws of surface.inl for the CPU.
+namespace laws {
+using namespace render::shared;
+#define constant const
+#define device
+#define SURFACE_LAWS(...) __VA_ARGS__
+#include "surface.inl"
+#undef SURFACE_LAWS
+#undef constant
+#undef device
+}  // namespace laws
+
+constexpr size_t kVertex = 10, kTriangle = 3 * kVertex;  // floats
 
 using M4 = std::array<double, 16>;  // column-major
 
@@ -55,7 +72,20 @@ M4 ortho(double half_w, double half_h, double near, double far) {
 struct Light {
   float sun[3], sky[3], ground[3], sun_color[3], fog[3], density;
   float eye[3];
+  // The far air by direction: its light is fog where `clear` is 0, else it
+  // follows the sun. even, gas, haze: see Sky::parts; rim: their mean as shown.
+  float clear = 0, even[3] = {}, gas[3] = {}, haze[3] = {}, rim[3] = {};
+  // Colour of the air along a view whose cosine with the sun is `along`.
+  void air(double along, float out[3]) const {
+    for (int i = 0; i < 3; ++i) out[i] = fog[i];
+    if (clear <= 0) return;
+    double g, h;
+    air_lobes(along, g, h);
+    for (int i = 0; i < 3; ++i) out[i] = std::max(0.f, out[i] + clear * float(1 - std::exp(-(even[i] + gas[i] * g + haze[i] * h)) - rim[i]));
+  }
 };
+// Air takes blue light out of a view sooner than red, and puts it back sooner.
+constexpr float kVeil[3] = {.78f, 1, 1.5f};
 
 // Depth map of the scene seen along a direction. The rows give texel x, texel
 // y and depth (0 nearest the light, 1 farthest) of a world point.
@@ -74,21 +104,26 @@ static_assert(sizeof(Map) == 64);
 
 constexpr float kReach[4] = {.5f, 1.3f, 3.2f, 8};  // metres at which the sky is probed
 
-const char* kMetal = R"(
+const std::string kMetal = std::string(R"(
 #include <metal_stdlib>
 using namespace metal;
+)") +
+#define SURFACE_LAWS(...) #__VA_ARGS__
+#include "surface.inl"
+#undef SURFACE_LAWS
+                           R"(
 struct Map { float4 x, y, z, info; };
-struct U { float4x4 vp; float4 eye; float4 sun; float4 sky; float4 ground; float4 sunc; float4 fog; Map shadow; Map open; float4 window; float4 slant; };
-struct V { float4 pos [[position]]; float3 n; float3 c; float3 w; float3 face [[flat]]; };
-static float3 at(device const float* v, uint id) { return float3(v[id * 9], v[id * 9 + 1], v[id * 9 + 2]); }
+struct U { float4x4 vp; float4 eye; float4 sun; float4 sky; float4 ground; float4 sunc; float4 fog; Map shadow; Map open; float4 window; float4 slant; float4 even; float4 gas; float4 haze; float4 rim; };
+struct V { float4 pos [[position]]; float3 n; float3 c; float3 w; float3 face [[flat]]; float film; };
+static float3 at(device const float* v, uint id) { return float3(v[id * 10], v[id * 10 + 1], v[id * 10 + 2]); }
 static float3 project(constant Map& m, float3 p) { return float3(dot(m.x.xyz, p) + m.x.w, dot(m.y.xyz, p) + m.y.w, dot(m.z.xyz, p) + m.z.w); }
 vertex float4 map_vs(uint id [[vertex_id]], device const float* v [[buffer(0)]], constant Map& m [[buffer(1)]]) {
   float3 q = project(m, at(v, id));
   return float4(q.x / m.info.x * 2 - 1, 1 - q.y / m.info.x * 2, q.z, 1);
 }
 vertex V vs(uint id [[vertex_id]], device const float* v [[buffer(0)]], constant U& u [[buffer(1)]]) {
-  V o; device const float* p = v + id * 9; uint t = id / 3 * 3;
-  o.w = float3(p[0], p[1], p[2]); o.n = float3(p[3], p[4], p[5]); o.c = float3(p[6], p[7], p[8]);
+  V o; device const float* p = v + id * 10; uint t = id / 3 * 3;
+  o.w = float3(p[0], p[1], p[2]); o.n = float3(p[3], p[4], p[5]); o.c = float3(p[6], p[7], p[8]); o.film = p[9];
   o.face = cross(at(v, t + 1) - at(v, t), at(v, t + 2) - at(v, t));
   o.pos = u.vp * float4(o.w, 1);
   o.pos.z = (o.pos.z + o.pos.w) * .5;  // the matrix gives depth -1..1, this device clips to 0..1
@@ -138,19 +173,56 @@ static float cloudlit(constant U& u, device const float* light, float3 p) {
   int k = c.y * n + c.x;
   return mix(mix(light[k], light[k + 1], t.x), mix(light[k + n], light[k + n + 1], t.x), t.y);
 }
+// The air between: its colour by direction, and how much of it lies there.
+static float3 air(constant U& u, float3 view) {
+  float nu = dot(view, u.sun.xyz), g = .6084;
+  float gas = .05968310 * (1 + nu * nu), haze = 2 * gas * (1 - g) / ((2 + g) * pow(max(1e-6, 1 + g - 1.56 * nu), 1.5));
+  return max(float3(0), u.fog.rgb + u.rim.w * (1 - exp(-(u.even.rgb + u.gas.rgb * gas + u.haze.rgb * haze)) - u.rim.rgb));
+}
+// Share of the sun on the ground close by, from four steps away. Ground that
+// stands over the place is passed over: its sunny top faces away.
+static float glow(constant U& u, device const float* open, device const float* shadow, float3 p, float3 n) {
+  int size = int(u.open.info.x), wide = int(u.shadow.info.x);
+  if (size == 0 || wide == 0) return .5;  // not known
+  float3 q = project(u.open, p + n * (1.5 * u.open.info.y));
+  float sum = 0, known = 0;
+  for (int k = 0; k < 4; ++k) {
+    float2 d = float2(k == 0 ? 2 : k == 1 ? -2 : 0, k == 2 ? 2 : k == 3 ? -2 : 0);
+    int2 c = int2(floor(q.xy + d / u.open.info.y));
+    if (c.x < 0 || c.y < 0 || c.x >= size || c.y >= size) continue;
+    float deep = open[c.y * size + c.x];
+    if (deep >= 1) continue;
+    float rise = (q.z - deep) * u.open.info.w, below = 1 - smoothstep(1.0, 3.0, rise);
+    float3 s = project(u.shadow, float3(p.x + d.x, p.y + n.y * 1.5 * u.open.info.y + rise + .05 + 2 * u.shadow.info.y, p.z + d.y));
+    int2 t = int2(floor(s.xy));
+    bool free = t.x < 0 || t.y < 0 || t.x >= wide || t.y >= wide || s.z <= shadow[t.y * wide + t.x];
+    sum += free ? below : 0, known += below;
+  }
+  return known > .01 ? sum / known : 0;
+}
 fragment float4 fs(V i [[stage_in]], constant U& u [[buffer(1)]], device const float* shadow [[buffer(2)]],
-                   device const float* open [[buffer(3)]], device const float* clouds [[buffer(4)]]) {
+                   device const float* open [[buffer(3)]], device const float* clouds [[buffer(4)]],
+                   device const float* around [[buffer(5)]]) {
   float3 toEye = u.eye.xyz - i.w;
-  float d = length(toEye) * u.fog.w, f = 1 - exp(-d * d);
+  float d = length(toEye) * u.fog.w;
+  float3 f = 1 - exp(-d * d * mix(float3(1), float3(.78, 1, 1.5), u.rim.w)), far = air(u, -normalize(toEye));
   // Without a normal the colour is light given off, on top of the air before it.
-  if (dot(i.n, i.n) < 1e-6) return float4(pow(clamp(i.c + u.fog.rgb * f, 0.0, 1.0), float3(1 / 2.2)), 1);
+  float4 fog = mist(around, u.eye.xyz, -normalize(toEye), length(toEye), u.sun.xyz);
+  if (dot(i.n, i.n) < 1e-6) return float4(pow(clamp((i.c + far * f) * fog.w + fog.rgb, 0.0, 1.0), float3(1 / 2.2)), 1);
   float3 n = normalize(i.n);
   if (dot(n, i.face) * dot(i.face, toEye) < 0) n = -n;
-  float3 hemi = mix(u.ground.rgb, u.sky.rgb, n.y * .5 + .5);
-  float sun = max(0.0, dot(n, u.sun.xyz)) * .95;
-  if (sun > 0) sun *= sunlit(u.shadow, shadow, i.w, n) * cloudlit(u, clouds, i.w);
-  float3 c = i.c * (hemi * .62 * skylit(u.open, open, i.w, n) + u.sunc.rgb * sun);
-  c = mix(c, u.fog.rgb, f);
+  float sun = max(0.0, dot(n, u.sun.xyz)) * .95, cloud = cloudlit(u, clouds, i.w);
+  if (sun > 0) sun *= sunlit(u.shadow, shadow, i.w, n);
+  // Light thrown back by the ground falls on what faces down and comes from
+  // whatever hides the sky. In shadow only what the sky gave is left of it.
+  float up = n.y * .5 + .5, sees = skylit(u.open, open, i.w, n);
+  float3 direct = u.sunc.rgb * (max(0.0, u.sun.y) * .95 * cloud), dim = u.sky.rgb * .434;
+  float3 thrown = u.ground.rgb * (dim + direct * glow(u, open, shadow, i.w, n)) / max(dim + direct, 1e-6);
+  thrown *= min(.5 + .5 * i.c / float3(.27, .24, .20), 1.0);
+  float3 c = i.c * (.62 * (u.sky.rgb * up * sees + thrown * (1 - up * sees)) + u.sunc.rgb * sun * cloud + lamplight(around, i.w, n));
+  float4 wet = shine(around, (constant float*)&u.open, open, i.w, n, normalize(toEye), length(toEye), i.film, u.sun.xyz, u.sunc.rgb * (sun * cloud / max(1e-4, max(0.0, dot(n, u.sun.xyz)) * .95)),
+                     u.ground.rgb * .3 + direct * .06);
+  c = mix(c * wet.w + wet.rgb, far, f) * fog.w + fog.rgb;
   c = pow(clamp(c, 0.0, 1.0), float3(1 / 2.2));
   return float4(c, 1);
 }
@@ -165,7 +237,7 @@ class Render : public Engine {
     d["name"] = "render";
     d["version"] = kVersion;
     d["summary"] = "Shared renderer: draws render packets from all engines to PNG, CPU or GPU.";
-    d["reads"] = Json::list(std::vector<std::string>{"render packets from every presenting engine", "weather.state"});
+    d["reads"] = Json::list(std::vector<std::string>{"render packets from every presenting engine", "weather.state", "weather.mist"});
     d["writes"] = Json::array();
     d["presents"] = false;
     d["gpu"] = "Metal 4x MSAA or Vulkan compute raster";
@@ -254,15 +326,17 @@ class Render : public Engine {
     Light light;
     Map shadow, open;
     Clouds::Shade clouds;
+    Around around;
   };
 
-  // World-space triangles, pos3 normal3 colour3 per vertex, in three runs:
+  // World-space triangles, pos3 normal3 colour3 film1 per vertex, in three runs:
   // in view without a shadow, in view casting one, and out of view casting
   // one into it.
   class Triangles {
    public:
     std::vector<float> data;
     size_t plain = 0, seen = 0;  // where the first and second run end, in floats
+    bool wet = false;            // whether any of them has water on it
 
     Triangles(const Scene& scene, const M4& vp) : vp_(vp) {
       for (bool casts : {false, true}) {
@@ -277,7 +351,7 @@ class Render : public Engine {
           for (size_t i = 0; i + 2 < m.positions.size(); i += 3)
             reach = std::max(reach, std::hypot(double(m.positions[i]), double(m.positions[i + 1]), double(m.positions[i + 2])));
           for (const Instance& s : it->second) {
-            double r = reach * std::max({s.sx, s.sy, s.sz}) + 1;
+            double r = reach * std::max({s.sx, s.sy, s.sz}) + 1 + std::hypot(s.lean_x, s.lean_z);
             if (in_view(s, r)) emit(m, &s);
             else if (casts) hidden_.push_back({&m, &s, r});
           }
@@ -304,6 +378,14 @@ class Render : public Engine {
     // Rigged meshes are posed per instance; poses are shared within one of
     // 32 steps of a clip.
     std::map<std::tuple<const Mesh*, int, int>, Posed> poses_;
+    std::map<const Mesh*, float> tops_;
+
+    float top_of(const Mesh& m) {
+      auto [it, added] = tops_.emplace(&m, 0.f);
+      if (added)
+        for (size_t i = 1; i < m.positions.size(); i += 3) it->second = std::max(it->second, m.positions[i]);
+      return it->second;
+    }
 
     bool in_view(const Instance& s, double r) const {
       double clip[4];
@@ -329,6 +411,10 @@ class Render : public Engine {
       float c = s ? std::cos(s->yaw) : 1, sn = s ? std::sin(s->yaw) : 0;
       bool has_n = m.normals.size() == m.positions.size(), has_c = m.colors.size() == m.positions.size();
       const Posed* pn = posed_of(m, s);
+      const bool has_f = m.film.size() * 3 == m.positions.size();
+      wet |= has_f || (s && s->film > 0);
+      // Wind bends what stands from the foot up; it keeps its length.
+      const float lean = s ? s->lean_x * s->lean_x + s->lean_z * s->lean_z : 0, tall = lean > 0 ? top_of(m) * s->sy : 0;
       const std::vector<float>& P = pn ? pn->first : m.positions;
       const std::vector<float>& N = pn ? pn->second : m.normals;
       for (uint32_t idx : m.indices) {
@@ -342,8 +428,13 @@ class Render : public Engine {
           float rx = c * x + sn * z, rz = -sn * x + c * z, rnx = c * nx + sn * nz, rnz = -sn * nx + c * nz;
           x = rx + s->x, y += s->y, z = rz + s->z, nx = rnx, nz = rnz;
           r *= s->r, g *= s->g, b *= s->b;
+          if (tall > 0 && y - s->y > 0) {
+            const float u = std::min(1.f, (y - s->y) / tall), bent = u * u * (1.5f - .5f * u), by = (3 * u - 1.5f * u * u) / tall;
+            x += s->lean_x * bent, z += s->lean_z * bent, y -= .6f * lean / tall * bent * bent / std::max(u, .05f);
+            ny -= by * (nx * s->lean_x + nz * s->lean_z);
+          }
         }
-        data.insert(data.end(), {x, y, z, nx, ny, nz, r, g, b});
+        data.insert(data.end(), {x, y, z, nx, ny, nz, r, g, b, (has_f ? m.film[idx] : 0) + (s ? s->film : 0)});
       }
     }
   };
@@ -373,16 +464,16 @@ class Render : public Engine {
     }
     Extent along, above;
     const M4& m = fr.vp;
-    for (size_t t = 0; t + 27 <= tris.seen; t += 27) {
+    for (size_t t = 0; t + kTriangle <= tris.seen; t += kTriangle) {
       int out = 31;  // sides of the view all three corners lie beyond
       for (int v = 0; v < 3; ++v) {
-        const float* p = &tris.data[t + v * 9];
+        const float* p = &tris.data[t + v * kVertex];
         double x = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12], y = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
         double w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
         out &= (x < -w) | (x > w) << 1 | (y < -w) << 2 | (y > w) << 3 | (w <= 0) << 4;
       }
       if (out) continue;
-      for (int v = 0; v < 3; ++v) along.add(sun, &tris.data[t + v * 9]), above.add(up, &tris.data[t + v * 9]);
+      for (int v = 0; v < 3; ++v) along.add(sun, &tris.data[t + v * kVertex]), above.add(up, &tris.data[t + v * kVertex]);
     }
     if (along.hi[0] < along.lo[0]) return;  // nothing in view
     const double rim = kReach[3];
@@ -396,7 +487,7 @@ class Render : public Engine {
       return (shadow_size && reaches(along, sun, in, r)) || (occlusion > 0 && reaches(above, up, in, r));
     });
     auto fit = [&](Extent e, const double axes[3][3], int size, double strength) {
-      for (size_t k = 0; k < tris.data.size(); k += 9) {  // depth covers the casters as well
+      for (size_t k = 0; k < tris.data.size(); k += kVertex) {  // depth covers the casters as well
         const float* p = &tris.data[k];
         double d = axes[2][0] * p[0] + axes[2][1] * p[1] + axes[2][2] * p[2];
         e.lo[2] = std::min(e.lo[2], d), e.hi[2] = std::max(e.hi[2], d);
@@ -422,9 +513,9 @@ class Render : public Engine {
   static std::vector<float> draw_map(const Map& map, const Triangles& tris) {
     const int n = int(map.size);
     std::vector<float> depth(size_t(n) * n, 1.f);
-    for (size_t t = tris.plain; t + 27 <= tris.data.size(); t += 27) {
+    for (size_t t = tris.plain; t + kTriangle <= tris.data.size(); t += kTriangle) {
       float q[3][3];
-      for (int v = 0; v < 3; ++v) map.project(&tris.data[t + v * 9], q[v]);
+      for (int v = 0; v < 3; ++v) map.project(&tris.data[t + v * kVertex], q[v]);
       double area = double(q[1][0] - q[0][0]) * (q[2][1] - q[0][1]) - double(q[2][0] - q[0][0]) * (q[1][1] - q[0][1]);
       if (std::fabs(area) < 1e-12) continue;
       int x0 = int(std::ceil(std::max(0.f, std::min({q[0][0], q[1][0], q[2][0]})) - .5f)), x1 = int(std::min(n - 1.f, std::max({q[0][0], q[1][0], q[2][0]})));
@@ -489,12 +580,36 @@ class Render : public Engine {
     return 1 - map.strength * hidden / 8;
   }
 
+  // Share of the sun on the ground close by, from four steps away. Ground that
+  // stands over the place is passed over: its sunny top faces away.
+  static float glow(const Frame& fr, const std::vector<float>& shadow, const std::vector<float>& open, const float* p, const float* n) {
+    const int size = int(fr.open.size), wide = int(fr.shadow.size);
+    if (!size || !wide) return .5f;  // not known
+    float at[3], q[3], s[3], sum = 0, known = 0;
+    for (int i = 0; i < 3; ++i) at[i] = p[i] + n[i] * 1.5f * fr.open.texel;
+    fr.open.project(at, q);
+    static const float kStep[4][2] = {{2, 0}, {-2, 0}, {0, 2}, {0, -2}};  // metres
+    for (const auto& d : kStep) {
+      const int x = int(std::floor(q[0] + d[0] / fr.open.texel)), y = int(std::floor(q[1] + d[1] / fr.open.texel));
+      if (x < 0 || y < 0 || x >= size || y >= size) continue;
+      const float deep = open[size_t(y) * size + x];
+      if (deep >= 1) continue;  // nothing there
+      const float rise = (q[2] - deep) * fr.open.range, below = 1 - float(eased((rise - 1) / 2));
+      const float top[3] = {p[0] + d[0], at[1] + rise + .05f + 2 * fr.shadow.texel, p[2] + d[1]};
+      fr.shadow.project(top, s);
+      const int i = int(std::floor(s[0])), j = int(std::floor(s[1]));
+      const bool free = i < 0 || j < 0 || i >= wide || j >= wide || s[2] <= shadow[size_t(j) * wide + i];
+      sum += free ? below : 0, known += below;
+    }
+    return known > .01f ? sum / known : 0;
+  }
+
   // Colour of a point on the triangle at t, weighted q0, q1, q2.
   static void shade(const Frame& fr, const std::vector<float>& shadow, const std::vector<float>& open, const float* t, float q0, float q1, float q2,
                     float out[3]) {
     const Light& L = fr.light;
-    float a[9];
-    for (int i = 0; i < 9; ++i) a[i] = q0 * t[i] + q1 * t[9 + i] + q2 * t[18 + i];
+    float a[kVertex];
+    for (size_t i = 0; i < kVertex; ++i) a[i] = q0 * t[i] + q1 * t[kVertex + i] + q2 * t[2 * kVertex + i];
     const float *p = a, *col = a + 6;
     float* n = a + 3;
     float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
@@ -503,18 +618,43 @@ class Render : public Engine {
     float eye[3] = {L.eye[0] - p[0], L.eye[1] - p[1], L.eye[2] - p[2]};
     // Seen from behind: judged by the flat face, not the smooth normal, which
     // may lean away from the eye along a ridge.
-    float u[3] = {t[9] - t[0], t[10] - t[1], t[11] - t[2]}, v[3] = {t[18] - t[0], t[19] - t[1], t[20] - t[2]};
+    const float *t1 = t + kVertex, *t2 = t1 + kVertex;
+    float u[3] = {t1[0] - t[0], t1[1] - t[1], t1[2] - t[2]}, v[3] = {t2[0] - t[0], t2[1] - t[1], t2[2] - t[2]};
     float face[3] = {u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]};
     auto dot = [](const float* x, const float* y) { return x[0] * y[0] + x[1] * y[1] + x[2] * y[2]; };
     if (dot(n, face) * dot(face, eye) < 0) n[0] = -n[0], n[1] = -n[1], n[2] = -n[2];
-    float up = n[1] * .5f + .5f, sun = std::max(0.f, dot(n, L.sun)) * .95f;
-    if (sun > 0) sun *= sunlit(fr.shadow, shadow, p, n) * fr.clouds.at(p);
-    float sky = glows ? 0 : .62f * skylit(fr.open, open, p, n);
-    float d = std::sqrt(dot(eye, eye)) * L.density, f = 1 - std::exp(-d * d);
+    const float far = std::sqrt(dot(eye, eye)), d = far * L.density;
+    float air[3];
+    L.air(-dot(eye, L.sun) / std::max(far, 1e-6f), air);
+    float up = n[1] * .5f + .5f, sun = 0, cloud = 1, bounce = 0;
+    if (!glows) {
+      sun = std::max(0.f, dot(n, L.sun)) * .95f, cloud = fr.clouds.at(p);
+      if (sun > 0) sun *= sunlit(fr.shadow, shadow, p, n);
+      up *= skylit(fr.open, open, p, n), bounce = glow(fr, shadow, open, p, n);
+    }
+    using laws::float3;
+    const float3 way(-eye[0] / far, -eye[1] / far, -eye[2] / far), sunwards(L.sun[0], L.sun[1], L.sun[2]);
+    const laws::float4 fog = laws::mist(fr.around.q.data(), float3(L.eye[0], L.eye[1], L.eye[2]), way, far, sunwards);
+    laws::float4 wet(0, 0, 0, 1);
+    if (!glows && a[9] > 0) {
+      const float gets = sun * cloud / std::max(1e-4f, std::max(0.f, dot(n, L.sun)) * .95f), high = std::max(0.f, L.sun[1]) * .95f * cloud * .06f;
+      wet = laws::shine(fr.around.q.data(), reinterpret_cast<const float*>(&fr.open), open.data(), float3(p[0], p[1], p[2]), float3(n[0], n[1], n[2]), way * -1, far, a[9],
+                          sunwards, float3(L.sun_color[0], L.sun_color[1], L.sun_color[2]) * gets,
+                          float3(L.ground[0] * .3f + L.sun_color[0] * high, L.ground[1] * .3f + L.sun_color[1] * high, L.ground[2] * .3f + L.sun_color[2] * high));
+    }
+    const float3 lamps = glows ? float3(0, 0, 0) : laws::lamplight(fr.around.q.data(), float3(p[0], p[1], p[2]), float3(n[0], n[1], n[2]));
+    const float near_by[3] = {lamps.x, lamps.y, lamps.z};
+    const float mirrored[3] = {wet.x, wet.y, wet.z}, misty[3] = {fog.x, fog.y, fog.z};
     for (int i = 0; i < 3; ++i) {
-      float hemi = L.ground[i] + (L.sky[i] - L.ground[i]) * up;
-      float c = glows ? col[i] : col[i] * (hemi * sky + L.sun_color[i] * sun);
-      c = glows ? c + L.fog[i] * f : c + (L.fog[i] - c) * f;
+      const float f = 1 - std::exp(-d * d * (1 + (kVeil[i] - 1) * L.clear));
+      // Light thrown back by the ground falls on what faces down and comes from
+      // whatever hides the sky. In shadow only what the sky gave is left of it.
+      static const float kEarth[3] = {.27f, .24f, .20f};
+      const float direct = L.sun_color[i] * std::max(0.f, L.sun[1]) * .95f * cloud, dim = L.sky[i] * .434f;
+      const float thrown = L.ground[i] * (dim + direct * bounce) / std::max(dim + direct, 1e-6f) * std::min(.5f + .5f * col[i] / kEarth[i], 1.f);
+      float c = glows ? col[i] : col[i] * (.62f * (L.sky[i] * up + thrown * (1 - up)) + L.sun_color[i] * sun * cloud + near_by[i]);
+      c = glows ? c + air[i] * f : c * wet.w + mirrored[i] + (air[i] - c * wet.w - mirrored[i]) * f;
+      c = c * fog.w + misty[i];
       out[i] = std::pow(std::clamp(c, 0.f, 1.f), 1 / 2.2f);
     }
   }
@@ -532,11 +672,11 @@ class Render : public Engine {
     };
     std::vector<Hit> hits(size_t(W) * H);
     const M4& m = fr.vp;
-    for (size_t t = 0; t + 27 <= all.seen; t += 27) {
+    for (size_t t = 0; t + kTriangle <= all.seen; t += kTriangle) {
       double sx[3], sy[3], sz[3], iw[3];
       bool skip = false;
       for (int v = 0; v < 3; ++v) {
-        const float* p = &tris[t + v * 9];
+        const float* p = &tris[t + v * kVertex];
         double cx = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12], cy = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
         double cz = m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14], cw = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
         if (cw <= 1e-4) { skip = true; break; }
@@ -560,7 +700,7 @@ class Render : public Engine {
           Hit& hit = hits[size_t(y) * W + x];
           if (z < -1 || z >= hit.depth) continue;
           double q0 = w0 * iw[0], q1 = w1 * iw[1], qs = q0 + q1 + w2 * iw[2];
-          hit = {float(z), float(q0 / qs), float(q1 / qs), uint32_t(t / 27)};
+          hit = {float(z), float(q0 / qs), float(q1 / qs), uint32_t(t / kTriangle)};
         }
     }
     rgba.assign(size_t(fr.w) * fr.h * 4, 0.f);
@@ -569,7 +709,7 @@ class Render : public Engine {
         const Hit& hit = hits[size_t(y) * W + x];
         if (hit.tri == ~0u) continue;
         float c[3], *o = &rgba[(size_t(y / ss) * fr.w + x / ss) * 4];
-        shade(fr, shadow, open, &tris[size_t(hit.tri) * 27], hit.q0, hit.q1, 1 - hit.q0 - hit.q1, c);
+        shade(fr, shadow, open, &tris[size_t(hit.tri) * kTriangle], hit.q0, hit.q1, 1 - hit.q0 - hit.q1, c);
         o[0] += c[0], o[1] += c[1], o[2] += c[2], o[3] += 1;
       }
     for (float& v : rgba) v /= float(ss * ss);  // premultiplied coverage
@@ -578,10 +718,10 @@ class Render : public Engine {
   bool gpu(Context& ctx, const Frame& fr, const Triangles& all, std::vector<float>& rgba) {
     std::string err;
     static std::shared_ptr<gpu::Program> program;
-    if (!program) program = gpu::compile(kMetal, &err, "render");
+    if (!program) program = gpu::compile(kMetal.c_str(), &err, "render");
     if (!program) throw Error(err);
     const std::vector<float>& tris = all.data;
-    size_t verts = tris.size() / 9, plain = all.plain / 9, seen = all.seen / 9;
+    size_t verts = tris.size() / kVertex, plain = all.plain / kVertex, seen = all.seen / kVertex;
     if (verts > 0xFFFFFFFFu) throw Error("scene too large for one draw");
     auto vb = gpu::buffer(std::max<size_t>(tris.size() * 4, 64));
     std::memcpy(vb->data, tris.data(), tris.size() * 4);
@@ -602,7 +742,7 @@ class Render : public Engine {
       return out;
     };
     auto shadow = draw(fr.shadow), open = draw(fr.open);
-    auto ub = gpu::buffer(16 * 4 + 6 * 16 + 2 * sizeof(Map) + 2 * 16);
+    auto ub = gpu::buffer(16 * 4 + 6 * 16 + 2 * sizeof(Map) + 6 * 16);
     float* u = static_cast<float*>(ub->data);
     for (int i = 0; i < 16; ++i) u[i] = float(fr.vp[i]);
     const Light& L = fr.light;
@@ -613,11 +753,15 @@ class Render : public Engine {
     std::memcpy(u + 40, &fr.shadow, sizeof(Map));
     std::memcpy(u + 56, &fr.open, sizeof(Map));
     std::memcpy(u + 72, fr.clouds.window, 16), std::memcpy(u + 76, fr.clouds.slant, 16);
+    const float air[4][4] = {{L.even[0], L.even[1], L.even[2], 0}, {L.gas[0], L.gas[1], L.gas[2], 0}, {L.haze[0], L.haze[1], L.haze[2], 0}, {L.rim[0], L.rim[1], L.rim[2], L.clear}};
+    std::memcpy(u + 80, air, sizeof air);
     auto shade = gpu::buffer(std::max<size_t>(fr.clouds.light.size() * 4, 64));
     std::memcpy(shade->data, fr.clouds.light.data(), fr.clouds.light.size() * 4);
+    auto around = gpu::buffer(fr.around.q.size() * 4);
+    std::memcpy(around->data, fr.around.q.data(), fr.around.q.size() * 4);
     const float clear[4] = {0, 0, 0, 0};
     std::vector<uint8_t> px;
-    if (!gpu::raster(*program, "vs", "fs", *vb, *ib, uint32_t(seen), *ub, fr.w, fr.h, clear, px, &err, {shadow.get(), open.get(), shade.get()})) {
+    if (!gpu::raster(*program, "vs", "fs", *vb, *ib, uint32_t(seen), *ub, fr.w, fr.h, clear, px, &err, {shadow.get(), open.get(), shade.get(), around.get()})) {
       ctx.notes.push_back("render gpu failed: " + err);
       return false;
     }
@@ -630,50 +774,276 @@ class Render : public Engine {
   struct Heaven {
     double sun[3] = {0, 1, 0}, moon[3] = {0, -1, 0}, moon_light = 0;
     double open = 1;  // how much of it shows through overcast and fog
+    double pole[3] = {0, 1, 0}, spring[3] = {1, 0, 0};  // how the stars have turned
+    bool stars = false;
   };
-  // The sky of every pixel not covered: air lit by the sun and, at night, by
-  // the moon, with their discs; towards the ground it passes into the fog.
-  static void heaven(const Heaven& o, const Light& L, const double look[3], const double side[3], const double rise[3], double pixel, int w, int h,
-                     const std::vector<float>& rgba, std::vector<float>& behind) {
-    const Daylight light = daylight_at(o.sun[1]);
-    const Sky day(o.sun[1]), night(std::max(0.0, o.moon[1]));
-    // Moonlight looks blue to the eye.
-    const double moon_glow = o.moon[1] > 0 ? 2.2 * o.moon_light * (1 - light.day) * clamp(o.moon[1] * 8, 0, 1) : 0;
-    auto disc = [pixel](double along, double radius) { return clamp((radius - std::acos(clamp(along, -1, 1))) / pixel + .5, 0, 1); };
-    double beam[3];
-    sunbeam(std::max(0.0, o.sun[1]), beam);
+  // The sky: air lit by the sun and, at night, by the moon, with their discs;
+  // towards the ground it passes into the fog.
+  class Firmament {
+   public:
+    Firmament(const Heaven& o, const Light& L) : o_(o), L_(L), light_(daylight_at(o.sun[1])), day_(o.sun[1]), night_(std::max(0.0, o.moon[1])) {
+      // Moonlight looks blue to the eye.
+      moon_glow_ = o.moon[1] > 0 ? 2.2 * o.moon_light * (1 - light_.day) * clamp(o.moon[1] * 8, 0, 1) : 0;
+      sunbeam(std::max(0.0, o.sun[1]), beam_);
+      starry_ = o.stars && o.open > 0 ? (1 - eased((o.sun[1] + .28) / .22)) * (1 - .6 * clamp(moon_glow_ / 2.2, 0, 1)) : 0;
+      for (int i = 0; i < 3; ++i) third_[i] = o.pole[(i + 1) % 3] * o.spring[(i + 2) % 3] - o.pole[(i + 2) % 3] * o.spring[(i + 1) % 3];
+    }
+    // `pixel` is how wide one is in radians; 0 leaves the discs out.
+    void at(const double d[3], double pixel, float out[3]) const {
+      double s = 0, m = 0;
+      for (int i = 0; i < 3; ++i) s += d[i] * o_.sun[i], m += d[i] * o_.moon[i];
+      auto disc = [pixel](double along, double radius) { return clamp((radius - std::acos(clamp(along, -1, 1))) / pixel + .5, 0, 1); };
+      const double up = std::max(0.0, d[1]), veil = d[1] < 0 ? 1 - .7 * std::exp(d[1] / .12) : .3 * std::exp(-up / .035);
+      double c[3] = {0, 0, 0}, pale[3] = {0, 0, 0};
+      if (o_.open > 0) {
+        day_.at(up, s, c);
+        if (moon_glow_ > 0) night_.at(up, m, pale);
+      }
+      const double sun = pixel > 0 && d[1] > 0 ? disc(s, .00465) : 0, full = pixel > 0 && d[1] > 0 && moon_glow_ > 0 ? disc(m, .0052) : 0;
+      double lit = 0;
+      if (full > 0) {
+        // A ball lit by the sun: the side turned to it is bright.
+        double out_of = 0, back = std::sqrt(std::max(0.0, 1 - (1 - m * m) / (.0052 * .0052)));
+        for (int i = 0; i < 3; ++i) out_of += ((d[i] - o_.moon[i] * m) / .0052 - o_.moon[i] * back) * o_.sun[i];
+        lit = full * clamp(out_of * 3, 0, 1);
+      }
+      double star[3] = {0, 0, 0};
+      if (pixel > 0 && starry_ > 0 && d[1] > 0) stars(d, pixel, starry_ * (1 - full) * std::exp(-.22 / (up + .04)), star);
+      float far[3];
+      L_.air(s, far);
+      for (int i = 0; i < 3; ++i) {
+        const double dark = .5 * L_.sky[i] * (1 - light_.day);
+        double v = 1 - std::exp(-(c[i] * light_.glow + pale[i] * moon_glow_ * (.55 + .3 * i) + beam_[i] * sun * 40 * light_.glow));
+        v += dark + lit * .9 * (1 - .06 * i) + star[i];
+        const double cover = L_.fog[i] + (L_.sky[i] / 1.1 - L_.fog[i]) * eased(up * 2.5);
+        v = cover + (v - cover) * o_.open;
+        out[i] = float(v + (far[i] - v) * veil);
+      }
+    }
+
+   private:
+    // Stars, at most one to a cell of a cube about the eye. Their light is
+    // what it is: the finer the picture, the brighter its few pixels.
+    void stars(const double d[3], double pixel, double seen, double out[3]) const {
+      constexpr int kCells = 72;
+      const double* axes[3] = {o_.spring, third_, o_.pole};
+      double q[3] = {0, 0, 0};
+      for (int a = 0; a < 3; ++a)
+        for (int i = 0; i < 3; ++i) q[a] += d[i] * axes[a][i];
+      const int major = std::fabs(q[0]) > std::fabs(q[1]) ? (std::fabs(q[0]) > std::fabs(q[2]) ? 0 : 2) : (std::fabs(q[1]) > std::fabs(q[2]) ? 1 : 2);
+      const double along = std::fabs(q[major]), u = (q[(major + 1) % 3] / along + 1) / 2 * kCells, v = (q[(major + 2) % 3] / along + 1) / 2 * kCells;
+      const uint32_t face = uint32_t(major * 2 + (q[major] < 0));
+      const double wide = .62 * pixel;  // spread of a star over the picture
+      for (int k = 0; k < 4; ++k) {
+        const int x = int(std::floor(u - .5)) + (k & 1), y = int(std::floor(v - .5)) + (k >> 1);
+        if (x < 0 || y < 0 || x >= kCells || y >= kCells) continue;
+        uint32_t h = (face * kCells + uint32_t(y)) * kCells + uint32_t(x) + 1;
+        auto draw = [&h] {
+          h = h * 747796405u + 2891336453u;
+          const uint32_t w = ((h >> ((h >> 28) + 4)) ^ h) * 277803737u;
+          return double((w >> 22) ^ w) / 4294967296.0;
+        };
+        if (draw() > .34) continue;
+        double at[3];
+        at[major] = q[major] < 0 ? -1 : 1, at[(major + 1) % 3] = (x + draw()) / kCells * 2 - 1, at[(major + 2) % 3] = (y + draw()) / kCells * 2 - 1;
+        const double l = std::sqrt(at[0] * at[0] + at[1] * at[1] + at[2] * at[2]);
+        double off = 0;
+        for (int i = 0; i < 3; ++i) off += (q[i] - at[i] / l) * (q[i] - at[i] / l);
+        // Four times as many for every step of two and a half in brightness.
+        const double power = std::min(120.0, std::pow(std::max(1e-6, draw()), -.667)), tint = draw();
+        const double light = seen * power * 1.1e-7 / (wide * wide) * std::exp(-off / (2 * wide * wide));
+        if (light < 1e-4) continue;
+        out[0] += light * (1.05 - .35 * tint), out[1] += light * (.95 - .08 * tint), out[2] += light * (.72 + .42 * tint);
+      }
+    }
+    const Heaven& o_;
+    const Light& L_;
+    Daylight light_;
+    Sky day_, night_;
+    double moon_glow_ = 0, beam_[3], starry_ = 0, third_[3];
+  };
+  // Direction of the view through a point of a picture w x h.
+  static void aimed(const double look[3], const double side[3], const double rise[3], double x, double y, int w, int h, double d[3]) {
+    const double px = x / w * 2 - 1, py = 1 - y / h * 2;
+    double l = 0;
+    for (int i = 0; i < 3; ++i) d[i] = look[i] + side[i] * px + rise[i] * py, l += d[i] * d[i];
+    l = std::sqrt(l);
+    for (int i = 0; i < 3; ++i) d[i] /= l;
+  }
+  // The sky of every pixel not covered.
+  static void heaven(const Firmament& sky, const double look[3], const double side[3], const double rise[3], double pixel, int w, int h, const std::vector<float>& rgba,
+                     std::vector<float>& behind) {
+    double d[3];
     for (int y = 0; y < h; ++y)
       for (int x = 0; x < w; ++x) {
         const size_t at = size_t(y) * w + x;
         if (rgba[at * 4 + 3] >= 1) continue;
-        const double px = (x + .5) / w * 2 - 1, py = 1 - (y + .5) / h * 2;
-        double d[3], l = 0, s = 0, m = 0;
-        for (int i = 0; i < 3; ++i) d[i] = look[i] + side[i] * px + rise[i] * py, l += d[i] * d[i];
-        l = std::sqrt(l);
-        for (int i = 0; i < 3; ++i) d[i] /= l, s += d[i] * o.sun[i], m += d[i] * o.moon[i];
-        const double up = std::max(0.0, d[1]), veil = d[1] < 0 ? 1 - .7 * std::exp(d[1] / .12) : .3 * std::exp(-up / .035);
-        double c[3] = {0, 0, 0}, pale[3] = {0, 0, 0};
-        if (o.open > 0) {
-          day.at(up, s, c);
-          if (moon_glow > 0) night.at(up, m, pale);
+        aimed(look, side, rise, x + .5, y + .5, w, h, d);
+        sky.at(d, pixel, &behind[at * 3]);
+      }
+  }
+
+  // The sky with its clouds all round, for water to mirror.
+  void fill_sky(Around& a, const Firmament& sky, const double eye[3], bool cloudy) const {
+    constexpr int kFace = 64;
+    static const double kFaces[5][3][3] = {
+        {{1, 0, 0}, {0, 0, 1}, {0, 1, 0}}, {{-1, 0, 0}, {0, 0, -1}, {0, 1, 0}}, {{0, 0, 1}, {-1, 0, 0}, {0, 1, 0}}, {{0, 0, -1}, {1, 0, 0}, {0, 1, 0}}, {{0, 1, 0}, {1, 0, 0}, {0, 0, 1}}};
+    std::vector<float> faces[5];
+    if (cloudy)
+      for (int f = 0; f < 5; ++f) {
+        const auto& to = kFaces[f];
+        const std::vector<float> nothing(size_t(kFace) * kFace * 4, 0.f);
+        faces[f].resize(size_t(kFace) * kFace * 3);
+        heaven(sky, to[0], to[1], to[2], 0, kFace, kFace, nothing, faces[f]);
+        clouds_.over({eye, to[0], to[1], to[2], kFace, kFace, 1}, nothing, faces[f], false);
+      }
+    a.q[0] = 1, a.q[1] = Around::kWide, a.q[2] = Around::kHigh, a.q[3] = float(a.q.size());
+    a.q.resize(a.q.size() + size_t(Around::kWide) * Around::kHigh * 3);
+    float* out = &a.q[size_t(a.q[3])];
+    for (int j = 0; j < Around::kHigh; ++j)
+      for (int i = 0; i < Around::kWide; ++i, out += 3) {
+        const double up = double(j) * j / ((Around::kHigh - 1) * (Around::kHigh - 1)), across = std::sqrt(1 - up * up), turn = 2 * M_PI * i / Around::kWide;
+        const double d[3] = {across * std::cos(turn), std::max(up, .002), across * std::sin(turn)};
+        if (!cloudy) {
+          sky.at(d, 0, out);
+          continue;
         }
-        const double sun = d[1] > 0 ? disc(s, .00465) : 0, full = d[1] > 0 && moon_glow > 0 ? disc(m, .0052) : 0;
-        double lit = 0;
-        if (full > 0) {
-          // A ball lit by the sun: the side turned to it is bright.
-          double out = 0, back = std::sqrt(std::max(0.0, 1 - (1 - m * m) / (.0052 * .0052)));
-          for (int i = 0; i < 3; ++i) out += ((d[i] - o.moon[i] * m) / .0052 - o.moon[i] * back) * o.sun[i];
-          lit = full * clamp(out * 3, 0, 1);
-        }
-        for (int i = 0; i < 3; ++i) {
-          const double dark = .5 * L.sky[i] * (1 - light.day);
-          double v = 1 - std::exp(-(c[i] * light.glow + pale[i] * moon_glow * (.55 + .3 * i) + beam[i] * sun * 40 * light.glow));
-          v += dark + lit * .9 * (1 - .06 * i);
-          const double cover = L.fog[i] + (L.sky[i] / 1.1 - L.fog[i]) * eased(up * 2.5);
-          v = cover + (v - cover) * o.open;
-          behind[at * 3 + size_t(i)] = float(v + (L.fog[i] - v) * veil);
+        int f = 4;
+        if (d[1] < std::max(std::fabs(d[0]), std::fabs(d[2]))) f = std::fabs(d[0]) > std::fabs(d[2]) ? (d[0] > 0 ? 0 : 1) : (d[2] > 0 ? 2 : 3);
+        double at[3] = {0, 0, 0};
+        for (int k = 0; k < 3; ++k) at[0] += d[k] * kFaces[f][0][k], at[1] += d[k] * kFaces[f][1][k], at[2] += d[k] * kFaces[f][2][k];
+        const double x = clamp((at[1] / at[0] + 1) * kFace / 2 - .5, 0, kFace - 1.001), y = clamp((1 - at[2] / at[0]) * kFace / 2 - .5, 0, kFace - 1.001);
+        const int x0 = int(x), y0 = int(y);
+        for (int k = 0; k < 3; ++k) {
+          auto v = [&](int u, int w) { return double(faces[f][(size_t(y0 + w) * kFace + size_t(x0 + u)) * 3 + size_t(k)]); };
+          out[k] = float((v(0, 0) * (1 - x + x0) + v(1, 0) * (x - x0)) * (1 - y + y0) + (v(0, 1) * (1 - x + x0) + v(1, 1) * (x - x0)) * (y - y0));
         }
       }
+  }
+
+  // The mist of weather.mist, with the sun that gets to its upper side.
+  static void fill_mist(const Context& ctx, Around& a, const Light& L, const Json& weather) {
+    const Channel* c = ctx.find("weather.mist");
+    if (!c || c->comps != 2 || c->n != ctx.n || !weather.get("mist").is_object()) return;
+    const int n = ctx.n, m = std::min(n, 129);
+    const double step = double(n - 1) / (m - 1);
+    a.q[4] = float(m), a.q[5] = float(step), a.q[6] = -1e9f, a.q[7] = float(a.q.size());
+    a.q.resize(a.q.size() + size_t(m) * m * 4);
+    float* out = &a.q[size_t(a.q[7])];
+    for (int z = 0; z < m; ++z)
+      for (int x = 0; x < m; ++x, out += 4) {
+        const double px = x * step, pz = z * step;
+        const float* at = c->cell(int(std::lround(pz)) * n + int(std::lround(px)));
+        out[0] = at[0], out[1] = at[1], a.q[6] = std::max(a.q[6], at[0]);
+        double lit = 1;
+        for (double t = 3; t < 400 && lit > 0; t *= 1.3) {  // hills stand in the way
+          const double qx = px + L.sun[0] * t, qz = pz + L.sun[2] * t;
+          if (qx < 0 || qz < 0 || qx > n - 1 || qz > n - 1) break;
+          lit = std::min(lit, clamp(.5 + (at[0] + L.sun[1] * t - ctx.height(qx, qz)) / (1 + .1 * t), 0, 1));
+        }
+        out[2] = float(lit), out[3] = float(ctx.height(px, pz));
+      }
+    const Json& gone = weather.get("clouds").get("offset");
+    for (int i = 0; i < 3; ++i) a.q[size_t(8 + i)] = .42f * L.sky[i] + .2f * L.fog[i], a.q[size_t(24 + i)] = L.sun_color[i] * std::min(1.f, .35f + 2 * L.sun[1]);
+    // It creeps along far behind the clouds.
+    if (gone.size() == 2) a.q[11] = float(std::fmod(gone[0].number() * .2, 20000)), a.q[12] = float(std::fmod(gone[1].number() * .2, 20000));
+  }
+
+  // Mist before the sky, one ray for every block of pixels.
+  static void mist_over(const Around& a, const Light& L, const double look[3], const double side[3], const double rise[3], int w, int h, const std::vector<float>& rgba,
+                        std::vector<float>& behind) {
+    if (!(a.q[4] > 0)) return;
+    constexpr int kBlock = 4;
+    const int bw = w / kBlock + 2, bh = h / kBlock + 2;
+    std::vector<laws::float4> seen(size_t(bw) * bh, laws::float4(0, 0, 0, 1));
+    double d[3];
+    for (int y = 0; y < bh; ++y)
+      for (int x = 0; x < bw; ++x) {
+        aimed(look, side, rise, double(x) * kBlock, double(y) * kBlock, w, h, d);
+        seen[size_t(y) * bw + size_t(x)] = laws::mist(a.q.data(), {L.eye[0], L.eye[1], L.eye[2]}, {float(d[0]), float(d[1]), float(d[2])}, 2000, {L.sun[0], L.sun[1], L.sun[2]});
+      }
+    for (int y = 0; y < h; ++y)
+      for (int x = 0; x < w; ++x) {
+        const size_t at = size_t(y) * w + x;
+        if (rgba[at * 4 + 3] >= 1) continue;
+        const float u = (x % kBlock + .5f) / kBlock, v = (y % kBlock + .5f) / kBlock;
+        const laws::float4* q = &seen[size_t(y / kBlock) * bw + size_t(x / kBlock)];
+        const laws::float4 m = (q[0] * (1 - u) + q[1] * u) * (1 - v) + (q[bw] * (1 - u) + q[bw + 1] * u) * v;
+        const float add[3] = {m.x, m.y, m.z};
+        for (size_t i = 0; i < 3; ++i) behind[at * 3 + i] = behind[at * 3 + i] * m.w + add[i];
+      }
+  }
+
+  // Lamps as faces that glow. One smaller than a pixel is drawn as large as a
+  // pixel and dimmer by as much, so that far towns neither flicker nor fade.
+  static void show_lamps(Scene& scene, const Light& L, double pixel, double flat) {
+    if (scene.lamps.empty()) return;
+    Mesh m;
+    m.name = "render.lamps", m.double_sided = true, m.casts_shadow = false, m.glows = true;
+    for (const Lamp& l : scene.lamps) {
+      double to[3], far = 0;
+      for (int i = 0; i < 3; ++i) to[i] = L.eye[i] - l.at[i], far += to[i] * to[i];
+      far = std::max(1e-3, std::sqrt(far));
+      for (double& v : to) v /= far;
+      const bool pane = l.face[0] != 0 || l.face[2] != 0;
+      if (pane && l.face[0] * to[0] + l.face[2] * to[2] < .03) continue;
+      const double least = .55 * (flat > 0 ? flat : far * pixel), w = std::max(double(l.half_w), least), h = std::max(double(l.half_h), least);
+      const double share = l.half_w * l.half_h / (w * h), d = far * L.density, off = .004 + .0003 * far;
+      double side[3] = {l.face[2], 0, -l.face[0]}, up[3] = {0, 1, 0};
+      if (!pane) {
+        const double across = std::max(1e-6, std::hypot(to[0], to[2]));
+        side[0] = to[2] / across, side[2] = -to[0] / across;
+        up[0] = -to[1] * to[0] / across, up[1] = across, up[2] = -to[1] * to[2] / across;
+      }
+      const uint32_t first = uint32_t(m.positions.size() / 3);
+      for (int k = 0; k < 4; ++k) {
+        const double u = (k == 0 || k == 3 ? -w : w), v = k < 2 ? -h : h;
+        for (int i = 0; i < 3; ++i) {
+          m.positions.push_back(float(l.at[i] + to[i] * off + side[i] * u + up[i] * v));
+          // Rooms are lit from above; behind a small light the wall shows.
+          const double light = l.color[i] * (pane ? k < 2 ? .75 : 1.2 : 1) * share + .1 * L.sky[i] * (1 - share);
+          m.colors.push_back(float(light * std::exp(-d * d * (1 + (kVeil[i] - 1) * L.clear))));
+        }
+      }
+      m.indices.insert(m.indices.end(), {first, first + 1, first + 2, first, first + 2, first + 3});
+    }
+    if (!m.indices.empty()) scene.add(std::move(m));
+  }
+
+  // The lamps that light the land, listed by the cells they reach.
+  static void fill_lamps(Around& a, const std::vector<Lamp>& lamps, int n) {
+    constexpr double kCell = 8;
+    const int wide = int((n - 1) / kCell) + 1;
+    std::vector<std::vector<std::pair<float, float>>> cells;  // strength, and where the lamp begins
+    const size_t start = a.q.size();
+    size_t next = start + size_t(wide) * wide * Around::kLamps;
+    for (const Lamp& l : lamps) {
+      if (l.cast <= 0 || l.reach <= 0) continue;
+      if (cells.empty()) cells.resize(size_t(wide) * wide), a.q.resize(next, 0.f);
+      a.q.insert(a.q.end(), {l.at[0], l.at[1], l.at[2], l.reach, l.color[0] * l.cast, l.color[1] * l.cast, l.color[2] * l.cast, l.face[0], l.face[1], l.face[2]});
+      auto cell = [&](double v) { return std::clamp(int(std::floor(v / kCell)), 0, wide - 1); };
+      for (int z = cell(l.at[2] - l.reach); z <= cell(l.at[2] + l.reach); ++z)
+        for (int x = cell(l.at[0] - l.reach); x <= cell(l.at[0] + l.reach); ++x) {
+          const double dx = std::max(0.0, std::fabs(l.at[0] - (x + .5) * kCell) - kCell / 2), dz = std::max(0.0, std::fabs(l.at[2] - (z + .5) * kCell) - kCell / 2);
+          if (dx * dx + dz * dz < l.reach * l.reach) cells[size_t(z) * wide + size_t(x)].push_back({float(l.cast * l.color[0] / (dx * dx + dz * dz + 1)), float(next)});
+        }
+      next += 10;
+    }
+    if (cells.empty()) return;
+    for (size_t i = 0; i < cells.size(); ++i) {
+      std::stable_sort(cells[i].begin(), cells[i].end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+      for (size_t k = 0; k < std::min<size_t>(cells[i].size(), Around::kLamps); ++k) a.q[start + i * Around::kLamps + k] = cells[i][k].second;
+    }
+    a.q[29] = float(wide), a.q[30] = float(kCell), a.q[31] = float(start);
+  }
+
+  // The small waves of the moment.
+  static void fill_waves(Around& a, const Json& weather, double pixel) {
+    const double speed = weather.is_object() ? weather.num("wind_speed", 0) : 2, t = weather.is_object() ? weather.num("time", 0) / std::max(1e-6, weather.num("time_scale", 60)) : 0;
+    a.q[14] = float(speed), a.q[15] = float(weather.is_object() ? weather.num("wind_dir", 0) : 0);
+    double k = 2.1;
+    for (size_t i = 0; i < 7; ++i, k *= 1.6) a.q[16 + i] = float(std::fmod(std::sqrt(9.81 * k + .000074 * k * k * k) * t + 1.9 * double(i * i), 2 * M_PI));
+    a.q[23] = weather.is_object() ? float(clamp(weather.num("rain_mm_per_hour", 0) / 12, 0, 1)) : 0, a.q[27] = float(pixel), a.q[28] = float(std::fmod(t, 1000));
   }
 
   // Shafts of rain under the clouds, seen against the sky, one ray for every
@@ -714,6 +1084,42 @@ class Render : public Engine {
         for (int i = 0; i < 3; ++i) {
           const double grey = .27 * L.sky[i] + .2 * L.fog[i], c = grey + (L.fog[i] - grey) * far;
           behind[at * 3 + size_t(i)] += float((c - behind[at * 3 + size_t(i)]) * hides);
+        }
+      }
+  }
+
+  // Shafts of sunlight between the clouds: along a view the air shines more
+  // where the sun gets to it and less where a cloud shades it. The sky as
+  // drawn is the mean of both.
+  static void shafts(const Clouds& clouds, const double sun[3], double haze, const Light& L, const double eye[3], const double look[3], const double side[3], const double rise[3],
+                     int w, int h, const std::vector<float>& rgba, std::vector<float>& behind) {
+    constexpr int kBlock = 4, kSteps = 40;
+    const int bw = w / kBlock + 2, bh = h / kBlock + 2;
+    std::vector<float> seen(size_t(bw) * bh);
+    for (int y = 0; y < bh; ++y)
+      for (int x = 0; x < bw; ++x) {
+        double d[3], mu = 0, sum = 0;
+        aimed(look, side, rise, double(x) * kBlock, double(y) * kBlock, w, h, d);
+        for (int i = 0; i < 3; ++i) mu += d[i] * sun[i];
+        const double up = std::max(0.0, d[1]), end = std::min(26000.0, (clouds.base() - eye[1]) / std::max(1e-6, up));
+        if (end <= 0) continue;
+        const double turned = std::max(0.0, mu), phase = .19 + 1.34 * std::pow(turned, 7) + 3.08 * std::pow(turned, 34);
+        for (int i = 0; i < kSteps; ++i) {
+          const double u = (i + .5) / kSteps, t = end * std::pow(u, 1.5), step = end * 1.5 * std::sqrt(u) / kSteps;
+          sum += clouds.beam(eye[0] + d[0] * t, eye[1] + up * t, eye[2] + d[2] * t) * std::exp(-haze * t) * step;
+        }
+        seen[size_t(y) * bw + size_t(x)] = float(sum * haze * phase * (d[1] < 0 ? std::exp(d[1] / .03) : 1));
+      }
+    for (int y = 0; y < h; ++y)
+      for (int x = 0; x < w; ++x) {
+        const size_t at = size_t(y) * w + x;
+        if (rgba[at * 4 + 3] >= 1) continue;
+        const float u = (x % kBlock + .5f) / kBlock, v = (y % kBlock + .5f) / kBlock, *q = &seen[size_t(y / kBlock) * bw + size_t(x / kBlock)];
+        const float light = (q[0] * (1 - u) + q[1] * u) * (1 - v) + (q[bw] * (1 - u) + q[bw + 1] * u) * v;
+        for (size_t i = 0; i < 3; ++i) {
+          float& c = behind[at * 3 + i];
+          const float add = light * L.sun_color[i];
+          c = add > 0 ? c + .3f * (1 - std::exp(-add / .3f)) : c * (.35f + .65f * std::exp(add / .5f));
         }
       }
   }
@@ -817,6 +1223,14 @@ class Render : public Engine {
         if (v.is_array() && v.size() >= 3)
           for (int i = 0; i < 3; ++i) out[i] = float(v[i].number());
       };
+      if (lt.num("clear", 0) > 0 && ws->second.get("sun").size() == 3) {
+        const double sun_up = ws->second.get("sun")[1].number();
+        const Daylight now = daylight_at(sun_up);
+        double part[3][3];
+        Sky(sun_up, 16, 8, 24).parts(.03, part[0], part[1], part[2]);
+        L.clear = float(clamp(lt.num("clear", 0), 0, 1));
+        for (int i = 0; i < 3; ++i) L.even[i] = float(part[0][i] * now.glow), L.gas[i] = float(part[1][i] * now.glow), L.haze[i] = float(part[2][i] * now.glow), L.rim[i] = float(now.horizon[i]);
+      }
       read3("sun", L.sun), read3("sun_color", L.sun_color), read3("sky", L.sky), read3("ground", L.ground), read3("fog", L.fog);
       if (!a.has("fog")) L.density = float(L.density * lt.num("fog_scale", 1));
       auto aim = [&](const char* key, double out[3]) {
@@ -826,8 +1240,12 @@ class Render : public Engine {
       };
       aim("sun", over.sun), aim("moon", over.moon);
       over.moon_light = ws->second.num("moon_light", 0);
+      if (const Json& stars = ws->second.get("stars"); stars.get("pole").size() == 3 && stars.get("spring").size() == 3) {
+        over.stars = true;
+        for (size_t i = 0; i < 3; ++i) over.pole[i] = stars.get("pole")[i].number(), over.spring[i] = stars.get("spring")[i].number();
+      }
       // Overcast and fog hide the open sky.
-      over.open = (1 - ws->second.num("fog", 0)) * (1 - eased((ws->second.num("cloud", 0) - .6) / .4));
+      over.open = (1 - ws->second.get("light").num("overall_fog", ws->second.num("fog", 0))) * (1 - eased((ws->second.num("cloud", 0) - .6) / .4));
       // Where there are clouds to cast shadows, the sun between them is bright.
       float between[3] = {L.sun_color[0], L.sun_color[1], L.sun_color[2]};
       read3("sun_between_clouds", between);
@@ -838,10 +1256,12 @@ class Render : public Engine {
     }
     const bool lightning = flash && flash->is_object();
     for (int i = 0; i < 3; ++i) L.eye[i] = float(eye[i]);
+    const double tall = std::tan(a.num("fov", 37) * M_PI / 360);
+    show_lamps(scene, L, 2 * tall / fr.h, ortho_view ? n * std::max(1.0, 1 / aspect) / fr.h : 0);
     Triangles tris(scene, fr.vp);
     if (cloudy) {
       double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
-      for (size_t k = 0; k + 9 <= tris.seen; k += 9)
+      for (size_t k = 0; k + kVertex <= tris.seen; k += kVertex)
         for (int i = 0; i < 3; ++i) lo[i] = std::min<double>(lo[i], tris.data[k + i]), hi[i] = std::max<double>(hi[i], tris.data[k + i]);
       fr.clouds = clouds_.shade(lo, hi);
     }
@@ -856,6 +1276,10 @@ class Render : public Engine {
       for (size_t i = 0; i < 3 && spread.size() == 3; ++i) L.sky[i] += float(spread[i].number()), L.ground[i] += float(.5 * spread[i].number()), L.fog[i] += float(.35 * spread[i].number());
     }
     place_maps(fr, tris, shadow_size, occlusion);
+    const Firmament firmament(over, L);
+    if (tris.wet && !ortho_view) fill_sky(fr.around, firmament, eye, cloudy), fill_waves(fr.around, weather, 2 * tall / fr.h);
+    if (!ortho_view) fill_mist(ctx, fr.around, L, weather);
+    fill_lamps(fr.around, scene.lamps, n);
     std::vector<float> rgba;
     std::string device = "cpu";
     if (ctx.device == "gpu") {
@@ -870,13 +1294,12 @@ class Render : public Engine {
     if (device == "cpu") cpu(fr, tris, ss, rgba);
     // Sky behind uncovered pixels, in linear light while clouds are laid over it.
     std::vector<float> behind(size_t(fr.w) * fr.h * 3);
-    const double tall = std::tan(a.num("fov", 37) * M_PI / 360);
     double look[3], side[3], rise[3];  // the rows of the view matrix
     for (int i = 0; i < 3; ++i) look[i] = -view[i * 4 + 2], side[i] = view[i * 4] * tall * aspect, rise[i] = view[i * 4 + 1] * tall;
     if (ortho_view) {
       const float plain[3] = {.029f, .036f, .029f};
       for (size_t i = 0; i < behind.size(); ++i) behind[i] = plain[i % 3];
-    } else heaven(over, L, look, side, rise, 2 * tall / fr.h, fr.w, fr.h, rgba, behind);
+    } else heaven(firmament, look, side, rise, 2 * tall / fr.h, fr.w, fr.h, rgba, behind);
     size_t rays = 0;
     bool cloud_gpu = false;
     if (cloudy && !ortho_view) {
@@ -893,9 +1316,15 @@ class Render : public Engine {
       }
       if (!cloud_gpu) rays = clouds_.over(from, rgba, behind, false);
     }
+    if (cloudy && !ortho_view && !lightning && over.sun[1] > .02) {
+      const double fog = weather.get("light").num("overall_fog", weather.num("fog", 0)), damp = weather.num("humidity", .5);
+      const double haze = (.4 + .9 * damp * damp) / 7500 * eased((over.sun[1] - .02) / .08) * (1 - clamp(fog, 0, 1));
+      shafts(clouds_, over.sun, haze, L, eye, look, side, rise, fr.w, fr.h, rgba, behind);
+    }
     if (const Json& showers = weather.get("showers"); !ortho_view && showers_.follow(weather))
       curtains(showers_, showers.num("mm_per_hour", 0), L, eye, look, side, rise, fr.w, fr.h, rgba, behind);
     if (lightning && !ortho_view) halo(*flash, eye, look, side, rise, fr.w, fr.h, rgba, behind);
+    if (!ortho_view) mist_over(fr.around, L, look, side, rise, fr.w, fr.h, rgba, behind);
     // Composited with premultiplied coverage.
     std::vector<uint8_t> px(size_t(fr.w) * fr.h * 3);
     for (size_t k = 0; k < px.size() / 3; ++k) {
@@ -907,7 +1336,7 @@ class Render : public Engine {
     }
     auto png = io::png(fr.w, fr.h, 3, 8, px);
     Json r = Json::object();
-    r["width"] = fr.w, r["height"] = fr.h, r["device"] = device, r["triangles"] = tris.seen / 27, r["cloud_rays"] = double(rays);
+    r["width"] = fr.w, r["height"] = fr.h, r["device"] = device, r["triangles"] = tris.seen / kTriangle, r["cloud_rays"] = double(rays);
     if (rays) r["cloud_device"] = cloud_gpu ? "gpu" : "cpu";
     if (a.has("path")) {
       std::string path = a.text("path", "");

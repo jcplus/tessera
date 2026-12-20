@@ -26,6 +26,9 @@ struct Clock {
 // +z south when heading is 0 (heading turns the map clockwise from north).
 struct SkyState {
   double sun[3] = {0, 1, 0}, moon[3] = {0, 1, 0};
+  // The stars turn as one: the pole they turn about and the point on their
+  // equator where the sun stands in spring.
+  double pole[3] = {0, 1, 0}, spring[3] = {1, 0, 0};
   double sun_altitude = 0, moon_altitude = 0;  // degrees
   double declination = 0;                      // degrees
   double daylight_hours = 12;

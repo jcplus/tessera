@@ -14,7 +14,7 @@ Json Settlement::describe() const {
   d["name"] = "settlement";
   d["version"] = kVersion;
   d["summary"] = "Roads and buildings: whole places laid out by the planet's population and climate, single buildings, castles.";
-  d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "hydro.depth", "flora.instances", "stone.instances", "planet.state", "weather.wet (display only)"});
+  d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "hydro.depth", "flora.instances", "stone.instances", "planet.state", "weather.wet (display only)", "weather.state (display only)"});
   d["writes"] = Json::list(std::vector<std::string>{"settlement.sites", "settlement.roads", "settlement.lots", "settlement.edge", "settlement.spill", "settlement.roof", "terrain.height (level roads and platforms)", "flora.instances", "stone.instances"});
 #ifdef TESSERA_MESH_COLLISION
   d["reads"].push("physics.bodies");
@@ -245,12 +245,13 @@ void Settlement::present(Context& ctx, Scene& scene) {
       const double r = std::hypot(b.w, b.d) / 2 + 2;
       double sum = 0;
       for (int i = 0; i < 8; ++i) sum += wet->data[size_t(ctx.index(b.x + r * std::cos(i * M_PI / 4), b.z + r * std::sin(i * M_PI / 4)))];
-      shade = 1 - .28 * sum / 8;
+      shade = 1 - .28 * sum / 8, in.film = float(.35 * sum / 8);
     }
     in.r = float(shade * (.95 + .1 * tint)), in.g = float(shade * (.96 + .08 * tint)), in.b = float(shade * (.97 + .06 * (1 - tint)));
     scene.instances[key].push_back(in);
   }
   present_roads(ctx, roads, sites, scene);
+  present_lights(ctx, roads, sites, scene);
 }
 
 std::vector<Site> Settlement::read_sites(Context& ctx) {

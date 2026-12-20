@@ -201,7 +201,7 @@ class StoneEngine : public Engine {
       in.x = float(r.at.x), in.y = float(r.at.y), in.z = float(r.at.z), in.yaw = float(s.yaw);
       in.sx = in.sy = in.sz = float(s.size);
       const float t = damp * float(.9 + .2 * noise3({s.x * 3, 7, s.z * 3}));
-      in.r = in.g = in.b = t + (1.5f - t) * white;
+      in.r = in.g = in.b = t + (1.5f - t) * white, in.film = (1 - damp) * 2 * (1 - white);
       scene.instances[name].push_back(in);
     }
     if (!large.indices.empty()) scene.add(std::move(large));
@@ -451,6 +451,7 @@ class StoneEngine : public Engine {
           id[v] = int(out.positions.size() / 3);
           const float* q = &m.normals[v * 3];
           const V3 nn = r.axes[0] * q[0] + r.axes[1] * q[1] + r.axes[2] * q[2];
+          out.film.push_back((1 - damp) * 2 * (1 - white));
           out.positions.insert(out.positions.end(), {float(p[v].x), float(p[v].y), float(p[v].z)});
           out.normals.insert(out.normals.end(), {float(nn.x), float(nn.y), float(nn.z)});
           const float cap = white * float(clamp(nn.y * 2 - .4, 0, 1));

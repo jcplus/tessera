@@ -16,8 +16,10 @@ struct Kind {
   double bedding;  // depth of the soft beds between hard ones
   double pits;     // hollows dissolved out of the surface
   double grain;    // speckle
+  double banding;  // how much lighter hard beds are than soft ones
+  double rust;     // how far it turns from grey to rust
 };
-inline const Kind kKinds[] = {{"granite", 0x8d8a84, .14, 0, 0, .10}, {"sandstone", 0xa98a68, .04, .06, 0, .05}, {"limestone", 0xb0aa99, .06, .025, .10, .04}};
+inline const Kind kKinds[] = {{"granite", 0x8d8a84, .14, 0, 0, .10, 0, .6}, {"sandstone", 0xa98a68, .04, .06, 0, .05, .13, 1.4}, {"limestone", 0xb0aa99, .06, .025, .10, .04, .06, .5}};
 
 inline double fbm(V3 p, int octaves) {  // about -0.5..0.5
   double sum = 0, gain = .6;

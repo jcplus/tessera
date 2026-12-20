@@ -113,4 +113,53 @@ void Ground::roofs(std::vector<float>& fall, bool drips) const {
   for (const auto& [k, v] : runs) fall[size_t(k)] += v;
 }
 
+double Ground::mist(const Context& ctx, double fog, double speed, std::vector<float>& out) const {
+  const int n = ctx.n;
+  out.assign(size_t(n) * n * 2, 0.f);
+  const double calm = 1 - eased((speed - 2) / 4);
+  if (!(fog > 0) || land_.empty() || calm <= 0) return 0;
+  // Floor of the valley and height of the hills about a cell, on samples some
+  // metres apart: the lowest and highest land within reach, evened out.
+  const int m = std::min(n, 65), reach = std::max(2, m / 8);
+  const double step = double(n - 1) / std::max(1, m - 1);
+  std::vector<float> low(size_t(m) * m), high;
+  for (int z = 0; z < m; ++z)
+    for (int x = 0; x < m; ++x) low[size_t(z) * m + x] = float(ctx.height(x * step, z * step) + ctx.depth(x * step, z * step));
+  high = low;
+  auto pass = [&](std::vector<float>& v, auto take, float start, bool mean) {
+    for (int way = 0; way < 2; ++way) {
+      const std::vector<float> was = v;
+      for (int z = 0; z < m; ++z)
+        for (int x = 0; x < m; ++x) {
+          float r = start;
+          for (int i = -reach; i <= reach; ++i) {
+            const int a = std::clamp(way ? x : x + i, 0, m - 1), b = std::clamp(way ? z + i : z, 0, m - 1);
+            r = take(r, was[size_t(b) * m + a]);
+          }
+          v[size_t(z) * m + x] = mean ? r / float(2 * reach + 1) : r;
+        }
+    }
+  };
+  auto sum = [](float a, float b) { return a + b; };
+  pass(low, [](float a, float b) { return std::min(a, b); }, 1e9f, false), pass(low, sum, 0, true);
+  pass(high, [](float a, float b) { return std::max(a, b); }, -1e9f, false), pass(high, sum, 0, true);
+  double relief = 0;
+  for (size_t k = 0; k < low.size(); ++k) relief += (high[k] - low[k]) / double(low.size());
+  const double share = calm * eased((relief - 4) / 8);
+  if (share <= 0) return 0;
+  for (int z = 0, k = 0; z < n; ++z)
+    for (int x = 0; x < n; ++x, ++k) {
+      const double u = std::min(x / step, m - 1.001), v = std::min(z / step, m - 1.001);
+      const int i = int(u), j = int(v);
+      auto at = [&](const std::vector<float>& of) {
+        const float* q = &of[size_t(j) * m + i];
+        return (q[0] * (1 - u + i) + q[1] * (u - i)) * (1 - v + j) + (q[m] * (1 - u + i) + q[m + 1] * (u - i)) * (v - j);
+      };
+      const double floor = at(low), depth = std::min(40.0, (.15 + .35 * fog) * (at(high) - floor));
+      out[size_t(k) * 2] = float(floor + depth);
+      out[size_t(k) * 2 + 1] = float(.07 * std::pow(fog, 1.5) * share);
+    }
+  return share;
+}
+
 }  // namespace tessera::weather
