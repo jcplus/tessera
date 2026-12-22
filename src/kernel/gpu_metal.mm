@@ -155,9 +155,9 @@ void Batch::run() {
   if (!failure.empty()) throw Error("gpu: " + failure);
 }
 
-bool raster(Program& p, const char* vfn, const char* ffn, Buffer& vertices, Buffer& indices, uint32_t count,
-            Buffer& uniforms, int width, int height, const float clear[4], std::vector<uint8_t>& rgba,
-            std::string* error, const std::vector<Buffer*>& extra) {
+bool raster(Program& p, const char* vfn, const char* ffn, Buffer& vertices, Buffer& instances,
+            const std::vector<Draw>& draws, Buffer& uniforms, int width, int height, const float clear[4],
+            std::vector<uint8_t>& rgba, std::string* error, const std::vector<Buffer*>& extra) {
   @autoreleasepool {
     id<MTLDevice> d = device();
     id<MTLLibrary> lib = (__bridge id<MTLLibrary>)p.handle;
@@ -203,12 +203,14 @@ bool raster(Program& p, const char* vfn, const char* ffn, Buffer& vertices, Buff
     [enc setCullMode:MTLCullModeNone];
     [enc setVertexBuffer:(__bridge id<MTLBuffer>)vertices.handle offset:0 atIndex:0];
     [enc setVertexBuffer:(__bridge id<MTLBuffer>)uniforms.handle offset:0 atIndex:1];
+    [enc setVertexBuffer:(__bridge id<MTLBuffer>)instances.handle offset:0 atIndex:2];
     [enc setFragmentBuffer:(__bridge id<MTLBuffer>)uniforms.handle offset:0 atIndex:1];
     for (size_t i = 0; i < extra.size(); ++i)
       [enc setFragmentBuffer:(__bridge id<MTLBuffer>)extra[i]->handle offset:0 atIndex:2 + i];
-    if (count)
-      [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:count indexType:MTLIndexTypeUInt32
-                     indexBuffer:(__bridge id<MTLBuffer>)indices.handle indexBufferOffset:0];
+    for (const Draw& dr : draws)
+      if (dr.vertex_count && dr.instance_count)
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:dr.first_vertex vertexCount:dr.vertex_count
+              instanceCount:dr.instance_count baseInstance:dr.first_instance];
     [enc endEncoding];
     [cmd commit];
     [cmd waitUntilCompleted];
@@ -222,8 +224,8 @@ bool raster(Program& p, const char* vfn, const char* ffn, Buffer& vertices, Buff
   }
 }
 
-bool depth_map(Program& p, const char* vfn, Buffer& vertices, Buffer& indices, uint32_t count, Buffer& uniforms,
-               int size, Buffer& out, std::string* error) {
+bool depth_map(Program& p, const char* vfn, Buffer& vertices, Buffer& instances,
+               const std::vector<Draw>& draws, Buffer& uniforms, int size, Buffer& out, std::string* error) {
   @autoreleasepool {
     id<MTLDevice> d = device();
     id<MTLLibrary> lib = (__bridge id<MTLLibrary>)p.handle;
@@ -255,9 +257,11 @@ bool depth_map(Program& p, const char* vfn, Buffer& vertices, Buffer& indices, u
     [enc setCullMode:MTLCullModeNone];
     [enc setVertexBuffer:(__bridge id<MTLBuffer>)vertices.handle offset:0 atIndex:0];
     [enc setVertexBuffer:(__bridge id<MTLBuffer>)uniforms.handle offset:0 atIndex:1];
-    if (count)
-      [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:count indexType:MTLIndexTypeUInt32
-                     indexBuffer:(__bridge id<MTLBuffer>)indices.handle indexBufferOffset:0];
+    [enc setVertexBuffer:(__bridge id<MTLBuffer>)instances.handle offset:0 atIndex:2];
+    for (const Draw& dr : draws)
+      if (dr.vertex_count && dr.instance_count)
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:dr.first_vertex vertexCount:dr.vertex_count
+              instanceCount:dr.instance_count baseInstance:dr.first_instance];
     [enc endEncoding];
     id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
     [blit copyFromTexture:depth sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(size, size, 1)

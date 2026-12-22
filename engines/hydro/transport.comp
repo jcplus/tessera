@@ -21,10 +21,15 @@ layout(std430,binding=1) readonly buffer Depth { float d[]; };
 layout(std430,binding=2) readonly buffer Speed { vec2 v[]; };
 layout(std430,binding=3) readonly buffer Flow { vec2 q[]; };
 layout(std430,binding=4) writeonly buffer Next { vec2 next[]; };
+layout(std430,binding=6) readonly buffer Rough { float rm[]; };
+layout(std430,binding=7) readonly buffer Walls { vec2 wall[]; };
+layout(std430,binding=8) readonly buffer Deep { vec4 eased[]; };
 #else
 layout(std430,binding=2) readonly buffer Next { vec2 next[]; };
 layout(std430,binding=3) writeonly buffer Speed { vec2 v[]; };
 layout(std430,binding=4) writeonly buffer Flow { vec2 q[]; };
+layout(std430,binding=6) readonly buffer Walls { vec2 wall[]; };
+layout(std430,binding=7) readonly buffer Deep { vec4 eased[]; };
 #endif
 #endif
 layout(std430,binding=PARAMS) readonly buffer Params {
@@ -38,24 +43,39 @@ layout(std430,binding=PARAMS) readonly buffer Params {
 
 #ifdef PASS_MOMENTUM
 float speed(uint i, uint j, float u, float before, float after, float inward, float outward,
-            float left, float right, float fromLeft, float toRight) {
+            float left, float right, float fromLeft, float toRight, float sill, float ease) {
   precise float zi = h[i]+d[i], zj = h[j]+d[j];
-  precise float fall = zj-zi;
-  float deep = max(zi,zj)-max(h[i],h[j]);
+  precise float fall = max(zj,sill)-max(zi,sill)+ease;
+  float deep = max(zi,zj)-max(max(h[i],h[j]),sill);
   if (deep < 0.0001) return 0.0;
-  float mean = max(0.5*(d[i]+d[j]),0.001), most = 0.25/p.dt, bed = h[j]-h[i];
-  float carried = min(max(inward,0.0)/mean,most)*(u-before) + max(min(outward,0.0)/mean,-most)*(after-u)
-                + min(max(fromLeft,0.0)/mean,most)*(u-left) + max(min(toRight,0.0)/mean,-most)*(right-u);
-  float w    = u - p.dt*(carried + p.g*fall/sqrt(1.0+bed*bed));
-  float drag = p.dt*p.g*p.rough*p.rough/pow(max(deep,0.001),4.0/3.0);
+  float mean = max(0.5*(d[i]+d[j]),0.001), most = 0.90/p.dt, bed = h[j]-h[i];
+  float u0 = u;
+  if (d[j] < 0.18 && zi > zj && before > u0) u0 = mix(u0, before, 1.0 - d[j] / 0.18);
+  if (d[i] < 0.18 && zj > zi && after < u0) u0 = mix(u0, after, 1.0 - d[i] / 0.18);
+  float adv_in = min(max(inward,0.0)/mean,most);
+  if (u0 > before) adv_in = min(adv_in, max(u0, 0.0));
+  float adv_out = max(min(outward,0.0)/mean,-most);
+  if (u0 < after) adv_out = max(adv_out, min(u0, 0.0));
+  float carried = adv_in*(u0-before) + adv_out*(after-u0)
+                + min(max(fromLeft,0.0)/mean,most)*(u0-left) + max(min(toRight,0.0)/mean,-most)*(right-u0);
+  float w    = u0 - p.dt*(carried + p.g*fall/sqrt(1.0+bed*bed));
+  float rn   = 0.5*(rm[i]+rm[j]);
+  float drag = p.dt*p.g*rn*rn/pow(max(deep,0.001),4.0/3.0);
   w = 2.0*w/(1.0+sqrt(1.0+4.0*drag*abs(w)));
-  w /= 1.0 + p.dt*0.3*max(0.0,1.0-abs(w)/0.1);
+  w /= 1.0 + p.dt*0.3/(1.0+0.25*deep*deep)*max(0.0,1.0-abs(w)/0.1);
   return abs(w) < 0.00001 ? 0.0 : clamp(w,-p.cap,p.cap);
 }
 #endif
 #ifdef PASS_FLOW
-float moved(uint i, uint j, float u) {
-  return u*max(0.0,(u > 0.0 ? h[i]+d[i] : h[j]+d[j])-max(h[i],h[j]));
+float minmod(float a, float b) {
+  return (a*b > 0.0) ? (a > 0.0 ? min(a,b) : max(a,b)) : 0.0;
+}
+float moved(uint i, uint j, float z_prev, float z_next, float u, float sill) {
+  float zi = h[i] + d[i], zj = h[j] + d[j];
+  float w = clamp((min(d[i], d[j]) - 0.04) * 25.0, 0.0, 1.0);
+  float slope = w > 0.0 ? w * (u > 0.0 ? minmod(zi - z_prev, zj - zi) : minmod(zj - z_next, zi - zj)) : 0.0;
+  float z_face = u > 0.0 ? zi + 0.5*slope : zj + 0.5*slope;
+  return u*max(0.0, z_face - max(max(h[i], h[j]), sill));
 }
 #endif
 
@@ -74,11 +94,11 @@ void main() {
   if (i >= p.cellCount) return;
   vec4 c = cells[i];
   uint k = uint(c.x);
-  if (c.y == 1.0) {
+  if (c.y >= 1.0 && c.y < 2.0) {
     uint bx = k%p.n, bz = k/p.n;
     uint inner = k + (bx == 0u ? 1u : 0u) - (bx == p.n-1u ? 1u : 0u) + (bz == 0u ? p.n : 0u) - (bz == p.n-1u ? p.n : 0u);
     float held = c.w > 0.0 ? c.z+(max(h[inner]+d[inner],h[k])-c.z)*c.w : c.z;
-    float off = h[k]+d[k]-held, pull = sqrt(p.g*max(max(d[k],c.z-h[k]),0.0))*p.dt;
+    float off = h[k]+d[k]-held, pull = (2.0-c.y)*sqrt(p.g*max(max(d[k],c.z-h[k]),0.0))*p.dt;
     d[k] = max(0.0,d[k]-off*pull/(1.0+pull));
   } else if (c.y == 2.0) {
     if (d[k] > 0.0) d[k] -= d[k]*min(p.cap,c.z*pow(d[k],2.0/3.0))*p.dt;
@@ -93,15 +113,18 @@ void main() {
   vec2 o = vec2(0.0);
   if (e && (d[i] > 0.0 || d[ie] > 0.0))
     o.x = speed(i,ie,v[i].x,w ? v[iw].x : 0.0,v[ie].x,0.5*((w ? q[iw].x : 0.0)+q[i].x),0.5*(q[i].x+q[ie].x),
-                a ? v[ia].x : 0.0,b ? v[ib].x : 0.0,a ? 0.5*(q[ia].y+q[ia+1u].y) : 0.0,0.5*(q[i].y+q[ie].y));
+                a ? v[ia].x : 0.0,b ? v[ib].x : 0.0,a ? 0.5*(q[ia].y+q[ia+1u].y) : 0.0,0.5*(q[i].y+q[ie].y),wall[i].x,eased[i].x);
   if (b && (d[i] > 0.0 || d[ib] > 0.0))
     o.y = speed(i,ib,v[i].y,a ? v[ia].y : 0.0,v[ib].y,0.5*((a ? q[ia].y : 0.0)+q[i].y),0.5*(q[i].y+q[ib].y),
-                w ? v[iw].y : 0.0,e ? v[ie].y : 0.0,w ? 0.5*(q[iw].x+q[ib-1u].x) : 0.0,0.5*(q[i].x+q[ib].x));
+                w ? v[iw].y : 0.0,e ? v[ie].y : 0.0,w ? 0.5*(q[iw].x+q[ib-1u].x) : 0.0,0.5*(q[i].x+q[ib].x),wall[i].y,eased[i].y);
   next[i] = o;
 #elif defined(PASS_FLOW)
   vec2 u = next[i];
   v[i] = u;
-  q[i] = vec2(u.x == 0.0 ? 0.0 : moved(i,i+1u,u.x),u.y == 0.0 ? 0.0 : moved(i,i+n,u.y));
+  float qx = u.x == 0.0 ? 0.0 : moved(i, i+1u, x > 0u ? h[i-1u]+d[i-1u] : h[i]+d[i], x+2u < n ? h[i+2u]+d[i+2u] : h[i+1u]+d[i+1u], u.x, wall[i].x);
+  float qy = u.y == 0.0 ? 0.0 : moved(i, i+n, z > 0u ? h[i-n]+d[i-n] : h[i]+d[i], z+2u < n ? h[i+2u*n]+d[i+2u*n] : h[i+n]+d[i+n], u.y, wall[i].y);
+  // The shortest waves over deep water spill and are gone.
+  q[i] = vec2(qx, qy) + eased[i].zw;
 #elif defined(PASS_APPLY)
   float delta = -q[i].x-q[i].y;
   if (x != 0u) delta += q[i-1u].x;

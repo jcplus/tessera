@@ -1,43 +1,96 @@
 #version 450
 layout(local_size_x=64) in;
 layout(std430,binding=0) readonly buffer Vertices { float v[]; };
-layout(std430,binding=1) readonly buffer Indices { uint indices[]; };
+layout(std430,binding=1) readonly buffer Instances { vec4 inst[]; };
+layout(std430,binding=2) readonly buffer Draws { uvec4 draws[]; };
 // Depth map seen along a direction: rows give texel x, texel y and depth 0..1;
 // info holds samples per side (0: none), metres per texel, strength, depth range.
 struct Map { vec4 x, y, z, info; };
 #ifdef PASS_MAP
-layout(std430,binding=2) readonly buffer Uniforms { Map m; } u;
-layout(std430,binding=3) buffer Depth { uint depths[]; };
-layout(std430,binding=4) readonly buffer Frame { uvec2 size; uint triangles, clearColor; } f;
+layout(std430,binding=3) readonly buffer Uniforms { Map m; } u;
+layout(std430,binding=4) buffer Depth { uint depths[]; };
+layout(std430,binding=5) readonly buffer Frame { uvec2 size; uint triangles, clearColor, drawCount; } f;
 #else
-layout(std430,binding=2) readonly buffer Uniforms {
+layout(std430,binding=3) readonly buffer Uniforms {
   mat4 vp;
   vec4 eye, sun, sky, ground, sunc, fog;  // eye.w: the gain of the exposure
   Map open;
   vec4 window, slant;
   vec4 even, gas, haze, rim;
 } u;
-layout(std430,binding=3) buffer Visibility { uvec2 hits[]; };
-layout(std430,binding=4) writeonly buffer OutputPixels { uint rgba[]; };
-layout(std430,binding=5) readonly buffer Frame { uvec2 size; uint triangles, clearColor; } f;
-layout(std430,binding=6) readonly buffer ShadowMap { float shadowMap[]; };  // the sun's cascades, see surface.inl
-layout(std430,binding=7) readonly buffer OpenMap { float openMap[]; };
-layout(std430,binding=8) readonly buffer CloudLight { float cloudLight[]; };
-layout(std430,binding=9) readonly buffer Around { float around[]; };  // see around.hpp
+layout(std430,binding=4) buffer Visibility { uvec2 hits[]; };
+layout(std430,binding=5) writeonly buffer OutputPixels { uint rgba[]; };
+layout(std430,binding=6) readonly buffer Frame { uvec2 size; uint triangles, clearColor, drawCount; } f;
+layout(std430,binding=7) readonly buffer ShadowMap { float shadowMap[]; };  // the sun's cascades, see surface.inl
+layout(std430,binding=8) readonly buffer OpenMap { float openMap[]; };
+layout(std430,binding=9) readonly buffer CloudLight { float cloudLight[]; };
+layout(std430,binding=10) readonly buffer Around { float around[]; };  // see around.hpp
 #endif
 
-vec3 attr(uint vertex, uint offset) {
-  uint k = indices[vertex]*14u + offset;
-  return vec3(v[k],v[k+1u],v[k+2u]);
+void decodeTri(uint tri, out uint firstVertex, out uint instId) {
+  uint lo = 0u, hi = f.drawCount;
+  while (lo + 1u < hi) {
+    uint mid = (lo + hi) >> 1u;
+    if (draws[mid].w <= tri) lo = mid;
+    else hi = mid;
+  }
+  uvec4 dr = draws[lo];
+  uint rem = tri - dr.w;
+  uint localTri = rem % dr.y;
+  instId = dr.z + rem / dr.y;
+  firstVertex = dr.x + localTri * 3u;
 }
-vec3 interpolateAttr(uint first, uint offset, vec3 weights) {
-  return attr(first,offset)*weights.x + attr(first+1u,offset)*weights.y + attr(first+2u,offset)*weights.z;
+vec3 rawAttr(uint vertex, uint offset) {
+  uint k = vertex * 14u + offset;
+  return vec3(v[k], v[k + 1u], v[k + 2u]);
+}
+vec3 worldPos(uint vertex, uint instId) {
+  vec4 r0 = inst[instId * 4u], r1 = inst[instId * 4u + 1u], r3 = inst[instId * 4u + 3u];
+  vec3 p = rawAttr(vertex, 0u) * r1.xyz;
+  float rx = r0.w * p.x + r1.w * p.z, rz = -r1.w * p.x + r0.w * p.z;
+  p = vec3(rx + r0.x, p.y + r0.y, rz + r0.z);
+  if (r3.z > 0.0 && p.y - r0.y > 0.0) {
+    float lean = r3.x * r3.x + r3.y * r3.y;
+    float t = min(1.0, (p.y - r0.y) / r3.z), bent = t * t * (1.5 - 0.5 * t);
+    p.x += r3.x * bent;
+    p.z += r3.y * bent;
+    p.y -= 0.6 * lean / r3.z * bent * bent / max(t, 0.05);
+  }
+  return p;
+}
+vec3 worldNorm(uint vertex, uint instId) {
+  vec4 r0 = inst[instId * 4u], r1 = inst[instId * 4u + 1u], r3 = inst[instId * 4u + 3u];
+  vec3 n = rawAttr(vertex, 3u) / r1.xyz;
+  float rnx = r0.w * n.x + r1.w * n.z, rnz = -r1.w * n.x + r0.w * n.z;
+  n = vec3(rnx, n.y, rnz);
+  float py = rawAttr(vertex, 0u).y * r1.y;
+  if (r3.z > 0.0 && py > 0.0) {
+    float t = min(1.0, py / r3.z), by = (3.0 * t - 1.5 * t * t) / r3.z;
+    n.y -= by * (n.x * r3.x + n.z * r3.y);
+  }
+  return n;
+}
+vec3 interpolateRaw(uint first, uint offset, vec3 weights) {
+  return rawAttr(first, offset) * weights.x + rawAttr(first + 1u, offset) * weights.y + rawAttr(first + 2u, offset) * weights.z;
 }
 float edge(vec2 a, vec2 b) { return a.x*b.y - a.y*b.x; }
-vec3 bary(vec2 p, vec2 a, vec2 b, vec2 c, float area) {
-  vec2 w = vec2(edge(b-p,c-p), edge(c-p,a-p))/area;
-  return vec3(w,1.0-w.x-w.y);
+// Weights of the corners of a triangle at a spot of the picture, each over the
+// corner's own w: none below zero where the triangle is seen, and their sum is
+// one over the w there. Corners are in pixels times w, depth times w, and w;
+// those behind the eye need not be cut off.
+vec3 weigh(vec4 c[3], vec2 at) {
+  precise vec2 r0 = c[0].xy-at*c[0].w, r1 = c[1].xy-at*c[1].w, r2 = c[2].xy-at*c[2].w;
+  precise vec3 w  = vec3(edge(r1,r2),edge(r2,r0),edge(r0,r1));
+  precise float whole = w.x*c[0].w+w.y*c[1].w+w.z*c[2].w;
+  return whole == 0.0 ? vec3(-1) : w/whole;
 }
+#ifdef PASS_MAP
+const int kSamples = 1;
+const vec2 samples[1] = vec2[](vec2(0.5));
+#else
+const int kSamples = 4;  // to a pixel
+const vec2 samples[4] = vec2[](vec2(0.375,0.125),vec2(0.875,0.375),vec2(0.125,0.625),vec2(0.625,0.875));
+#endif
 vec3 project(Map m, vec3 p) { return vec3(dot(m.x.xyz,p)+m.x.w, dot(m.y.xyz,p)+m.y.w, dot(m.z.xyz,p)+m.z.w); }
 
 #ifdef PASS_SHADE
@@ -213,43 +266,67 @@ vec2 rings(vec2 p, float foot) {
 }
 
 // Whether a ray from a surface meets something, looked up in the map of the
-// scene from above. 1: free.
-float clear_way(float m[16], vec3 p, vec3 r) {
+// scene from above. x: 1 free .. 0 blocked; y: height of the occluder above the surface.
+vec2 clear_way(float m[16], vec3 p, vec3 r) {
   int size = int(m[12]);
-  if (size == 0) return 1;
-  float t = 0.6, open = 1;
+  if (size == 0) return vec2(1, 0);
+  float t = 0.6, open = 1, peak = 0;
   for (int i = 0; i < 20 && open > 0; ++i) {
     vec3 w = p + r * t;
     float x = m[0] * w.x + m[1] * w.y + m[2] * w.z + m[3], y = m[4] * w.x + m[5] * w.y + m[6] * w.z + m[7];
     float z = m[8] * w.x + m[9] * w.y + m[10] * w.z + m[11];
-    if (x < 0 || y < 0 || x >= m[12] || y >= m[12] || z < 0) return open;
+    if (x < 0 || y < 0 || x >= m[12] || y >= m[12] || z < 0) return vec2(open, peak);
     // The edge of what is far is soft, as ripples blur it.
     float under = (z - openMap[int(y) * size + int(x)]) * m[15] - 0.25 - m[13];
+    if (under > 0) peak = max(peak, (w.y - p.y) + under);
     open = min(open, max(1 - smoothstep(0.0, 0.12 * t, under), smoothstep(40.0, 80.0, t)));
     t *= 1.3;
+  }
+  return vec2(open, peak);
+}
+
+// Whether a straight line from `p` to `target` clears buildings/walls in the overhead map.
+float lamp_clear(float m[16], vec3 p, vec3 target) {
+  int size = int(m[12]);
+  if (size == 0) return 1;
+  float dx = target.x - p.x, dz = target.z - p.z;
+  if (dx * dx + dz * dz < 3.24) return 1;  // right beneath the lamp or on its own wall
+  float open = 1;
+  for (int s = 1; s <= 4 && open > 0.02; ++s) {
+    float t = 0.2 + 0.15 * float(s);  // 0.35, 0.50, 0.65, 0.80 — clears both ends
+    vec3 w = p + (target - p) * t;
+    float x = m[0] * w.x + m[1] * w.y + m[2] * w.z + m[3], y = m[4] * w.x + m[5] * w.y + m[6] * w.z + m[7];
+    float z = m[8] * w.x + m[9] * w.y + m[10] * w.z + m[11];
+    if (x < 0 || y < 0 || x >= m[12] || y >= m[12] || z < 0) continue;
+    float under = (z - openMap[int(y) * size + int(x)]) * m[15] - 0.65 - m[13];
+    if (under > 0) open = min(open, 1 - smoothstep(0.0, 0.6, under));
   }
   return open;
 }
 
-// Light of the lamps about a point on what lies there.
-vec3 lamplight(vec3 p, vec3 n) {
+// Light of the lamps about a point on what lies there, occluded by walls in the overhead map.
+vec3 lamplight(float m[16], vec3 p, vec3 n) {
   vec3 sum = vec3(0, 0, 0);
   int wide = int(around[29]);
   if (wide == 0) return sum;
   int x = int(floor(p.x / around[30])), z = int(floor(p.z / around[30]));
   if (x < 0 || z < 0 || x >= wide || z >= wide) return sum;
   int cell = int(around[31]) + (z * wide + x) * 16;
+  vec3 p0 = p + n * 0.25;
   for (int i = 0; i < 16; ++i) {
     int k = int(around[cell + i]);
     if (k == 0) return sum;
-    vec3 to = vec3(around[k] - p.x, around[k + 1] - p.y, around[k + 2] - p.z);
+    vec3 lp = vec3(around[k], around[k + 1], around[k + 2]);
+    vec3 to = lp - p;
     float d = dot(to, to), reach = around[k + 3] * around[k + 3];
     if (d >= reach) continue;
     float far = sqrt(d + 0.01), fade = 1 - d * d / (reach * reach);
     vec3 face = vec3(around[k + 7], around[k + 8], around[k + 9]);
     float gets = max((dot(n, to) / far + 0.12) / 1.12, 0.0);
     if (dot(face, face) > 0.5) gets = gets * max(-dot(face, to) / far, 0.0);
-    sum = sum + vec3(around[k + 4], around[k + 5], around[k + 6]) * (gets * fade * fade / (d + 0.5));
+    if (gets <= 0) continue;
+    float vis = d > 1.5 ? lamp_clear(m, p0, lp) : 1.0;
+    sum = sum + vec3(around[k + 4], around[k + 5], around[k + 6]) * (gets * vis * fade * fade / (d + 0.5));
   }
   return sum;
 }
@@ -288,13 +365,43 @@ vec4 shine(float m[16], vec3 p, vec3 n, vec3 view, float away, float film,
   float sees = 0.4 + 0.6 * smoothstep(-0.14, 0.04, r.y), lift = 0.02 + 0.5 * rough;
   r.y = 0.5 * (r.y + sqrt(r.y * r.y + lift)) + 0.5 * sqrt(rough);
   r = normalize(r);
-  float open = clear_way(m, p, r) * sees;
-  vec3 light = (sky_seen(r) * open + dark * (1 - open)) * back;
+  vec2 cw = clear_way(m, p, r);
+  float open = cw.x * sees;
+  vec3 sky_r = sky_seen(r);
+  vec3 refl_land = dark * mix(0.75, 1.35, smoothstep(0.0, 14.0, cw.y)) + sky_r * (0.14 * smoothstep(2.0, 18.0, cw.y));
+  vec3 light = (sky_r * open + refl_land * (1 - open)) * back;
   float up = dot(w, sun);
   if (up > 0) {
     vec3 h = normalize(sun + view);
     float c = clamp(dot(w, h), 0.0, 1.0), a = 0.0012 + 2 * rough, e = 1 - c * c + a * c * c;
     light = light + beam * (amount * (0.02 + 0.98 * pow(1 - clamp(dot(view, h), 0.0, 1.0), 5.0)) * min(8.0, a / (4 * e * e * max(max(up, dot(w, view)), 0.1))));
+  }
+  // Specular reflections of nearby streetlights and lit windows on wet roads and water.
+  int lwide = int(around[29]);
+  if (lwide > 0 && amount > 0.05) {
+    int lx = int(floor(p.x / around[30])), lz = int(floor(p.z / around[30]));
+    if (lx >= 0 && lz >= 0 && lx < lwide && lz < lwide) {
+      int lcell = int(around[31]) + (lz * lwide + lx) * 16;
+      vec3 p0 = p + n * 0.2;
+      for (int i = 0; i < 16; ++i) {
+        int k = int(around[lcell + i]);
+        if (k == 0) break;
+        vec3 lp = vec3(around[k], around[k + 1], around[k + 2]);
+        vec3 to = lp - p;
+        float d = dot(to, to), reach = around[k + 3] * around[k + 3];
+        if (d >= reach || to.y <= 0.1) continue;
+        float far = sqrt(d + 0.01), fade = 1 - d * d / (reach * reach);
+        vec3 ldir = to * (1.0 / far);
+        float lup = dot(w, ldir);
+        if (lup <= 0) continue;
+        vec3 h = normalize(ldir + view);
+        float c = clamp(dot(w, h), 0.0, 1.0), a = 0.006 + 2 * rough, e = 1 - c * c + a * c * c;
+        float spec = amount * (0.02 + 0.98 * pow(1 - clamp(dot(view, h), 0.0, 1.0), 5.0)) * min(6.0, a / (4 * e * e * max(max(lup, dot(w, view)), 0.1)));
+        if (spec < 0.002) continue;
+        float vis = d > 1.5 ? lamp_clear(m, p0, lp) : 1.0;
+        light = light + vec3(around[k + 4], around[k + 5], around[k + 6]) * (spec * vis * fade * fade / (d + 0.5));
+      }
+    }
   }
   return vec4(light.x, light.y, light.z, own * (1 - back));
 }
@@ -473,53 +580,39 @@ vec3 surface_light(vec3 pigment, vec4 mat, vec3 n, vec3 v, vec3 sun, vec3 beam, 
 // surface.inl ends
 #endif
 
-void main() {
-  uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u;
-#ifdef PASS_SHADE
-  if (i >= f.size.x*f.size.y) return;
-  uint tri = hits[i].y;
-  if (tri == 0xffffffffu) {
-    rgba[i] = f.clearColor;
-    return;
-  }
-#else
-  uint tri = i;
-  if (tri >= f.triangles) return;
-#endif
-  uint first = 3u*tri;
-  vec2 xy[3];
-  vec3 z, invW;
+// The corners of a triangle in the world and in the picture.
+void corners(uint tri, out uint first, out uint instId, out vec3 wp[3], out vec4 c[3]) {
+  decodeTri(tri, first, instId);
+  for (uint j = 0u; j < 3u; ++j) {
+    wp[j]  = worldPos(first + j, instId);
 #ifdef PASS_MAP
-  for (uint j = 0u; j < 3u; ++j) {
-    vec3 p = project(u.m,attr(first+j,0u));
-    xy[j]  = p.xy;
-    z[j]   = p.z;
-  }
+    c[j]   = vec4(project(u.m, wp[j]), 1.0);
 #else
-  for (uint j = 0u; j < 3u; ++j) {
-    vec4 p = u.vp * vec4(attr(first+j,0u),1.0);
-    if (p.w <= 0.0001) return;
-    invW[j] = 1.0/p.w;
-    xy[j]   = (p.xy*invW[j]*vec2(0.5,-0.5)+0.5)*vec2(f.size);
-    z[j]    = p.z*invW[j];
-  }
+    vec4 p = u.vp * vec4(wp[j], 1.0);
+    c[j]   = vec4((p.xy*vec2(0.5,-0.5)+0.5*p.w)*vec2(f.size), p.z, p.w);
 #endif
-  float area = edge(xy[1]-xy[0],xy[2]-xy[0]);
-  if (abs(area) < 1e-12) return;
+  }
+}
+
 #ifdef PASS_SHADE
-  vec2 pixel = vec2(i%f.size.x,i/f.size.x)+0.5;
-  vec3 w     = bary(pixel,xy[0],xy[1],xy[2],area)*invW;
+vec3 seen(uint tri, vec2 pixel) {
+  uint first, instId;
+  vec3 wp[3];
+  vec4 c[3];
+  corners(tri, first, instId, wp, c);
+  vec3 w     = weigh(c,pixel);
   w         /= w.x+w.y+w.z;
-  vec3 at    = interpolateAttr(first,0u,w);
+  vec3 at    = wp[0]*w.x + wp[1]*w.y + wp[2]*w.z;
   vec3 view  = u.eye.xyz-at;
-  vec3 face  = cross(attr(first+1u,0u)-attr(first,0u),attr(first+2u,0u)-attr(first,0u));
-  vec3 n     = interpolateAttr(first,3u,w);
+  vec3 face  = cross(wp[1]-wp[0], wp[2]-wp[0]);
+  vec3 n     = worldNorm(first,instId)*w.x + worldNorm(first+1u,instId)*w.y + worldNorm(first+2u,instId)*w.z;
+  vec4 r2    = inst[instId * 4u + 2u];
+  vec3 own   = interpolateRaw(first,6u,w) * r2.xyz;
   float d    = length(view)*u.fog.w;
   vec3 f3    = 1.0-exp(-d*d*mix(vec3(1),vec3(0.78,1.0,1.5),u.rim.w)), far = air(-normalize(view));
   vec4 fog   = mist(u.eye.xyz,-normalize(view),length(view),u.sun.xyz);
   if (dot(n,n) < 1e-6) {  // without a normal the colour is light given off, on top of the air before it
-    rgba[i] = packUnorm4x8(vec4(pow(clamp(((interpolateAttr(first,6u,w)+far*f3)*fog.w+fog.rgb)*u.eye.w,0.0,1.0),vec3(1.0/2.2)),1.0));
-    return;
+    return pow(clamp(((own+far*f3)*fog.w+fog.rgb)*u.eye.w,0.0,1.0),vec3(1.0/2.2));
   }
   n          = normalize(n);
   if (dot(n,face)*dot(face,view) < 0.0) n = -n;
@@ -527,40 +620,79 @@ void main() {
   // whatever hides the sky. In shadow only what the sky gave is left of it.
   Map o       = u.open;
   float rows[16] = float[](o.x.x,o.x.y,o.x.z,o.x.w,o.y.x,o.y.y,o.y.z,o.y.w,o.z.x,o.z.y,o.z.z,o.z.w,o.info.x,o.info.y,o.info.z,o.info.w);
-  vec3 own    = interpolateAttr(first,6u,w);
-  vec4 mat    = vec4(interpolateAttr(first,10u,w),dot(vec3(v[indices[first]*14u+13u],v[indices[first+1u]*14u+13u],v[indices[first+2u]*14u+13u]),w));
+  vec4 mat    = vec4(interpolateRaw(first,10u,w),dot(vec3(v[first*14u+13u],v[(first+1u)*14u+13u],v[(first+2u)*14u+13u]),w));
   float sees  = skylit(at,n), cloud = cloudlit(at);
   float shade = dot(n,u.sun.xyz) > 0.0 ? sunlit(at,n) : 0.0;
   vec3 direct = u.sunc.rgb*(max(0.0,u.sun.y)*0.95*cloud), dim = u.sky.rgb*0.434;
   vec3 thrown = u.ground.rgb*(dim+direct*glow(rows,at,n))/max(dim+direct,vec3(1e-6))*min(0.5+0.5*own/vec3(0.27,0.24,0.20),vec3(1.0));
-  vec3 color  = surface_light(own,mat,n,normalize(view),u.sun.xyz,u.sunc.rgb*(0.95*shade*cloud),u.sky.rgb,thrown,sees,lamplight(at,n));
-  vec3 film   = vec3(v[indices[first]*14u+9u],v[indices[first+1u]*14u+9u],v[indices[first+2u]*14u+9u]);
-  vec4 wet    = shine(rows,at,n,normalize(view),length(view),dot(film,w),u.sun.xyz,u.sunc.rgb*(shade*cloud),u.ground.rgb*0.3+direct*0.06);
+  vec3 color  = surface_light(own,mat,n,normalize(view),u.sun.xyz,u.sunc.rgb*(0.95*shade*cloud),u.sky.rgb,thrown,sees,lamplight(rows,at,n));
+  vec3 film   = vec3(v[first*14u+9u],v[(first+1u)*14u+9u],v[(first+2u)*14u+9u]);
+  vec4 wet    = shine(rows,at,n,normalize(view),length(view),dot(film,w)+r2.w,u.sun.xyz,u.sunc.rgb*(shade*cloud),u.ground.rgb*0.3+direct*0.06);
   color       = (mix(color*wet.w+wet.rgb,far,f3)*fog.w+fog.rgb)*u.eye.w;
-  rgba[i]    = packUnorm4x8(vec4(pow(clamp(color,0.0,1.0),vec3(1.0/2.2)),1.0));
+  return pow(clamp(color,0.0,1.0),vec3(1.0/2.2));
+}
+#endif
+
+void main() {
+  uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u;
+#ifdef PASS_SHADE
+  // Each triangle seen in a pixel is shaded once, in the middle of its samples there.
+  if (i >= f.size.x*f.size.y) return;
+  vec4 sum = vec4(0);
+  for (int k = 0; k < kSamples; ++k) {
+    uint tri = hits[i*uint(kSamples)+uint(k)].y;
+    bool done = false;
+    vec2 at = vec2(0);
+    float n = 0.0;
+    for (int j = 0; j < kSamples; ++j) {
+      if (hits[i*uint(kSamples)+uint(j)].y != tri) continue;
+      if (j < k) done = true;
+      at += samples[j];
+      n  += 1.0;
+    }
+    if (done) continue;
+    sum += n*(tri == 0xffffffffu ? unpackUnorm4x8(f.clearColor) : vec4(seen(tri,vec2(i%f.size.x,i/f.size.x)+at/n),1.0));
+  }
+  rgba[i] = packUnorm4x8(sum/float(kSamples));
 #else
   // Resolve depth and equal-depth ties separately; no racing colour writes.
-  vec2 lo = min(xy[0],min(xy[1],xy[2]));
-  vec2 hi = max(xy[0],max(xy[1],xy[2]));
+  if (i >= f.triangles) return;
+  uint first, instId;
+  vec3 wp[3];
+  vec4 c[3];
+  corners(i, first, instId, wp, c);
+  // The box in the picture around what lies in front of the eye.
+  const float near = 1e-3;
+  vec2 lo = vec2(1e9), hi = vec2(-1e9);
+  for (int j = 0; j < 3; ++j) {
+    vec4 p = c[j], q = c[(j+1)%3];
+    if (p.w > near) lo = min(lo,p.xy/p.w), hi = max(hi,p.xy/p.w);
+    if ((p.w > near) != (q.w > near)) {
+      vec2 cut = mix(p.xy,q.xy,(near-p.w)/(q.w-p.w))/near;
+      lo = min(lo,cut), hi = max(hi,cut);
+    }
+  }
+  if (lo.x > hi.x) return;
   ivec2 a = ivec2(clamp(floor(lo),vec2(0),vec2(f.size)));
   ivec2 b = ivec2(clamp(ceil(hi),vec2(0),vec2(f.size)));
   for (int y = a.y; y < b.y; ++y)
-    for (int x = a.x; x < b.x; ++x) {
-      vec3 w = bary(vec2(x,y)+0.5,xy[0],xy[1],xy[2],area);
-      if (any(lessThan(w,vec3(0)))) continue;
-      precise float depth = dot(w,z);
-      uint k = uint(y)*f.size.x+uint(x);
+    for (int x = a.x; x < b.x; ++x)
+      for (int s = 0; s < kSamples; ++s) {
+        precise vec3 w = weigh(c,vec2(x,y)+samples[s]);
+        if (any(lessThan(w,vec3(0))) || w.x+w.y+w.z > 1.0/near) continue;
+        precise float depth = w.x*c[0].z+w.y*c[1].z+w.z*c[2].z;
+        uint k = (uint(y)*f.size.x+uint(x))*uint(kSamples)+uint(s);
 #ifdef PASS_MAP
-      atomicMin(depths[k],floatBitsToUint(clamp(depth,0.0,1.0)));
+        atomicMin(depths[k],floatBitsToUint(clamp(depth,0.0,1.0)));
 #else
-      if (depth < -1.0 || depth >= 2.0) continue;
-      uint key = floatBitsToUint(depth+1.0);
+        if (depth < -1.0 || depth >= 2.0) continue;
+        uint key = floatBitsToUint(depth+1.0);
 #ifdef PASS_DEPTH
-      atomicMin(hits[k].x,key);
+        atomicMin(hits[k].x,key);
 #else
-      if (hits[k].x == key) atomicMin(hits[k].y,tri);
+        if (hits[k].x == key) atomicMin(hits[k].y,i);
 #endif
 #endif
-    }
+      }
 #endif
 }

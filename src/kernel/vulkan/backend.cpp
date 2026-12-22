@@ -17,7 +17,8 @@ struct Shader {
 };
 #include "pipelines.inc"
 
-constexpr uint32_t slots = 10, maxDispatches = 1024;
+constexpr uint32_t slots = 14, maxDispatches = 1024;
+constexpr size_t samples = 4;  // to a pixel, as in raster.comp
 void check(VkResult result, const char* op) {
   if (result != VK_SUCCESS) throw Error(std::string(op) + ": VkResult " + std::to_string(result));
 }
@@ -41,7 +42,22 @@ struct Device {
   }
 
   void init() {
+    // Drivers on top of another interface, as on macOS, are only listed when
+    // asked for, and want it said that their limits are known.
+    const char *const listed = "VK_KHR_portability_enumeration", *const subset = "VK_KHR_portability_subset";
+    auto has = [](const std::vector<VkExtensionProperties>& all, const char* name) {
+      return std::any_of(all.begin(),all.end(),[&](const auto& e) { return !std::strcmp(e.extensionName,name); });
+    };
+    uint32_t known = 0;
+    vkEnumerateInstanceExtensionProperties(nullptr,&known,nullptr);
+    std::vector<VkExtensionProperties> extensions(known);
+    vkEnumerateInstanceExtensionProperties(nullptr,&known,extensions.data());
     VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    if (has(extensions,listed)) {
+      ci.flags                   = 0x1;  // VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
+      ci.enabledExtensionCount   = 1;
+      ci.ppEnabledExtensionNames = &listed;
+    }
     check(vkCreateInstance(&ci,nullptr,&instance),"create instance");
     uint32_t count = 0;
     check(vkEnumeratePhysicalDevices(instance,&count,nullptr),"enumerate devices");
@@ -66,6 +82,11 @@ struct Device {
       VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
       dc.queueCreateInfoCount = 1;
       dc.pQueueCreateInfos    = &q;
+      uint32_t own = 0;
+      vkEnumerateDeviceExtensionProperties(physical,nullptr,&own,nullptr);
+      extensions.resize(own);
+      vkEnumerateDeviceExtensionProperties(physical,nullptr,&own,extensions.data());
+      if (has(extensions,subset)) dc.enabledExtensionCount = 1, dc.ppEnabledExtensionNames = &subset;
       if (vkCreateDevice(physical,&dc,nullptr,&dev) != VK_SUCCESS) continue;
       vkGetPhysicalDeviceMemoryProperties(physical,&memory);
       vkGetDeviceQueue(dev,family,0,&queue);
@@ -308,25 +329,45 @@ std::string selftest() {
   } catch (const std::exception& e) { return e.what(); }
 }
 
-bool raster(Program& p, const char*, const char*, Buffer& vertices, Buffer& indices, uint32_t count,
-            Buffer& uniforms, int width, int height, const float clear[4], std::vector<uint8_t>& rgba,
-            std::string* error, const std::vector<Buffer*>& extra) {
+static std::pair<std::shared_ptr<Buffer>, uint32_t> pack_draws(const std::vector<Draw>& draws, uint32_t& draw_count) {
+  std::vector<uint32_t> packed;
+  uint32_t total = 0;
+  for (const Draw& dr : draws) {
+    uint32_t tc = dr.vertex_count / 3;
+    if (!tc || !dr.instance_count) continue;
+    packed.push_back(dr.first_vertex);
+    packed.push_back(tc);
+    packed.push_back(dr.first_instance);
+    packed.push_back(total);
+    total += tc * dr.instance_count;
+  }
+  draw_count = uint32_t(packed.size() / 4);
+  auto db = buffer(std::max<size_t>(packed.size() * 4, 64));
+  if (!packed.empty()) std::memcpy(db->data, packed.data(), packed.size() * 4);
+  return {db, total};
+}
+
+bool raster(Program& p, const char*, const char*, Buffer& vertices, Buffer& instances,
+            const std::vector<Draw>& draws, Buffer& uniforms, int width, int height, const float clear[4],
+            std::vector<uint8_t>& rgba, std::string* error, const std::vector<Buffer*>& extra) {
   try {
     size_t pixels = size_t(width)*height;
-    auto hits     = buffer(pixels*8);
+    auto hits     = buffer(pixels*samples*8);
     auto output   = buffer(pixels*4);
-    auto frame    = buffer(16);
+    auto frame    = buffer(32);
+    uint32_t draw_count = 0;
+    auto [drawb, total_tris] = pack_draws(draws, draw_count);
     std::memset(hits->data,0xff,hits->bytes);
     uint32_t color = 0;
     for (int i = 0; i < 4; ++i)
       color |= uint32_t(std::lround(clamp(clear[i],0,1)*255)) << (8*i);
-    uint32_t params[] = {uint32_t(width),uint32_t(height),count/3,color};
+    uint32_t params[] = {uint32_t(width),uint32_t(height),total_tris,color,draw_count,0,0,0};
     std::memcpy(frame->data,params,sizeof params);
-    std::vector<Buffer*> bindings{&vertices,&indices,&uniforms,hits.get(),output.get(),frame.get()};
+    std::vector<Buffer*> bindings{&vertices,&instances,drawb.get(),&uniforms,hits.get(),output.get(),frame.get()};
     bindings.insert(bindings.end(),extra.begin(),extra.end());
     Batch batch;
-    batch.dispatch(p,"depth",bindings,count/3);
-    batch.dispatch(p,"winner",bindings,count/3);
+    batch.dispatch(p,"depth",bindings,total_tris);
+    batch.dispatch(p,"winner",bindings,total_tris);
     batch.dispatch(p,"shade",bindings,pixels);
     batch.run();
     auto* data = static_cast<uint8_t*>(output->data);
@@ -338,16 +379,18 @@ bool raster(Program& p, const char*, const char*, Buffer& vertices, Buffer& indi
   }
 }
 
-bool depth_map(Program& p, const char*, Buffer& vertices, Buffer& indices, uint32_t count, Buffer& uniforms,
-               int size, Buffer& out, std::string* error) {
+bool depth_map(Program& p, const char*, Buffer& vertices, Buffer& instances,
+               const std::vector<Draw>& draws, Buffer& uniforms, int size, Buffer& out, std::string* error) {
   try {
-    auto frame = buffer(16);
-    uint32_t params[] = {uint32_t(size),uint32_t(size),count/3,0};
+    auto frame = buffer(32);
+    uint32_t draw_count = 0;
+    auto [drawb, total_tris] = pack_draws(draws, draw_count);
+    uint32_t params[] = {uint32_t(size),uint32_t(size),total_tris,0,draw_count,0,0,0};
     std::memcpy(frame->data,params,sizeof params);
     auto* depth = static_cast<float*>(out.data);
     std::fill(depth,depth+size_t(size)*size,1.f);
     Batch batch;
-    batch.dispatch(p,"map",{&vertices,&indices,&uniforms,&out,frame.get()},count/3);
+    batch.dispatch(p,"map",{&vertices,&instances,drawb.get(),&uniforms,&out,frame.get()},total_tris);
     batch.run();
     return true;
   } catch (const std::exception& e) {

@@ -24,6 +24,8 @@ namespace Tessera
         [DllImport(Lib)] public static extern IntPtr ts_call(IntPtr host, byte[] op, byte[] args);
         [DllImport(Lib)] public static extern int ts_tick(IntPtr host, double dt);
         [DllImport(Lib)] public static extern IntPtr ts_channel(IntPtr host, byte[] name, out int n, out int comps);
+        [StructLayout(LayoutKind.Sequential)] public struct Rows { public IntPtr Data; public int Count, Comps; public uint Version; }
+        [DllImport(Lib)] public static extern int ts_view(IntPtr host, byte[] name, byte[] part, out Rows rows);
         [DllImport(Lib)] public static extern void ts_free(IntPtr text);
 
         public static byte[] Utf8(string s) => System.Text.Encoding.UTF8.GetBytes((s ?? "") + "\0");
@@ -76,6 +78,34 @@ namespace Tessera
             var data = new float[size * size * comps];
             Marshal.Copy(p, data, 0, data.Length);
             return data;
+        }
+
+        /// <summary>Copies a list of a mesh laid out by the op "present", e.g. "water" and "positions",
+        /// or with part null a table such as "physics.poses". "indices" and "ids" come through ViewWhole.
+        /// Returns null when there is none, or when it still has the version given.</summary>
+        public float[] View(string name, string part, ref uint version, out int comps)
+        {
+            if (!Rows(name, part, ref version, out var rows, out comps)) return null;
+            var data = new float[rows.Count * rows.Comps];
+            if (data.Length > 0) Marshal.Copy(rows.Data, data, 0, data.Length);
+            return data;
+        }
+
+        public int[] ViewWhole(string name, string part, ref uint version)
+        {
+            if (!Rows(name, part, ref version, out var rows, out _)) return null;
+            var data = new int[rows.Count * rows.Comps];
+            if (data.Length > 0) Marshal.Copy(rows.Data, data, 0, data.Length);
+            return data;
+        }
+
+        bool Rows(string name, string part, ref uint version, out Native.Rows rows, out int comps)
+        {
+            bool there = Native.ts_view(handle, Native.Utf8(name), part == null ? null : Native.Utf8(part), out rows) != 0;
+            comps = rows.Comps;
+            if (!there || rows.Version == version) return false;
+            version = rows.Version;
+            return true;
         }
 
         public void Dispose()

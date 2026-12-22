@@ -14,8 +14,8 @@ void walls(Kit& kit, const Faces& faces, const Plan& plan, double bottom, double
   double mid = (bottom+top)*.5;
   std::vector<Solid> parts;
   parts.reserve(plan.open.size()+2);
-  parts.push_back(Solid::Cube({w,height,d},true).Translate({0,mid,0}));
-  parts.push_back(Solid::Cube({w-2*thickness,height+.1,d-2*thickness},true).Translate({0,mid,0}));
+  parts.push_back(Solid::Cube({w,height,d},true).Translate({faces.cx,mid,faces.cz}));
+  parts.push_back(Solid::Cube({w-2*thickness,height+.1,d-2*thickness},true).Translate({faces.cx,mid,faces.cz}));
   for (const auto& o : plan.open) {
     if (o.y >= top || o.y+o.h <= bottom) continue;
     double sill = o.y <= bottom ? bottom-.05 : o.y;
@@ -42,7 +42,7 @@ void walls(Kit& kit, const Faces& faces, const Plan& plan, double bottom, double
     kit.tri(point(tri[0]),point(tri[1]),point(tri[2]),color);
   }
 #else
-  kit.box(0,bottom,0,w,height,d,color,MeshBuilder::kNoTop|MeshBuilder::kNoBottom);  // closed by the foundation and the roof
+  kit.box(faces.cx,bottom,faces.cz,w,height,d,color,MeshBuilder::kNoTop|MeshBuilder::kNoBottom);  // closed by the foundation and the roof
 #endif
 }
 

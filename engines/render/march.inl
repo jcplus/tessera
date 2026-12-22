@@ -81,7 +81,7 @@ static inline float4 march(constant Air& a, device const uint* cells, device con
   if (end <= t || haze < .01f) return float4(0, 0, 0, 0);
   end = min(end, t + 30000);
   float mu = dot(ray, sun);
-  float first = .45f * mix(lobe(mu, .75f), lobe(mu, -.15f), .4f), second = .35f * mix(lobe(mu, .4f), lobe(mu, -.08f), .4f);
+  float first = min(.45f * mix(lobe(mu, .75f), lobe(mu, -.15f), .4f), 3.2f), second = .35f * mix(lobe(mu, .4f), lobe(mu, -.08f), .4f);
   // Steps grow with distance, as a pixel does.
   float least = clamp(a.form[0] / a.grid[1] * .5f, 10.f, 40.f), jitter = 52.9829189f * fract(dot(float2(px, py), float2(.06711056f, .00583715f)));
   jitter = fract(jitter);

@@ -14,6 +14,8 @@ jobs = {
     "smoke":  ("engines/render/smoke.comp", ["march_smoke"]),
     "spray":  ("engines/hydro/spray.comp", ["run_p2g", "run_grid", "run_g2p"]),
     "fire":   ("engines/fire/flow.comp", ["run_" + s for s in ("advect", "turning", "keeping", "burning", "leaving", "relax", "coarsen", "refine", "press")]),
+    "deep":   ("engines/hydro/deep.comp", ["run_" + s for s in ("lay", "bind", "hold", "tie", "owe", "ease", "gather", "settle", "hand_down", "tell")]),
+    "sand":   ("engines/sand/sand.comp", ["sand_flux", "sand_share", "sand_apply"]),
 }
 
 

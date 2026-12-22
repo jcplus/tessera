@@ -13,7 +13,7 @@ option(TESSERA_GPU "Build the GPU backend where the platform has one" ON)
 option(TESSERA_VULKAN "Use an installed Vulkan SDK and glslc instead of the default backend" OFF)
 if(EMSCRIPTEN)
   set(TESSERA_GPU OFF)
-  add_compile_options(-fexceptions)
+  add_compile_options(-fwasm-exceptions -msimd128)
 endif()
 include(cmake/Backends.cmake)
 
@@ -33,7 +33,7 @@ if(TESSERA_VULKAN)
   set(spirv "${CMAKE_CURRENT_BINARY_DIR}/pipelines.inc")
   add_custom_command(OUTPUT "${spirv}"
     COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spirv.py" "${TESSERA_GLSLC}" "${spirv}"
-    DEPENDS tools/embed_spirv.py src/kernel/vulkan/probe.comp engines/hydro/transport.comp engines/render/raster.comp engines/render/clouds.comp engines/fire/flow.comp engines/render/smoke.comp engines/hydro/spray.comp
+    DEPENDS tools/embed_spirv.py src/kernel/vulkan/probe.comp engines/hydro/transport.comp engines/render/raster.comp engines/render/clouds.comp engines/fire/flow.comp engines/render/smoke.comp engines/hydro/spray.comp engines/hydro/deep.comp engines/sand/sand.comp
     VERBATIM)
   list(APPEND KERNEL_SOURCES src/kernel/vulkan/backend.cpp "${spirv}")
 elseif(APPLE AND TESSERA_GPU)
@@ -50,7 +50,7 @@ target_include_directories(tessera_kernel PUBLIC include PRIVATE src/kernel)
 # Joint tables: data files compiled in as byte arrays, rewritten only when they change.
 set(joint_tables "${CMAKE_CURRENT_BINARY_DIR}/joint_tables.inc")
 set(joint_text "")
-foreach(table biped)
+foreach(table biped quadruped winged finned)
   set(table_file "${CMAKE_CURRENT_SOURCE_DIR}/src/body/joints/${table}.json")
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${table_file}")
   file(READ "${table_file}" table_hex HEX)
@@ -60,6 +60,24 @@ endforeach()
 file(WRITE "${joint_tables}.new" "${joint_text}")
 configure_file("${joint_tables}.new" "${joint_tables}" COPYONLY)
 target_include_directories(tessera_kernel PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+
+# Fauna species table: data file compiled in as a byte array.
+set(species_table "${CMAKE_CURRENT_BINARY_DIR}/species_table.inc")
+set(species_file "${CMAKE_CURRENT_SOURCE_DIR}/engines/fauna/species.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${species_file}")
+file(READ "${species_file}" species_hex HEX)
+string(REGEX REPLACE "(..)" "0x\\1," species_bytes "${species_hex}")
+file(WRITE "${species_table}.new" "static constexpr unsigned char kSpeciesJson[] = {${species_bytes}0};\n")
+configure_file("${species_table}.new" "${species_table}" COPYONLY)
+
+# People schedule table: data file compiled in as a byte array.
+set(people_table "${CMAKE_CURRENT_BINARY_DIR}/people_schedules.inc")
+set(people_file "${CMAKE_CURRENT_SOURCE_DIR}/engines/people/schedules.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${people_file}")
+file(READ "${people_file}" people_hex HEX)
+string(REGEX REPLACE "(..)" "0x\\1," people_bytes "${people_hex}")
+file(WRITE "${people_table}.new" "static constexpr unsigned char kPeopleSchedulesJson[] = {${people_bytes}0};\n")
+configure_file("${people_table}.new" "${people_table}" COPYONLY)
 
 if(TESSERA_VULKAN)
   target_link_libraries(tessera_kernel PRIVATE Vulkan::Vulkan)
@@ -78,10 +96,10 @@ function(tessera_link target)
   endif()
   target_link_libraries(${target} PRIVATE ${CMAKE_DL_LIBS} ${TESSERA_THREADS})
   # Object libraries are linked directly, so forward the matching static dependencies.
-  if(TESSERA_WITH_JOLT AND target MATCHES "^tessera(_physics|_cli|_web|_godot)?$")
+  if(TESSERA_WITH_JOLT AND target MATCHES "^tessera(_physics|_cli|_web|_godot|_query_test)?$")
     target_link_libraries(${target} PRIVATE Jolt)
   endif()
-  if(TESSERA_WITH_MANIFOLD AND target MATCHES "^tessera(_settlement|_cli|_web|_godot)?$")
+  if(TESSERA_WITH_MANIFOLD AND target MATCHES "^tessera(_settlement|_cli|_web|_godot|_query_test)?$")
     target_link_libraries(${target} PRIVATE manifold)
   endif()
 endfunction()
@@ -89,7 +107,7 @@ endfunction()
 foreach(engine ${TESSERA_ENGINES})
   file(GLOB engine_sources CONFIGURE_DEPENDS engines/${engine}/*.cpp)
   add_library(tessera_engine_${engine} OBJECT ${engine_sources})
-  target_include_directories(tessera_engine_${engine} PUBLIC include PRIVATE engines/${engine})
+  target_include_directories(tessera_engine_${engine} PUBLIC include PRIVATE engines/${engine} "${CMAKE_CURRENT_BINARY_DIR}")
   list(APPEND ENGINE_OBJECTS $<TARGET_OBJECTS:tessera_engine_${engine}>)
 endforeach()
 
@@ -111,11 +129,12 @@ if(EMSCRIPTEN)
   add_executable(tessera_web $<TARGET_OBJECTS:tessera_kernel> ${ENGINE_OBJECTS})
   tessera_link(tessera_web)
   set_target_properties(tessera_web PROPERTIES OUTPUT_NAME tessera SUFFIX ".mjs")
-  target_link_options(tessera_web PRIVATE --no-entry -fexceptions
+  target_link_options(tessera_web PRIVATE --no-entry -fwasm-exceptions
     -sMODULARIZE=1 -sEXPORT_ES6=1 -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=2097152
-    -sEXPORTED_FUNCTIONS=_ts_open,_ts_call,_ts_free,_ts_close,_ts_tick,_ts_version,_ts_channel,_malloc,_free
-    -sEXPORTED_RUNTIME_METHODS=ccall,UTF8ToString,getValue,setValue,stringToNewUTF8)
+    -sEXPORTED_FUNCTIONS=_ts_open,_ts_call,_ts_free,_ts_close,_ts_tick,_ts_version,_ts_channel,_ts_view,_malloc,_free
+    -sEXPORTED_RUNTIME_METHODS=ccall,UTF8ToString,getValue,setValue,stringToNewUTF8,HEAPF32,HEAPU32)
   configure_file(bindings/wasm/host.mjs host.mjs COPYONLY)
+  configure_file(bindings/wasm/three.mjs three.mjs COPYONLY)
   find_program(TESSERA_NODE node NO_CMAKE_FIND_ROOT_PATH)
   if(TESSERA_NODE)
     enable_testing()
@@ -161,6 +180,12 @@ add_executable(tessera_session_test tests/session.cpp)
 target_include_directories(tessera_session_test PRIVATE bindings)
 target_link_libraries(tessera_session_test PRIVATE tessera)
 add_test(NAME session COMMAND tessera_session_test)
+
+# Rays of world.raycast against trying every triangle and shape.
+add_executable(tessera_query_test tests/query.cpp $<TARGET_OBJECTS:tessera_kernel> ${ENGINE_OBJECTS})
+target_include_directories(tessera_query_test PRIVATE engines/world)
+tessera_link(tessera_query_test)
+add_test(NAME query COMMAND tessera_query_test)
 
 if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
   if(APPLE)

@@ -15,10 +15,12 @@
 // hydro.depth.
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <queue>
 
 #include "law.hpp"
 #include "tessera/kernel.hpp"
+#include "tessera/kernel/gpu.hpp"
 
 namespace tessera {
 namespace {
@@ -30,6 +32,157 @@ constexpr double kSkin = .05;      // metres of surface that arriving sand mixes
 constexpr double kDeepTable = 3;   // ground water this far down where there is no sea
 constexpr float kSome = 1e-4f;     // less sand than this is bare ground
 
+static const std::string kSandMetal = std::string(R"(
+#include <metal_stdlib>
+using namespace metal;
+struct SP { uint n, count; float dt, pace, wx, wz, rain, most; uint flags; };
+)") +
+#define SAND_LAWS(...) #__VA_ARGS__
+#include "sand.inl"
+#undef SAND_LAWS
+                                      R"(
+static inline float water_at(device const float* water, uint k, uint flags) { return (flags & 1u) ? water[k] : 0.0f; }
+static inline float2 cur_at(device const float2* cur, uint k, uint flags) { return (flags & 2u) ? cur[k] : float2(0.0f); }
+static inline float2 wind_at(device const float2* wind, uint k, constant SP& p) { return (p.flags & 4u) ? wind[k] : float2(p.wx, p.wz); }
+
+static inline float bload(device const float* deep, device const float* water, device const float2* cur, uint k, uint comp, constant SP& p) {
+  if ((p.flags & 2u) == 0u || deep[k] < 1e-4f) return 0.0f;
+  float2 c = cur_at(cur, k, p.flags);
+  float v = length(c);
+  if (v <= 0.0f) return 0.0f;
+  return min(s_bedload(v, water_at(water, k, p.flags)) * p.pace, p.most) * (comp == 0u ? c.x : c.y) / v;
+}
+static inline float wload(device const float* deep, device const float* wet, device const float* water, device const float2* wind, uint k, uint comp, constant SP& p) {
+  if (deep[k] < 1e-4f) return 0.0f;
+  float2 w = wind_at(wind, k, p);
+  float v = length(w);
+  if (v <= 0.0f) return 0.0f;
+  return min(s_windload(v, wet[k], water_at(water, k, p.flags)) * p.pace, p.most) * (comp == 0u ? w.x : w.y) / v;
+}
+static inline float2 hold_at(device const float* h, device const float* wet, device const float* pack, device const float* table, device const float* water, uint k, constant SP& p) {
+  uint n = p.n, x = k % n, z = k / n;
+  float foot = h[k];
+  uint z0 = z > 0u ? z - 1u : 0u, z1 = z + 1u < n ? z + 1u : n - 1u;
+  uint x0 = x > 0u ? x - 1u : 0u, x1 = x + 1u < n ? x + 1u : n - 1u;
+  for (uint j = z0; j <= z1; ++j)
+    for (uint i = x0; i <= x1; ++i) foot = min(foot, h[j * n + i]);
+  return s_strength(wet[k], pack[k], h[k] - foot, h[k] - table[k], water_at(water, k, p.flags));
+}
+static inline float through(device const float* h, device const float* deep, device const float* wet, device const float* pack,
+                            device const float* table, device const float* water, device const float2* cur, device const float2* wind,
+                            uint i, uint j, uint side, uint comp, bool inner, constant SP& p) {
+  float out_f = 0.0f;
+  float hi = h[i], hj = h[j];
+  float a = bload(deep, water, cur, i, comp, p), b = bload(deep, water, cur, j, comp, p);
+  if (a != 0.0f || b != 0.0f)
+    out_f += (max(a, 0.0f) + min(b, 0.0f)) * p.dt + clamp(0.3f * 0.5f * (fabs(a) + fabs(b)) * p.dt, 0.0f, 0.2f) * (hi - hj);
+  float wa = wload(deep, wet, water, wind, i, comp, p), wb = wload(deep, wet, water, wind, j, comp, p);
+  if (wa != 0.0f || wb != 0.0f)
+    out_f += (max(wa, 0.0f) + min(wb, 0.0f)) * p.dt;
+  float fall = hi - hj;
+  uint from = fall > 0.0f ? i : j, to = fall > 0.0f ? j : i;
+  if (fabs(fall) > 0.25f && deep[from] >= 1e-4f) {
+    float across = inner ? 0.25f * (h[i + side] + h[j + side] - h[i - side] - h[j - side]) : 0.0f;
+    float steep = sqrt(fall * fall + across * across);
+    float2 sr = hold_at(h, wet, pack, table, water, from, p);
+    float soft = s_ramp(0.03f, 0.14f, water_at(water, to, p.flags));
+    float crit = s_mix(sr.x, min(sr.x, 0.55f), soft);
+    float rate = s_mix(sr.y, min(sr.y, 0.012f), soft);
+    if (steep > crit + 2e-5f) out_f += fall * (1.0f - crit / steep) * rate;
+  }
+  return out_f;
+}
+kernel void sand_flux(device const float* h [[buffer(0)]], device const float* deep [[buffer(1)]],
+                      device const float* wet [[buffer(2)]], device const float* pack [[buffer(3)]],
+                      device const float* table [[buffer(4)]], device const float* water [[buffer(5)]],
+                      device const float2* cur [[buffer(6)]], device const float2* wind [[buffer(7)]],
+                      device float2* flux [[buffer(8)]], constant SP& p [[buffer(9)]],
+                      uint i [[thread_position_in_grid]]) {
+  if (i >= p.count) return;
+  uint n = p.n, x = i % n, z = i / n;
+  float2 out_f = float2(0.0f);
+  if (x + 1u < n) out_f.x = through(h, deep, wet, pack, table, water, cur, wind, i, i + 1u, n, 0u, z > 0u && z + 1u < n, p);
+  if (z + 1u < n) out_f.y = through(h, deep, wet, pack, table, water, cur, wind, i, i + n, 1u, 1u, x > 0u && x + 1u < n, p);
+  flux[i] = out_f;
+}
+kernel void sand_share(device const float* deep [[buffer(0)]], device const float2* flux [[buffer(1)]],
+                       device float* share [[buffer(2)]], constant SP& p [[buffer(3)]],
+                       uint i [[thread_position_in_grid]]) {
+  if (i >= p.count) return;
+  uint n = p.n, x = i % n, z = i / n;
+  float w = x > 0u ? flux[i - 1u].x : 0.0f;
+  float a = z > 0u ? flux[i - n].y : 0.0f;
+  float out_s = max(flux[i].x, 0.0f) + max(flux[i].y, 0.0f) + max(-w, 0.0f) + max(-a, 0.0f);
+  share[i] = out_s > deep[i] ? deep[i] / out_s : 1.0f;
+}
+kernel void sand_apply(device float* h [[buffer(0)]], device float* deep [[buffer(1)]],
+                       device float* wet [[buffer(2)]], device float* pack [[buffer(3)]],
+                       device float* table [[buffer(4)]], device float* water [[buffer(5)]],
+                       device const float* origin [[buffer(6)]], device const float* rest [[buffer(7)]],
+                       device const float2* cur [[buffer(8)]], device const float* falls [[buffer(9)]],
+                       device const float2* flux [[buffer(10)]], device const float* share [[buffer(11)]],
+                       device const float* start_wet [[buffer(12)]], constant SP& p [[buffer(13)]],
+                       uint i [[thread_position_in_grid]]) {
+  if (i >= p.count) return;
+  uint n = p.n, x = i % n, z = i / n;
+  float fx = flux[i].x * (flux[i].x > 0.0f ? share[i] : (x + 1u < n ? share[i + 1u] : 1.0f));
+  float fz = flux[i].y * (flux[i].y > 0.0f ? share[i] : (z + 1u < n ? share[i + n] : 1.0f));
+  float w = x > 0u ? flux[i - 1u].x * (flux[i - 1u].x > 0.0f ? share[i - 1u] : share[i]) : 0.0f;
+  float a = z > 0u ? flux[i - n].y * (flux[i - n].y > 0.0f ? share[i - n] : share[i]) : 0.0f;
+  float e = -fx, s = -fz, ch = w + a + e + s;
+  float arrived = 0.0f, carried = 0.0f;
+  if (w > 0.0f) { arrived += w; carried += w * start_wet[i - 1u]; }
+  if (a > 0.0f) { arrived += a; carried += a * start_wet[i - n]; }
+  if (e > 0.0f) { arrived += e; carried += e * start_wet[i + 1u]; }
+  if (s > 0.0f) { arrived += s; carried += s * start_wet[i + n]; }
+  if (ch != 0.0f) {
+    float before = h[i];
+    h[i] = before + ch;
+    deep[i] = max(0.0f, deep[i] + (h[i] - before));
+  }
+  if (deep[i] < 1e-4f) return;
+  float kSkin = 0.05f;
+  float mw = (start_wet[i] * kSkin + carried) / (kSkin + arrived);
+  float pk = pack[i];
+  if (arrived > 0.0f) pk = pk >= 0.0f ? max(pk, s_ramp(0.0f, 0.004f, arrived)) : min(pk + arrived / 0.05f, 0.0f);
+  float depth = (p.flags & 1u) ? water[i] : 0.0f;
+  float ground = h[i];
+  float tb = table[i];
+  tb += (rest[i] - tb) * (1.0f - exp(-p.dt / 80.0f));
+  float high = s_ramp(0.25f, 0.45f, origin[i] - rest[i]);
+  float passing = s_exchange(tb, ground, depth, mw);
+  float soaks = min(max(-passing, 0.0f), depth / p.dt);
+  float open = s_ramp(1.0f, 0.5f, depth);
+  if (tb < ground + depth)
+    tb = min(tb + (s_ramp(0.0008f, 0.004f, depth) * (0.022f + 0.2f * s_ramp(0.02f, 0.2f, depth)) * (1.0f - high) + soaks / 0.3f * high) * p.dt, ground + depth);
+  tb -= max(passing, 0.0f) * p.dt / 0.4f;
+  tb = min(tb, max(origin[i], ground + depth) + 0.004f);
+  table[i] = tb;
+  if ((p.flags & 1u) && open > 0.0f && (soaks > 0.0f || passing > 0.0f))
+    water[i] = max(0.0f, depth + (passing > 0.0f ? passing : -soaks) * open * p.dt);
+  float above = ground - tb, covered = s_ramp(0.0003f, 0.0015f, depth);
+  if (covered > 0.0f) {
+    mw = s_mix(mw, 1.0f, covered * (1.0f - exp(-p.dt * 9.0f)));
+    float spd = (p.flags & 2u) ? length(cur[i]) : 0.0f;
+    pk *= exp(-p.dt * covered * ((pk > 0.0f ? 0.25f : 0.0f) + 1.6f * min(spd, 3.0f) * (pk < 0.0f ? 1.0f : 0.0f)));
+  }
+  if (covered < 1.0f) {
+    float rmoist = max(s_surface_moisture(above), s_bared_moisture(above, origin[i] - tb, origin[i] - ground));
+    if (p.rain > 0.0f && (p.flags & 8u)) mw = min(max(mw, 0.85f), mw + p.rain * falls[i]);
+    if (mw > rmoist) {
+      float drains = mw > 0.74f ? (mw - 0.7f) / 3.0f * s_ramp(-0.02f, 0.08f, above) * p.dt : 0.0f;
+      float dries = 0.0042f * p.dt * (1.0f + 1.5f * max(pk, 0.0f)) * s_mix(1.0f, 0.3f, s_ramp(0.3f, 0.45f, above)) * (pk < -0.2f ? 0.33f : 1.0f);
+      mw = max(mw - (drains + dries) * (1.0f - covered), max(rmoist, pk < -0.2f ? min(mw, 0.2f) : 0.0f));
+    } else {
+      mw += (rmoist - mw) * (1.0f - exp(-p.dt * s_mix(1.4f, 0.015f, s_ramp(0.01f, 0.06f, ground - origin[i])))) * (1.0f - covered);
+    }
+    if (pk > 0.0f) pk = max(pk - p.dt / 1500.0f, 0.0f);
+  }
+  wet[i] = clamp(mw, 0.0f, 1.0f);
+  pack[i] = clamp(pk, -1.0f, 1.0f);
+}
+)";
+
 class Sand : public Engine {
  public:
   std::string name() const override { return "sand"; }
@@ -38,9 +191,18 @@ class Sand : public Engine {
     Json d = Json::object();
     d["name"] = "sand";
     d["version"] = kVersion;
-    d["summary"] = "Loose sand on the ground: slopes that slide to rest, damp sand that stands and dry sand that runs, beds that currents and surf carry along, ground water, digging and heaping. No sand is made or lost.";
-    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "hydro.depth", "hydro.current", "hydro.sea", "weather.state", "weather.rain", "planet.state"});
-    d["writes"] = Json::list(std::vector<std::string>{"sand.depth", "sand.moisture", "sand.packing", "sand.table", "sand.origin", "sand.flow", "terrain.height", "hydro.depth (seepage)"});
+    d["summary"] = "Loose sand on the ground: slopes that slide to rest, damp sand that stands and dry sand that runs, beds that currents, wind and surf carry along, ground water, digging and heaping. No sand is made or lost.";
+    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "hydro.depth", "hydro.current", "hydro.sea", "hydro.edges", "weather.state", "weather.rain", "weather.wind", "planet.state"});
+    declare(d, R"J({
+      "sand.depth":{"kind":"channel","for":"engines","holds":["loose sand over the rock, m; its surface is terrain.height"],"range":[0,null],
+        "when":"every operation, and each tick while sand moves"},
+      "sand.moisture":{"kind":"channel","for":"engines","holds":["share of the pores filled with water"],"range":[0,1],"when":"with sand.depth"},
+      "sand.packing":{"kind":"channel","for":"internal","holds":["-1 stirred up .. 0 as poured .. 1 stamped down"],"range":[-1,1],"when":"with sand.depth"},
+      "sand.table":{"kind":"channel","for":"internal","holds":["height of the ground water, m"],"when":"with sand.depth"},
+      "sand.origin":{"kind":"channel","for":"internal","holds":["height the ground had when the sand was laid, m, moved along with land that others raise or lower"],
+        "when":"with sand.depth"},
+      "sand.flow":{"kind":"object","for":"internal","holds":{"pace":"how fast the bed changes against the water"},
+        "when":"sand.flow"}})J", {"terrain.height", "hydro.depth (seepage)"});
     d["presents"] = false;
     Json& o = d["ops"];
     o["reset"] = op_spec("Turn all sand into solid ground; the surface stays.", Json());
@@ -147,6 +309,7 @@ class Sand : public Engine {
   double clock_ = 0;
   bool moving_ = false;
   uint32_t age_ = 0;
+  std::shared_ptr<gpu::Program> program_;
 
   struct Ground {
     int n;
@@ -392,9 +555,75 @@ class Sand : public Engine {
     if (rest_.size() != count || ++age_ % 100 == 0) settle_table(ctx);  // the sea comes and goes
     double pace = 1, rain = 0;
     if (auto it = ctx.records.find("sand.flow"); it != ctx.records.end() && it->second.is_object()) pace = it->second.num("pace", 1);
-    const Channel* falls = ctx.find("weather.rain");
-    if (auto it = ctx.records.find("weather.state"); falls && it != ctx.records.end() && it->second.is_object())
-      rain = it->second.num("time_scale", 60) / 3.6e6 * kStep / (kPores * kSkin);  // share of the pores of the skin for each mm/h
+    const Channel *falls = ctx.find("weather.rain"), *wind = ctx.find("weather.wind");
+    if (wind && wind->comps != 2) wind = nullptr;
+    double wx0 = 0, wz0 = 0;
+    if (auto it = ctx.records.find("weather.state"); it != ctx.records.end() && it->second.is_object()) {
+      if (falls) rain = it->second.num("time_scale", 60) / 3.6e6 * kStep / (kPores * kSkin);  // share of the pores of the skin for each mm/h
+      const Json& wv = it->second.get("wind");
+      if (wv.size() == 2) wx0 = wv[0].number(), wz0 = wv[1].number();
+    }
+    auto wind_at = [&](int k, double& vx, double& vz) {
+      if (wind) vx = wind->data[size_t(k) * 2], vz = wind->data[size_t(k) * 2 + 1];
+      else vx = wx0, vz = wz0;
+    };
+
+    // Full GPU transport path matching CPU physics (wet cohesion, packing, bedload, wind, groundwater seepage).
+    if (ctx.device == "gpu") {
+      try {
+        if (!program_) {
+          std::string err;
+          program_ = gpu::compile(kSandMetal.c_str(), &err, "sand");
+          if (!program_) throw Error(err);
+        }
+        const size_t bytes = count * 4;
+        auto hb = gpu::buffer(bytes), db = gpu::buffer(bytes), wb = gpu::buffer(bytes), swb = gpu::buffer(bytes);
+        auto pkb = gpu::buffer(bytes), tbb = gpu::buffer(bytes), orb = gpu::buffer(bytes), rsb = gpu::buffer(bytes);
+        auto wat = gpu::buffer(g.water ? bytes : 16), cur = gpu::buffer(g.current ? count * 8 : 16);
+        auto wnb = gpu::buffer(wind ? count * 8 : 16), fls = gpu::buffer(falls ? bytes : 16);
+        auto flb = gpu::buffer(count * 8), shb = gpu::buffer(bytes), par = gpu::buffer(40);
+        std::memcpy(hb->data, g.h.data(), bytes);
+        std::memcpy(db->data, g.deep.data(), bytes);
+        std::memcpy(wb->data, g.wet.data(), bytes);
+        std::memcpy(swb->data, g.wet.data(), bytes);
+        std::memcpy(pkb->data, g.pack.data(), bytes);
+        std::memcpy(tbb->data, g.table.data(), bytes);
+        std::memcpy(orb->data, g.origin.data(), bytes);
+        std::memcpy(rsb->data, rest_.data(), bytes);
+        if (g.water) std::memcpy(wat->data, g.water->data.data(), bytes);
+        else std::memset(wat->data, 0, 16);
+        if (g.current) std::memcpy(cur->data, g.current->data.data(), count * 8);
+        else std::memset(cur->data, 0, 16);
+        if (wind) std::memcpy(wnb->data, wind->data.data(), count * 8);
+        else std::memset(wnb->data, 0, 16);
+        if (falls) std::memcpy(fls->data, falls->data.data(), bytes);
+        else std::memset(fls->data, 0, 16);
+        const uint32_t flags = (g.water ? 1u : 0u) | (g.current ? 2u : 0u) | (wind ? 4u : 0u) | (falls ? 8u : 0u);
+        struct SP { uint32_t n, count; float dt, pace, wx, wz, rain, most; uint32_t flags; } sp{
+            uint32_t(n), uint32_t(count), float(kStep), float(pace), float(wx0), float(wz0), float(rain), float(.02 / kStep), flags};
+        std::memcpy(par->data, &sp, sizeof sp);
+        gpu::Batch batch;
+        batch.dispatch(*program_, "sand_flux", {hb.get(), db.get(), wb.get(), pkb.get(), tbb.get(), wat.get(), cur.get(), wnb.get(), flb.get(), par.get()}, count);
+        batch.dispatch(*program_, "sand_share", {db.get(), flb.get(), shb.get(), par.get()}, count);
+        batch.dispatch(*program_, "sand_apply", {hb.get(), db.get(), wb.get(), pkb.get(), tbb.get(), wat.get(), orb.get(), rsb.get(), cur.get(), fls.get(), flb.get(), shb.get(), swb.get(), par.get()}, count);
+        batch.run();
+        const float* nh = static_cast<const float*>(hb->data);
+        const float* nd = static_cast<const float*>(db->data);
+        const float* nw = static_cast<const float*>(wb->data);
+        const float* npk = static_cast<const float*>(pkb->data);
+        const float* ntb = static_cast<const float*>(tbb->data);
+        double moved = 0;
+        for (size_t k = 0; k < count; ++k) {
+          moved = std::max(moved, std::fabs(double(nh[k] - g.h[k])));
+          g.h[k] = nh[k], g.deep[k] = nd[k], g.wet[k] = nw[k], g.pack[k] = npk[k], g.table[k] = ntb[k], seen_[k] = nh[k];
+        }
+        if (g.water) std::memcpy(g.water->data.data(), wat->data, bytes);
+        return moved;
+      } catch (const std::exception& e) {
+        if (ctx.gpu_required) throw Error(std::string("sand gpu failed: ") + e.what());
+        ctx.notes.push_back(std::string("sand gpu path failed, using cpu: ") + e.what());
+      }
+    }
 
     // Water at work wakes a tile that rests.
     auto cells = [&](int t, auto f) {
@@ -411,7 +640,10 @@ class Sand : public Engine {
         cells(t, [&](int k, int, int) {
           if (g.deep[k] < kSome) return true;
           const double d = g.depth(k);
-          if ((d > .0006 && (g.wet[k] < .99f || bedload(speed(k), d) > 1e-8)) || (rain > 0 && falls->data[k] > 0 && g.wet[k] < .85f)) awake_[t] = 1;
+          double vx = 0, vz = 0;
+          wind_at(k, vx, vz);
+          const bool windy = windload(std::hypot(vx, vz), g.wet[k], d) > 1e-8;
+          if ((d > .0006 && (g.wet[k] < .99f || bedload(speed(k), d) > 1e-8)) || (rain > 0 && falls->data[k] > 0 && g.wet[k] < .85f) || windy) awake_[t] = 1;
           return !awake_[t];
         });
       if (!awake_[t]) continue;
@@ -436,6 +668,16 @@ class Sand : public Engine {
       };
       const double a = load(i), b = load(j);
       if (a || b) out += (std::max(a, 0.0) + std::min(b, 0.0)) * kStep + clamp(.3 * .5 * (std::fabs(a) + std::fabs(b)) * kStep, 0, .2) * (hi - hj);
+      // By wind: dry or lightly damp sand saltates downwind once above threshold.
+      auto wload = [&](int k) {
+        if (g.deep[k] < kSome) return 0.0;
+        double vx = 0, vz = 0;
+        wind_at(k, vx, vz);
+        const double v = std::hypot(vx, vz);
+        return v > 0 ? std::min(windload(v, g.wet[k], g.depth(k)) * pace, most) * (comp == 0 ? vx : vz) / v : 0.0;
+      };
+      const double wa = wload(i), wb = wload(j);
+      if (wa || wb) out += (std::max(wa, 0.0) + std::min(wb, 0.0)) * kStep;
       // By its own weight, where it stands steeper than it can.
       const double fall = hi - hj;
       const int from = fall > 0 ? i : j, to = fall > 0 ? j : i;

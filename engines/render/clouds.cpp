@@ -306,7 +306,7 @@ void Clouds::prepare(const Context& ctx, const float sun[3], const float sun_col
   if (lit != lit_) light(), lit_ = lit;
 }
 
-size_t Clouds::over(const View& v, const std::vector<float>& rgba, std::vector<float>& behind, bool use_gpu) const {
+size_t Clouds::over(const View& v, const std::vector<float>& rgba, std::vector<float>& behind, bool use_gpu, bool reuse) const {
   const int w = (v.w + v.scale - 1) / v.scale, h = (v.h + v.scale - 1) / v.scale;
   Air air = air_;
   for (int i = 0; i < 3; ++i) {
@@ -330,43 +330,110 @@ size_t Clouds::over(const View& v, const std::vector<float>& rgba, std::vector<f
       for (int k = 0; k < 4; ++k) wanted[size_t(sy[k >> 1]) * w + size_t(sx[k & 1])] = 1;
     }
   }
+
+  // When reusing consecutive frames, reproject the previous cloud layer and
+  // march a 2x2 checkerboard quarter of rays fresh each frame (plus disoccluded pixels).
+  std::vector<float> seen(size_t(w) * h * 4, 0);
+  std::vector<uint8_t> reused(size_t(w) * h, 0);
+  const bool can_reuse = reuse && prev_w_ == w && prev_h_ == h && prev_lit_ == lit_ && prev_gpu_ == use_gpu &&
+                         prev_seen_.size() == seen.size() && std::fabs(air.tile[3] - prev_air_.tile[3]) < 1.f;
+  if (can_reuse) {
+    frame_ = (frame_ + 1) & 3u;
+    double c0[3] = {prev_air_.side[0], prev_air_.side[1], prev_air_.side[2]};
+    double c1[3] = {prev_air_.rise[0], prev_air_.rise[1], prev_air_.rise[2]};
+    double c2[3] = {prev_air_.look[0], prev_air_.look[1], prev_air_.look[2]};
+    double m[9] = {c0[0], c1[0], c2[0], c0[1], c1[1], c2[1], c0[2], c1[2], c2[2]};
+    double det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]);
+    if (std::fabs(det) > 1e-9) {
+      double inv[9] = {
+          (m[4] * m[8] - m[5] * m[7]) / det, (m[2] * m[7] - m[1] * m[8]) / det, (m[1] * m[5] - m[2] * m[4]) / det,
+          (m[5] * m[6] - m[3] * m[8]) / det, (m[0] * m[8] - m[2] * m[6]) / det, (m[2] * m[3] - m[0] * m[5]) / det,
+          (m[3] * m[7] - m[4] * m[6]) / det, (m[1] * m[6] - m[0] * m[7]) / det, (m[0] * m[4] - m[1] * m[3]) / det,
+      };
+      const double y_mid = double(air.tile[3]) + .35 * double(air.form[0]);
+      const double drift_x = double(air.tile[0]) - double(prev_air_.tile[0]);
+      const double drift_z = double(air.tile[1]) - double(prev_air_.tile[1]);
+      for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+          size_t idx = size_t(y) * w + x;
+          if (!wanted[idx] || ((x & 1) + 2 * (y & 1)) == int(frame_)) continue;
+          double u = (x + .5) / w * 2 - 1, vv = 1 - (y + .5) / h * 2;
+          double dx = air.look[0] + u * air.side[0] + vv * air.rise[0];
+          double dy = air.look[1] + u * air.side[1] + vv * air.rise[1];
+          double dz = air.look[2] + u * air.side[2] + vv * air.rise[2];
+          double dl = std::sqrt(dx * dx + dy * dy + dz * dz);
+          if (dl < 1e-9) continue;
+          dx /= dl, dy /= dl, dz /= dl;
+          double t = dy > .015 ? (y_mid - air.eye[1]) / dy : 20000.0;
+          if (t <= 0) t = 20000.0;
+          double qx = air.eye[0] + dx * t - drift_x - prev_air_.eye[0];
+          double qy = air.eye[1] + dy * t - prev_air_.eye[1];
+          double qz = air.eye[2] + dz * t - drift_z - prev_air_.eye[2];
+          double ax = inv[0] * qx + inv[1] * qy + inv[2] * qz;
+          double ay = inv[3] * qx + inv[4] * qy + inv[5] * qz;
+          double az = inv[6] * qx + inv[7] * qy + inv[8] * qz;
+          if (az <= 1e-4) continue;
+          double px = (ax / az * .5 + .5) * w - .5, py = (.5 - ay / az * .5) * h - .5;
+          int x0 = int(std::floor(px)), y0 = int(std::floor(py));
+          if (x0 < 0 || y0 < 0 || x0 + 1 >= w || y0 + 1 >= h) continue;
+          size_t k00 = size_t(y0) * w + x0, k10 = k00 + 1, k01 = k00 + w, k11 = k01 + 1;
+          if (!prev_valid_[k00] || !prev_valid_[k10] || !prev_valid_[k01] || !prev_valid_[k11]) continue;
+          double fx = px - x0, fy = py - y0;
+          for (int c = 0; c < 4; ++c) {
+            double a0 = prev_seen_[k00 * 4 + c] * (1 - fx) + prev_seen_[k10 * 4 + c] * fx;
+            double a1 = prev_seen_[k01 * 4 + c] * (1 - fx) + prev_seen_[k11 * 4 + c] * fx;
+            seen[idx * 4 + c] = float(a0 * (1 - fy) + a1 * fy);
+          }
+          reused[idx] = 1;
+        }
+    }
+  }
+
   // In blocks, so that rays worked on together look at the same cloud.
   std::vector<uint32_t> pixels;
   for (int by = 0; by < h; by += 16)
     for (int bx = 0; bx < w; bx += 16)
       for (int y = by; y < std::min(h, by + 16); ++y)
         for (int x = bx; x < std::min(w, bx + 16); ++x)
-          if (wanted[size_t(y) * w + x]) pixels.push_back(uint32_t(y * w + x));
-  if (pixels.empty()) return 0;
+          if (wanted[size_t(y) * w + x] && !reused[size_t(y) * w + x]) pixels.push_back(uint32_t(y * w + x));
 
   const auto& noise = lump_noise();
-  std::vector<float> seen(size_t(w) * h * 4, 0);
-  if (use_gpu) {
-    std::string err;
-    static std::shared_ptr<gpu::Program> program;
-    if (!program) program = gpu::compile(metal(), &err, "clouds");
-    if (!program) throw Error(err);
-    auto sent = [](const void* data, size_t bytes) {
-      auto b = gpu::buffer(bytes);
-      std::memcpy(b->data, data, bytes);
-      return b;
-    };
-    static const auto lumps = sent(noise.data(), noise.size() * 4);
-    if (!sent_) sent_ = sent(cells_.data(), cells_.size() * 4);
-    auto params = sent(&air, sizeof air);
-    auto list = sent(pixels.data(), pixels.size() * 4), out = gpu::buffer(pixels.size() * 16);
-    gpu::Batch batch;
-    batch.dispatch(*program, "march_clouds", {params.get(), sent_.get(), lumps.get(), list.get(), out.get()}, pixels.size());
-    batch.run();
-    const float* r = static_cast<const float*>(out->data);
-    for (size_t i = 0; i < pixels.size(); ++i) std::copy(r + i * 4, r + i * 4 + 4, &seen[size_t(pixels[i]) * 4]);
-  } else {
-    for (uint32_t p : pixels) {
-      const auto c = laws::march(air, cells_.data(), noise.data(), p);
-      float* to = &seen[size_t(p) * 4];
-      to[0] = c.x, to[1] = c.y, to[2] = c.z, to[3] = c.w;
+  if (!pixels.empty()) {
+    if (use_gpu) {
+      std::string err;
+      static std::shared_ptr<gpu::Program> program;
+      if (!program) program = gpu::compile(metal(), &err, "clouds");
+      if (!program) throw Error(err);
+      auto sent = [](const void* data, size_t bytes) {
+        auto b = gpu::buffer(bytes);
+        std::memcpy(b->data, data, bytes);
+        return b;
+      };
+      static const auto lumps = sent(noise.data(), noise.size() * 4);
+      if (!sent_) sent_ = sent(cells_.data(), cells_.size() * 4);
+      auto params = sent(&air, sizeof air);
+      auto list = sent(pixels.data(), pixels.size() * 4), out = gpu::buffer(pixels.size() * 16);
+      gpu::Batch batch;
+      batch.dispatch(*program, "march_clouds", {params.get(), sent_.get(), lumps.get(), list.get(), out.get()}, pixels.size());
+      batch.run();
+      const float* r = static_cast<const float*>(out->data);
+      for (size_t i = 0; i < pixels.size(); ++i) std::copy(r + i * 4, r + i * 4 + 4, &seen[size_t(pixels[i]) * 4]);
+    } else {
+      for (uint32_t p : pixels) {
+        const auto c = laws::march(air, cells_.data(), noise.data(), p);
+        float* to = &seen[size_t(p) * 4];
+        to[0] = c.x, to[1] = c.y, to[2] = c.z, to[3] = c.w;
+      }
     }
   }
+  if (reuse) {
+    prev_seen_ = seen;
+    prev_valid_ = wanted;
+    prev_air_ = air;
+    prev_lit_ = lit_;
+    prev_w_ = w, prev_h_ = h, prev_gpu_ = use_gpu;
+  }
+  if (pixels.empty() && !can_reuse) return 0;
   for (int y = 0; y < v.h; ++y) {
     const auto sy = spot(y, h);
     for (int x = 0; x < v.w; ++x) {

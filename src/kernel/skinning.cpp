@@ -34,6 +34,25 @@ void multiply(const float* a, const float* b, float* out) {
       out[c * 4 + r] = s;
     }
 }
+void rebuild_world(const Skin& skin, Pose& p) {
+  const size_t n = skin.joints.size();
+  p.world.assign(n * 16, 0.f);
+  for (size_t j = 0; j < n; ++j) {
+    const Joint& jt = skin.joints[j];
+    float off[3] = {jt.offset[0], jt.offset[1], jt.offset[2]};
+    if (j == 0)
+      for (int k = 0; k < 3; ++k) off[k] += p.root[k];
+    float local[16];
+    compose(&p.local[j * 4], off, local);
+    if (jt.parent < 0) std::copy(local, local + 16, &p.world[j * 16]);
+    else multiply(&p.world[size_t(jt.parent) * 16], local, &p.world[j * 16]);
+  }
+}
+
+void set_pitch_q(float angle, float* q) {
+  const float h = angle * .5f;
+  q[0] = std::sin(h), q[1] = 0.f, q[2] = 0.f, q[3] = std::cos(h);
+}
 }  // namespace
 
 Pose pose_of(const Skin& skin, int clip, double time) {
@@ -54,18 +73,65 @@ Pose pose_of(const Skin& skin, int clip, double time) {
         for (int k = 0; k < 3; ++k) p.root[k] = c.root[size_t(f0) * 3 + k] * (1 - t) + c.root[size_t(f1) * 3 + k] * t;
     }
   }
-  p.world.assign(n * 16, 0.f);
-  for (size_t j = 0; j < n; ++j) {
-    const Joint& jt = skin.joints[j];
-    float off[3] = {jt.offset[0], jt.offset[1], jt.offset[2]};
-    if (j == 0)
-      for (int k = 0; k < 3; ++k) off[k] += p.root[k];
-    float local[16];
-    compose(&p.local[j * 4], off, local);
-    if (jt.parent < 0) std::copy(local, local + 16, &p.world[j * 16]);
-    else multiply(&p.world[size_t(jt.parent) * 16], local, &p.world[j * 16]);
-  }
+  rebuild_world(skin, p);
   return p;
+}
+
+void solve_foot_ik(const Skin& skin, Pose& pose, float foot_l, float foot_r) {
+  if (std::fabs(foot_l) < 1e-4f && std::fabs(foot_r) < 1e-4f) return;
+  const size_t n = skin.joints.size();
+  if (pose.world.size() != n * 16 || pose.local.size() != n * 4) return;
+  auto find_joint = [&](const char* name) -> int {
+    for (size_t i = 0; i < n; ++i)
+      if (skin.joints[i].name == name) return int(i);
+    return -1;
+  };
+  const int tl = find_joint("thigh_l"), sl = find_joint("shin_l"), fl = find_joint("foot_l");
+  const int tr = find_joint("thigh_r"), sr = find_joint("shin_r"), fr = find_joint("foot_r");
+  if (tl < 0 || sl < 0 || fl < 0 || tr < 0 || sr < 0 || fr < 0) return;
+
+  // Bind-pose ankle height in model space.
+  std::vector<float> bind_y(n, 0.f);
+  for (size_t j = 0; j < n; ++j)
+    bind_y[j] = skin.joints[j].offset[1] + (skin.joints[j].parent >= 0 ? bind_y[size_t(skin.joints[j].parent)] : 0.f);
+
+  // Drop the pelvis to keep the lower foot within full reach, plus a small knee-softening margin on slopes.
+  const float low = std::min(foot_l, foot_r);
+  const float diff = std::fabs(foot_l - foot_r);
+  const float drop = std::min(0.f, low) - std::min(.04f, diff * .08f);
+  pose.root[1] += drop;
+  rebuild_world(skin, pose);
+
+  auto solve_leg = [&](int jh, int jk, int ja, float foot_off) {
+    const float* o1 = skin.joints[size_t(jk)].offset;
+    const float* o2 = skin.joints[size_t(ja)].offset;
+    const float L1 = std::sqrt(o1[0] * o1[0] + o1[1] * o1[1] + o1[2] * o1[2]);
+    const float L2 = std::sqrt(o2[0] * o2[0] + o2[1] * o2[1] + o2[2] * o2[2]);
+    if (L1 < 1e-4f || L2 < 1e-4f) return;
+    const float hy = pose.world[size_t(jh) * 16 + 13], hz = pose.world[size_t(jh) * 16 + 14];
+    const float ay = pose.world[size_t(ja) * 16 + 13], az = pose.world[size_t(ja) * 16 + 14];
+    const float anim_lift = std::max(0.f, (ay - drop) - bind_y[size_t(ja)]);
+    const float target_y = bind_y[size_t(ja)] + foot_off + anim_lift;
+    const float dy = target_y - hy, dz = az - hz;
+    float D = std::sqrt(dy * dy + dz * dz);
+    const float d_min = std::fabs(L1 - L2) + .02f, d_max = (L1 + L2) * .995f;
+    D = std::max(d_min, std::min(d_max, D));
+    const float alpha = std::atan2(dz, -dy);
+    const float cos_b = std::max(-1.f, std::min(1.f, (L1 * L1 + D * D - L2 * L2) / (2.f * L1 * D)));
+    const float cos_g = std::max(-1.f, std::min(1.f, (L1 * L1 + L2 * L2 - D * D) / (2.f * L1 * L2)));
+    const float beta = std::acos(cos_b);
+    const float knee_bend = 3.14159265f - std::acos(cos_g);
+    const float thigh_pitch = -(alpha + beta);
+    const float shin_pitch = knee_bend;
+    const float foot_pitch = -(thigh_pitch + shin_pitch);
+    set_pitch_q(thigh_pitch, &pose.local[size_t(jh) * 4]);
+    set_pitch_q(shin_pitch, &pose.local[size_t(jk) * 4]);
+    set_pitch_q(foot_pitch, &pose.local[size_t(ja) * 4]);
+  };
+
+  solve_leg(tl, sl, fl, foot_l);
+  solve_leg(tr, sr, fr, foot_r);
+  rebuild_world(skin, pose);
 }
 
 void posed(const Mesh& m, const Pose& pose, std::vector<float>& positions, std::vector<float>& normals) {

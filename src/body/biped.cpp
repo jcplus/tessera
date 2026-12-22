@@ -95,7 +95,7 @@ Rig biped_rig(const Design& d) {
 
 std::vector<ClipSpec> biped_clips(const Design& d, const Rig&) {
   double t = std::sqrt(d.get("height") / 1.75) * (1 + .25 * d.get("stoop"));
-  return {{"idle", 4}, {"walk", 1.05 * t}, {"run", .68 * t}, {"work", 1.6}, {"wave", 1.2}, {"sit", 4}};
+  return {{"idle", 4}, {"walk", 1.05 * t}, {"run", .68 * t}, {"work", 1.6}, {"wave", 1.2}, {"sit", 4}, {"lie", 4}};
 }
 
 Frame biped_motion(const Design& d, const Rig& r, const std::string& clip, double p) {
@@ -152,6 +152,17 @@ Frame biped_motion(const Design& d, const Rig& r, const std::string& clip, doubl
     set("chest", pitch(breath));
     double hip = r.bones[0].head.y, knee = r.bones[size_t(r.find("shin_l"))].head.y;
     f.root = {0, -(hip - knee) * .98, -.04 * s};
+  } else if (clip == "lie") {  // on the back, arms and legs a little apart
+    set("pelvis", pitch(-kTau / 4));
+    set("chest", pitch(.02 * std::sin(ph)));
+    for (double side : {1.0, -1.0}) {
+      const char* t = side > 0 ? "_l" : "_r";
+      set((std::string("upperarm") + t).c_str(), roll(side * .12));
+      set((std::string("forearm") + t).c_str(), pitch(-.25));
+      set((std::string("thigh") + t).c_str(), roll(side * .1));
+      set((std::string("foot") + t).c_str(), pitch(.5));
+    }
+    f.root = {0, -(r.bones[0].head.y - .13 * s), 0};
   } else {  // idle: breathing, weight shift, a look around
     double breath = std::sin(ph * 4);
     set("chest", pitch(.02 * breath));

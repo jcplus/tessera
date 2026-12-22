@@ -39,8 +39,17 @@ class Terrain : public Engine {
     d["name"] = "terrain";
     d["version"] = kVersion;
     d["summary"] = "Height field and surface cover: brushes, regions, routes, generation and import.";
-    d["reads"] = Json::list(std::vector<std::string>{"weather.snow (display only)", "weather.wet (display only)", "settlement.edge (display only)", "settlement.spill (display only)", "sand.depth (display only)", "sand.moisture (display only)", "stone.face (display only)"});
-    d["writes"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "terrain.drainage", "terrain.inflow"});
+    d["reads"] = Json::list(std::vector<std::string>{"weather.snow (display only)", "weather.wet (display only)", "settlement.edge (display only)", "settlement.spill (display only)", "sand.depth (display only)", "sand.moisture (display only)", "stone.face (display only)", "hydro.depth (paint and display only)", "hydro.wetness (paint only)", "planet.state (paint only)"});
+    declare(d, R"J({
+      "terrain.height":{"kind":"channel","for":"engines","holds":["height of the ground, m"],"when":"every operation that shapes the land, at once"},
+      "terrain.cover":{"kind":"channel","for":"engines","holds":["red","green","blue","strength of the coat over the base ground"],"range":[0,1],
+        "when":"painting, paths and terrain.paint"},
+      "terrain.drainage":{"kind":"channel","for":"engines","holds":["land that drains through the cell, m2, with what lies beyond the map"],"range":[0,null],
+        "when":"terrain.drainage; removed when the land is made anew"},
+      "terrain.inflow":{"kind":"channel","for":"engines","holds":["land beyond the map that drains in here, m2; 0 away from the border"],"range":[0,null],
+        "when":"terrain.generate"},
+      "terrain.region":{"kind":"channel","for":"host","holds":["number of the watershed, 1 for the largest"],"range":[1,null],"when":"terrain.drainage"},
+      "terrain.sediment":{"kind":"channel","for":"internal","holds":["earth laid down less earth worn off, not below 0, m"],"range":[0,null],"when":"terrain.erode"}})J");
     d["presents"] = true;
     Json& o = d["ops"];
     o["reset"] = op_spec("Flat terrain.", Json::parse(R"({"size":"samples per side, 17..8193","height":"metres, default 0","min":"lowest height, default -28","max":"highest height, default 28"})"));
@@ -55,7 +64,7 @@ class Terrain : public Engine {
                          Json::parse(R"({"snowline":"altitude in metres; default from planet.state latitude","shore":"sand band height above water, default 1.2","rock_slope":"rise per metre for rock, default 0.9","keep":"keep existing cover where it is stronger, default false"})"));
     o["set"] = op_spec("Replace heights from data or a file.", Json::parse(R"({"heights":"size*size numbers","path":"or a .r16 / .f32 file","min":"r16 low","max":"r16 high"})"));
     o["sample"] = op_spec("Heights at points.", Json::parse(R"({"points":"[[x,z],...]"})"));
-    o["drainage"] = op_spec("Where water runs on the land as it stands: writes the area drained by every cell, with that of rivers from beyond the map (terrain.inflow), to terrain.drainage and reports hollows, the share of land draining into them, and how fast rivers flatten downstream (concavity, about 0.45 in nature).", Json());
+    o["drainage"] = op_spec("Where water runs on the land as it stands: writes the area drained by every cell, with that of rivers from beyond the map (terrain.inflow), to terrain.drainage and watershed IDs (1 = largest) to terrain.region, and reports hollows, the share of land draining into them, and how fast rivers flatten downstream (concavity, about 0.45 in nature).", Json());
     o["stats"] = op_spec("Size, height range and covered cells.", Json());
     return d;
   }
@@ -113,7 +122,11 @@ class Terrain : public Engine {
     }
     if (op == "erode") return done(ctx, erode(ctx, a));
     if (op == "paint") return paint(ctx, a);
-    if (op == "set") return done(ctx, set(ctx, a));
+    if (op == "set") {
+      const int cells = set(ctx, a);
+      forget_flow(ctx);
+      return done(ctx, cells);
+    }
     if (op == "sample") {
       Json out = Json::array();
       for (const auto& p : read_path(a.get("points"))) out.push(ctx.height(p.x, p.z));
@@ -131,6 +144,7 @@ class Terrain : public Engine {
     if (!hc) return;
     const auto& h = hc->data;
     Mesh m = ground_mesh(ctx);
+    m.material = {.92f, 0, .1f, .15f};
     lay_blocks(m, h, ctx.find("settlement.edge"), ctx.find("hydro.depth"), face_relief(ctx));
     scene.add(std::move(m));
   }
@@ -258,12 +272,17 @@ class Terrain : public Engine {
     lo_ = a.num("min", lo_), hi_ = a.num("max", hi_);
     if (lo_ >= hi_) throw Error("min must be below max");
     ctx.ensure_size();
-    ctx.channels.erase("terrain.inflow"), ctx.channels.erase("terrain.drainage");
+    ctx.channels.erase("terrain.inflow"), ctx.channels.erase("terrain.drainage"), ctx.channels.erase("terrain.region"), ctx.channels.erase("terrain.sediment");
     auto& h = ctx.channel("terrain.height");
     std::fill(h.data.begin(), h.data.end(), float(clamp(a.num("height", 0), lo_, hi_)));
     auto& c = ctx.channel("terrain.cover", 4);
     std::fill(c.data.begin(), c.data.end(), 0.f);
     return done(ctx, ctx.n * ctx.n);
+  }
+  // What water did to the land before says nothing about new land.
+  static void forget_flow(Context& ctx) {
+    for (const char* c : {"terrain.drainage", "terrain.region", "terrain.sediment"})
+      if (ctx.channels.erase(c)) ctx.touch(c);
   }
   Json done(Context& ctx, int cells) {
     ctx.touch("terrain.height");
@@ -411,6 +430,7 @@ class Terrain : public Engine {
     int droplets = a.integer("erode", 0);
     if (droplets < 0 || droplets > 2000000) throw Error("erode must be 0..2000000 droplets");
     if (pre && amp <= 0) throw Error("a preset needs an amplitude above 0");
+    forget_flow(ctx);
     if (pre) {
       terrain::ReliefOptions opt;
       opt.seed = uint32_t(a.num("seed", ctx.seed)), opt.amplitude = amp, opt.scale = scale, opt.octaves = octaves, opt.ridged = ridged;
@@ -471,6 +491,24 @@ class Terrain : public Engine {
     auto flow = terrain::route_flow(n, 1, h, terrain::rim(n, inflow ? &inflow->data : nullptr), inflow ? &inflow->data : nullptr);
     ctx.channel("terrain.drainage").data = flow.area;
     ctx.touch("terrain.drainage");
+    // Watershed IDs: each cell takes the basin of its outlet, ranked 1..M by area.
+    std::vector<int> raw_basin(h.size(), 0);
+    std::vector<int> counts(1, 0);
+    for (int k : flow.order) {
+      int r = flow.receiver[size_t(k)];
+      int id = r == k ? (counts.push_back(0), int(counts.size()) - 1) : raw_basin[size_t(r)];
+      raw_basin[size_t(k)] = id;
+      ++counts[size_t(id)];
+    }
+    std::vector<int> order_id(counts.size() - 1);
+    for (size_t i = 0; i < order_id.size(); ++i) order_id[i] = int(i + 1);
+    std::sort(order_id.begin(), order_id.end(), [&](int a, int b) { return counts[size_t(a)] != counts[size_t(b)] ? counts[size_t(a)] > counts[size_t(b)] : a < b; });
+    std::vector<int> rank(counts.size(), 0);
+    for (size_t i = 0; i < order_id.size(); ++i) rank[size_t(order_id[i])] = int(i + 1);
+    auto& region = ctx.channel("terrain.region").data;
+    region.resize(h.size());
+    for (size_t i = 0; i < h.size(); ++i) region[i] = float(rank[size_t(raw_basin[i])]);
+    ctx.touch("terrain.region");
     // Cells under the rim of a hollow, and what drains into them.
     std::vector<float> level = h;
     std::vector<uint8_t> caught(h.size(), 0);
@@ -502,6 +540,7 @@ class Terrain : public Engine {
     double den = m * sxx - sx * sx;
     r["concavity"] = den > 0 ? -(m * sxy - sx * sy) / den : 0.0;
     r["largest"] = double(*std::max_element(flow.area.begin(), flow.area.end()));
+    r["regions"] = int(order_id.size());
     return r;
   }
 
@@ -514,6 +553,8 @@ class Terrain : public Engine {
     double strength = a.num("strength", .5);
     if (strength < 0 || strength > 1) throw Error("strength must be 0..1");
     auto& h = ctx.channel("terrain.height").data;
+    auto& sed = ctx.channel("terrain.sediment").data;
+    if (sed.size() != h.size()) sed.assign(h.size(), 0.f);
     Rng r(uint32_t(a.num("seed", ctx.seed)) * 2654435761u + 3);
     const double inertia = .05, capacity = 2, minimum = .01, deposit = .3, erosion = .12 * strength / .5, evaporate = .02, gravity = 4;
     auto sample = [&](double x, double z, double& gx, double& gz) {
@@ -527,10 +568,15 @@ class Terrain : public Engine {
     auto spread = [&](double x, double z, double amount) {
       int i = std::min(n - 2, int(x)), j = std::min(n - 2, int(z));
       double u = x - i, v = z - j;
-      h[j * n + i] = clip(h[j * n + i] + amount * (1 - u) * (1 - v));
-      h[j * n + i + 1] = clip(h[j * n + i + 1] + amount * u * (1 - v));
-      h[(j + 1) * n + i] = clip(h[(j + 1) * n + i] + amount * (1 - u) * v);
-      h[(j + 1) * n + i + 1] = clip(h[(j + 1) * n + i + 1] + amount * u * v);
+      const double w00 = (1 - u) * (1 - v), w10 = u * (1 - v), w01 = (1 - u) * v, w11 = u * v;
+      h[j * n + i] = clip(h[j * n + i] + amount * w00);
+      h[j * n + i + 1] = clip(h[j * n + i + 1] + amount * w10);
+      h[(j + 1) * n + i] = clip(h[(j + 1) * n + i] + amount * w01);
+      h[(j + 1) * n + i + 1] = clip(h[(j + 1) * n + i + 1] + amount * w11);
+      sed[j * n + i] = std::max(0.f, sed[j * n + i] + float(amount * w00));
+      sed[j * n + i + 1] = std::max(0.f, sed[j * n + i + 1] + float(amount * w10));
+      sed[(j + 1) * n + i] = std::max(0.f, sed[(j + 1) * n + i] + float(amount * w01));
+      sed[(j + 1) * n + i + 1] = std::max(0.f, sed[(j + 1) * n + i + 1] + float(amount * w11));
     };
     for (int d = 0; d < count; ++d) {
       double x = r() * (n - 1), z = r() * (n - 1), dx = 0, dz = 0, speed = 1, water = 1, load = 0;
@@ -563,6 +609,7 @@ class Terrain : public Engine {
       // the map carries it away.
       if (!gone) spread(x, z, load);
     }
+    ctx.touch("terrain.sediment");
     return n * n;
   }
 
@@ -585,7 +632,7 @@ class Terrain : public Engine {
     auto it = ctx.records.find("planet.state");
     if (it != ctx.records.end()) elevation = it->second.num("elevation", 0);
     // Water surface nearby: standing water within 3 m.
-    const Channel* depth = ctx.find("hydro.depth");
+    const Channel *depth = ctx.find("hydro.depth"), *wet = ctx.find("hydro.wetness"), *sed = ctx.find("terrain.sediment"), *drain = ctx.find("terrain.drainage");
     std::vector<float> water(size_t(n) * n, float(sea));
     if (depth)
       for (int k = 0; k < n * n; ++k)
@@ -616,9 +663,13 @@ class Terrain : public Engine {
         slope /= near;
         double above = h[k] - water[k], altitude = elevation + h[k];
         double w_rock = clamp((slope - steep * .7) / (steep * .6), 0, 1);
-        double w_dirt = clamp((slope - steep * .4) / (steep * .4), 0, 1) * (1 - w_rock) * .7;
-        double w_sand = above < shore ? clamp(1 - above / std::max(shore, 1e-6), 0, 1) * (1 - w_rock) : 0;
+        double alluvial = sed ? clamp(double(sed->data[k]) / .25, 0.0, 1.0) : 0.0;
+        double damp = wet ? double(wet->data[k]) : 0.0;
+        double valley = drain ? clamp((std::log(std::max(1.0, double(drain->data[k]))) - 4.0) / 4.0, 0.0, 1.0) : 0.0;
+        double w_dirt = clamp((slope - steep * .4) / (steep * .4), 0, 1) * (1 - w_rock) * .7 + alluvial * .35 * (1 - w_rock) * (1 - damp);
+        double w_sand = (above < shore ? clamp(1 - above / std::max(shore, 1e-6), 0, 1) : damp * .55) * (1 - w_rock);
         double w_snow = clamp((altitude - line) / 60 + .5, 0, 1) * (1 - .6 * w_rock);
+        if (valley > .2 && w_rock < .4) w_dirt *= (1 - .5 * valley);
         float* c = cover.cell(k);
         if (!keep) c[0] = c[1] = c[2] = c[3] = 0;
         coat(cover, k, "dirt", w_dirt);

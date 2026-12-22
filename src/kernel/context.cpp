@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "tessera/kernel/context.hpp"
+#include "tessera/kernel/grid.hpp"
 
 namespace tessera {
 
@@ -30,6 +31,11 @@ const Channel* Context::find(const std::string& name) const {
   auto it = channels.find(name);
   return it == channels.end() || it->second.n != n ? nullptr : &it->second;
 }
+const Json& Context::record(const std::string& name) const {
+  static const Json none;
+  auto it = records.find(name);
+  return it == records.end() ? none : it->second;
+}
 Json& Context::record(const std::string& name) {
   Json& r = records[name];
   if (r.is_null()) r = Json::array();
@@ -39,13 +45,10 @@ int Context::index(double x, double z) const {
   int i = int(clamp(std::lround(x), 0, n - 1)), j = int(clamp(std::lround(z), 0, n - 1));
   return j * n + i;
 }
-static double surface(const float* f, int n, double x, double z) {
-  x = clamp(x, 0, n - 1.00001);
-  z = clamp(z, 0, n - 1.00001);
-  int i = int(x) + int(z) * n;
-  double u = x - std::floor(x), v = z - std::floor(z);
-  return u + v <= 1 ? f[i] * (1 - u - v) + f[i + 1] * u + f[i + n] * v
-                    : f[i + n + 1] * (u + v - 1) + f[i + 1] * (1 - v) + f[i + n] * (1 - u);
+double darkness(const Context& ctx) {
+  auto it = ctx.records.find("weather.state");
+  if (it == ctx.records.end() || !it->second.is_object() || it->second.get("sun").size() != 3) return 0;
+  return 1 - eased((it->second.get("sun")[1].number() + .12) / (.19 + .1 * it->second.num("cloud", 0)));
 }
 double Context::height(double x, double z) const {
   const Channel* h = find("terrain.height");

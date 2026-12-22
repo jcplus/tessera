@@ -9,7 +9,11 @@
 // - run executes a recipe: a list of {op, args} steps.
 #include <algorithm>
 #include <chrono>
+#include <map>
+#include <set>
 
+#include "events.hpp"
+#include "query.hpp"
 #include "tessera/kernel.hpp"
 
 namespace tessera {
@@ -33,11 +37,17 @@ class World : public Engine {
     o["run"] = op_spec("Execute a recipe of steps in order.", Json::parse(R"({"steps":"[{op:'terrain.generate', args:{...}}, ...]","stop_on_error":"default true"})"));
     o["mode"] = op_spec("Simulation mode.", Json::parse(R"({"value":"realtime|bake|hybrid"})"));
     o["bake"] = op_spec("Run every simulating engine to rest (or a time cap) and freeze the result.", Json::parse(R"({"max_seconds":"default 600"})"));
-    o["simulate"] = op_spec("Advance realtime simulation by a fixed time.", Json::parse(R"({"seconds":"default 1","dt":"tick length, default 1/40"})"));
+    o["simulate"] = op_spec("Advance realtime simulation by a fixed time; tick_ms gives each engine's mean wall time per tick.", Json::parse(R"({"seconds":"default 1","dt":"tick length, default 1/40"})"));
     o["load_engine"] = op_spec("Load a builtin by id or an external engine library by path.", Json::parse(R"({"id":"builtin id","path":"shared library with ts_engine_entry"})"));
     o["unload_engine"] = op_spec("Unload an engine; its channels and records stay.", Json::parse(R"({"id":"engine id"})"));
     o["engines"] = op_spec("Loaded and available engines.", Json());
-    o["state"] = op_spec("Channels and records currently held.", Json());
+    o["state"] = op_spec("Channels, records, loaded engines and stale downstream engines whose upstream inputs changed.", Json());
+    o["refresh"] = op_spec("Recompute stale downstream engines in dependency order (terrain drainage, hydro, settlement bridges, weather, navigation, fauna, people).", Json::parse(R"({"engines":"optional list of engine ids to restrict refresh"})"));
+    o["raycast"] = op_spec("The nearest thing on a ray: ground, water as it is drawn, buildings, stones, bodies, people or animals.", Json::parse(R"J({
+      "origin":"[x,y,z]","direction":"[x,y,z], any length","rays":"or many at once: [[x,y,z, direction x,y,z],...], at most 100000",
+      "max_distance":"metres, default 10000","of":"kinds to look for: [ground, water, building, stone, body, person, animal], default all","ignore":"ids of bodies to pass through"})J"));
+    o["sample"] = op_spec("Ground, water, stream, wind and building at points; `holds` in the reply names the columns.", Json::parse(R"J({"points":"[[x,z],...], at most 100000"})J"));
+    o["events"] = op_spec("What happened since this was last asked, in order of time, each told once: {time, seconds of simulation; kind; at, [x,y,z]; strength; ...}. Kinds: contact (a body meets something; strength N s), struck (a person or an animal is hit; N s), splash (a body meets the water; N s), lightning, breaker (a crest goes over; m3/s), fire (one starts; kW), door (a person goes in or out). `lost` counts those dropped, oldest first, when nobody asked for long. Not part of a saved world.", Json::object());
     d["routing"] = "Call branch operations as '<engine>.<op>', e.g. 'terrain.brush'.";
     Json& br = d["branches"];
     for (const auto& id : engine_ids()) {
@@ -54,10 +64,27 @@ class World : public Engine {
     const std::string op = op_in.rfind("world.", 0) == 0 ? op_in.substr(6) : op_in;
     size_t dot = op.find('.');
     if (dot != std::string::npos) {
-      Engine& e = get(op.substr(0, dot));
-      return e.call(ctx, op.substr(dot + 1), a);
+      const std::string eng = op.substr(0, dot), sub = op.substr(dot + 1);
+      Engine& e = get(eng);
+      const size_t before = ctx.dirty.size();
+      ++version_;
+      Json out = e.call(ctx, sub, a);
+      ++seq_;
+      if (sub != "stats" && sub != "state" && sub != "sample" && sub != "describe" && sub != "locate" && sub != "forecast" && sub != "climate" && sub != "sky" && sub != "schedule" && sub != "ray") {
+        produced_at_[eng] = seq_;
+        for (size_t i = before; i < ctx.dirty.size(); ++i) changed_at_[ctx.dirty[i]] = seq_;
+      }
+      return out;
+    }
+    if (op == "raycast" || op == "sample") {
+      ctx.ensure_size();
+      adopt(ctx);
+      if (Engine* water = find("hydro")) water->call(ctx, "surface", Json::object());
+      query_.bring(ctx, (version_ << 24) + ctx.dirty.size());
+      return op == "sample" ? query_.sample(ctx, a) : query_.raycast(a);
     }
     if (op == "reset" || op == "create") {
+      ++version_;
       if (a.has("size")) {
         int n = a.integer("size", 193);
         if (n < 17 || n > 8193) throw Error("size must be between 17 and 8193");
@@ -67,11 +94,16 @@ class World : public Engine {
       ctx.ensure_size();
       ctx.channels.clear();
       ctx.records.clear();
+      produced_at_.clear();
+      changed_at_.clear();
+      seq_ = 0, time_ = 0;
+      events_.start(ctx);
       get("terrain");
       for (auto& [id, e] : engines_) e->call(ctx, "reset", Json::object());
       return state(ctx);
     }
     if (op == "run") return run(ctx, a);
+    if (op == "events") return events_.take();
     if (op == "mode") {
       std::string m = a.text("value", "realtime");
       if (m != "realtime" && m != "bake" && m != "hybrid") throw Error("mode must be realtime, bake or hybrid");
@@ -86,14 +118,16 @@ class World : public Engine {
       adopt(ctx);
       int ticks = 0;
       bool active = true;
+      std::map<std::string, double> spent;
       // Run the full time: weather, animals and people never settle, so
       // "active" only reports whether a settling engine still had work.
       for (double t = 0; t < seconds; t += dt, ++ticks) {
         ctx.clock.advance(dt);
-        active = tick_all(ctx, dt);
+        active = tick_all(ctx, dt, &spent);
       }
-      Json r = Json::object();
-      r["ticks"] = ticks, r["active"] = active;
+      Json r = Json::object(), ms = Json::object();
+      for (const auto& [id, s] : spent) ms[id] = ticks ? s * 1000 / ticks : 0.0;
+      r["ticks"] = ticks, r["active"] = active, r["tick_ms"] = ms;
       return r;
     }
     if (op == "load_engine") {
@@ -113,6 +147,7 @@ class World : public Engine {
     }
     if (op == "engines") return engines(ctx);
     if (op == "state") return state(ctx);
+    if (op == "refresh") return refresh(ctx, a);
     throw Error("world has no op '" + op + "'; branch ops are '<engine>.<op>'");
   }
 
@@ -124,13 +159,14 @@ class World : public Engine {
 
   void present(Context& ctx, Scene& scene) override {
     adopt(ctx);
-    for (auto& [id, e] : engines_) e->present(ctx, scene);
+    for (auto& [id, e] : engines_)
+      if (scene.from_engine(id)) scene.from = id, e->present(ctx, scene);
     bend(ctx, scene);
   }
 
   Json save(const Context& ctx) const override {
     Json s = Json::object();
-    s["mode"] = mode_;
+    s["mode"] = mode_, s["time"] = time_;
     for (const auto& [id, e] : engines_) {
       Json& entry = s["engines"][id];
       entry = Json::object();
@@ -141,7 +177,8 @@ class World : public Engine {
     return s;
   }
   void load(Context& ctx, const Json& s) override {
-    mode_ = s.text("mode", "realtime");
+    mode_ = s.text("mode", "realtime"), time_ = s.num("time", 0);
+    ++version_;
     engines_.clear();
     for (const auto& [id, entry] : s.get("engines").members()) {
       if (entry.has("path")) {
@@ -151,12 +188,18 @@ class World : public Engine {
       find(id)->load(ctx, entry.get("state"));
     }
     adopt(ctx);
+    events_.start(ctx);
   }
 
  private:
   std::vector<std::pair<std::string, std::unique_ptr<Engine>>> engines_;
   std::map<std::string, std::string> external_;
   std::string mode_ = "realtime";
+  uint64_t seq_ = 0, version_ = 0;  // version_: grows with whatever may change the world
+  Query query_;
+  Events events_;
+  double time_ = 0;  // seconds simulated
+  std::map<std::string, uint64_t> produced_at_, changed_at_;
 
   Engine* find(const std::string& id) {
     for (auto& [k, e] : engines_)
@@ -219,9 +262,23 @@ class World : public Engine {
     for (Volume& v : scene.volumes) v.at[1] -= float(drop(v.at[0] + v.n[0] * v.cell / 2, v.at[2] + v.n[2] * v.cell / 2));
   }
 
-  bool tick_all(Context& ctx, double dt) {
+  bool tick_all(Context& ctx, double dt, std::map<std::string, double>* spent = nullptr) {
     bool any = false;
-    for (auto& [id, e] : engines_) any = e->tick(ctx, dt) || any;
+    ++version_;
+    for (auto& [id, e] : engines_) {
+      auto start = std::chrono::steady_clock::now();
+      const size_t before = ctx.dirty.size();
+      const bool ran = e->tick(ctx, dt);
+      any = ran || any;
+      if (ran || ctx.dirty.size() > before) {
+        ++seq_;
+        produced_at_[id] = seq_;
+        for (size_t i = before; i < ctx.dirty.size(); ++i) changed_at_[ctx.dirty[i]] = seq_;
+      }
+      if (spent) (*spent)[id] += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    }
+    events_.gather(ctx, time_, dt);
+    time_ += dt;
     return any;
   }
 
@@ -229,6 +286,7 @@ class World : public Engine {
     adopt(ctx);
     auto start = std::chrono::steady_clock::now();
     Json r = Json::object();
+    ++version_;
     for (auto& [id, e] : engines_) {
       Json ops = e->describe().get("ops");
       if (!ops.has("simulate")) continue;
@@ -289,7 +347,64 @@ class World : public Engine {
     for (const auto& [k, v] : ctx.records) r["records"][k] = v.size();
     r["engines"] = Json::array();
     for (auto& [id, e] : engines_) r["engines"].push(id);
+    // Downstream engines whose upstream inputs were modified after they last ran.
+    Json stale = Json::object();
+    for (auto& [id, e] : engines_) {
+      auto pt = produced_at_.find(id);
+      if (pt == produced_at_.end()) continue;
+      Json reasons = Json::array();
+      const Json reads = e->describe().get("reads");
+      for (const auto& item : reads.items()) {
+        if (!item.is_string()) continue;
+        std::string name = item.string();
+        if (name.find("only)") != std::string::npos || name.find("game clock") != std::string::npos) continue;
+        size_t sp = name.find(' ');
+        if (sp != std::string::npos) name = name.substr(0, sp);
+        if (name.rfind(id + ".", 0) == 0) continue;
+        auto ct = changed_at_.find(name);
+        if (ct != changed_at_.end() && ct->second > pt->second) reasons.push(name);
+      }
+      if (reasons.size()) stale[id] = reasons;
+    }
+    r["stale"] = stale;
     return r;
+  }
+
+  Json refresh(Context& ctx, const Json& a) {
+    std::set<std::string> filter;
+    if (a.has("engines")) {
+      if (!a.get("engines").is_array()) throw Error("engines must be an array of engine ids");
+      for (const auto& v : a.get("engines").items()) filter.insert(v.string());
+    }
+    const char* order[] = {"terrain", "hydro", "settlement", "weather", "navigation", "fauna", "people"};
+    Json refreshed = Json::array();
+    for (const char* id : order) {
+      if (!filter.empty() && !filter.count(id)) continue;
+      Json st = state(ctx).get("stale");
+      if (!st.has(id)) continue;
+      if (std::string(id) == "terrain") call(ctx, "terrain.drainage", Json::object());
+      else if (std::string(id) == "hydro") call(ctx, "hydro.simulate", Json::parse(R"({"seconds":1})"));
+      else if (std::string(id) == "weather") call(ctx, "weather.advance", Json::parse(R"({"hours":0})"));
+      else if (std::string(id) == "navigation") call(ctx, "navigation.build", Json::object());
+      else if (std::string(id) == "fauna" || std::string(id) == "people") {
+        ++version_;
+        Engine& e = get(id);
+        e.tick(ctx, 1.0 / 40);
+        produced_at_[id] = ++seq_;
+      }
+      else if (std::string(id) == "settlement") {
+        ++version_;
+        const size_t before = ctx.dirty.size();
+        get(id).tick(ctx, 1);
+        produced_at_[id] = ++seq_;
+        for (size_t i = before; i < ctx.dirty.size(); ++i) changed_at_[ctx.dirty[i]] = seq_;
+      }
+      if (std::string(id) == "navigation") produced_at_[id] = ++seq_;
+      refreshed.push(std::string(id));
+    }
+    Json out = state(ctx);
+    out["refreshed"] = refreshed;
+    return out;
   }
 };
 

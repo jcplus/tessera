@@ -167,8 +167,13 @@ const Json& joint_table(const std::string& archetype) {
   std::lock_guard<std::mutex> guard(lock);
   auto it = tables.find(archetype);
   if (it != tables.end()) return it->second;
-  if (archetype != "biped") throw Error("no joint table for archetype " + archetype);
-  return tables.emplace(archetype, build(archetype, text_of(biped_joints))).first->second;
+  const unsigned char* raw = archetype == "biped"      ? biped_joints
+                           : archetype == "quadruped" ? quadruped_joints
+                           : archetype == "winged"    ? winged_joints
+                           : archetype == "finned"    ? finned_joints
+                                                      : nullptr;
+  if (!raw) throw Error("no joint table for archetype " + archetype);
+  return tables.emplace(archetype, build(archetype, text_of(raw))).first->second;
 }
 
 Json passive_state(const std::string& archetype, const Json& pose) {

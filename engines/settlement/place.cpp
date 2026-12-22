@@ -56,6 +56,9 @@ Json Settlement::place(Context& ctx, const Json& a, std::vector<Site>& sites, st
   if (!kind && !is_fort(type)) throw Error("unknown building type '" + type + "'");
   std::string style = a.text("style", "temperate");
   if (style_index(style) < 0) throw Error("unknown style '" + style + "'");
+  std::string shape = a.text("shape", "rect");
+  if (!valid_shape(shape)) throw Error("unknown shape '" + shape + "'");
+  int mirror = a.integer("mirror", 0) ? 1 : 0;
   int theme = 0;
   if (a.get("theme").is_string()) {
     std::string t = a.text("theme", "timber");
@@ -71,7 +74,7 @@ Json Settlement::place(Context& ctx, const Json& a, std::vector<Site>& sites, st
   std::vector<Road> lanes;
   if (mode == "single") {
     Site s;
-    s.type = type, s.style = style, s.theme = theme, s.x = at.x, s.z = at.z, s.w = w, s.d = d, s.floors = floors, s.group = group;
+    s.type = type, s.style = style, s.shape = shape, s.mirror = mirror, s.theme = theme, s.x = at.x, s.z = at.z, s.w = w, s.d = d, s.floors = floors, s.group = group;
     s.yaw = a.num("yaw", 0) * M_PI / 180;
     if (!a.has("yaw") && kind && !roads.empty()) {  // turn the door to the nearest road
       double best = 1e30;

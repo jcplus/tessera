@@ -42,6 +42,7 @@ const Json& Json::get(const std::string& key) const {
 Json& Json::push(Json v) {
   if (type_ == Type::Null) type_ = Type::Array;
   if (type_ != Type::Array) throw Error("expected an array");
+  if (arr_.empty()) arr_.reserve(4);
   arr_.push_back(std::move(v));
   return arr_.back();
 }
@@ -71,9 +72,45 @@ std::string Json::text(const std::string& key, const std::string& fallback) cons
 
 // ---------------------------------------------------------------- parse
 namespace {
+// Powers of ten that a double holds exactly.
+constexpr double kTens[] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+
 struct Parser {
   const char* p;
   const char* end;
+  // Reads a number of ordinary size. Digits and power of ten are both exact, so
+  // that one operation gives the nearest double. Leaves all others alone.
+  bool plain(double& v) {
+    const char* q = p;
+    const bool minus = q < end && *q == '-';
+    q += minus;
+    uint64_t whole = 0;
+    int digits = 0, places = 0, power = 0;
+    const char* first = q;
+    auto run = [&](int& count) {
+      for (; q < end && *q >= '0' && *q <= '9'; ++q, ++count)
+        if (++digits <= 18) whole = whole * 10 + uint64_t(*q - '0');
+    };
+    int before = 0;
+    run(before);
+    if (q < end && *q == '.') ++q, run(places);
+    if (!before || digits > 18 || whole >> 53 || (q > first && q[-1] == '.')) return false;
+    if (q < end && (*q == 'e' || *q == 'E')) {
+      ++q;
+      const bool down = q < end && *q == '-';
+      if (q < end && (*q == '-' || *q == '+')) ++q;
+      int count = 0;
+      for (; q < end && *q >= '0' && *q <= '9' && count < 4; ++q, ++count) power = power * 10 + (*q - '0');
+      if (!count || count == 4) return false;
+      if (down) power = -power;
+    }
+    power -= places;
+    if (power < -22 || power > 22 || (q < end && (*q == 'x' || *q == 'X'))) return false;
+    v = power < 0 ? double(whole) / kTens[-power] : double(whole) * kTens[power];
+    if (minus) v = -v;
+    p = q;
+    return true;
+  }
   [[noreturn]] void fail(const char* what) {
     throw Error(std::string("JSON: ") + what + " near '" + std::string(p, std::min<size_t>(16, end - p)) + "'");
   }
@@ -168,6 +205,7 @@ struct Parser {
     if (eat("true")) return Json(true);
     if (eat("false")) return Json(false);
     if (eat("null")) return Json();
+    if (double v; plain(v)) return Json(v);
     char* stop = nullptr;
     double v = std::strtod(p, &stop);
     if (stop == p) fail("unexpected token");
@@ -175,6 +213,40 @@ struct Parser {
     return Json(v);
   }
 };
+
+// Writes a number as %.0f does whole ones and %.9g does others, without the
+// library where that is sure to give the same digits.
+void number(std::string& out, double v) {
+  char buf[32], *end = buf + sizeof buf, *p = end;
+  const double size = std::fabs(v);
+  const bool minus = std::signbit(v);
+  if (size < 1e15 && v == std::floor(v)) {
+    uint64_t left = uint64_t(size);
+    do *--p = char('0' + left % 10);
+    while (left /= 10);
+    if (minus) *--p = '-';
+    out.append(p, end);
+    return;
+  }
+  if (size >= 1e-4 && size < 1e8) {
+    int places = 0;  // behind the point, for nine digits in all
+    while (size * kTens[places] < 1e8) ++places;
+    const double wide = size * kTens[places], whole = std::floor(wide), rest = wide - whole;
+    if (std::fabs(rest - .5) > 1e-5) {
+      uint64_t left = uint64_t(whole) + (rest > .5);
+      while (places && left % 10 == 0) left /= 10, --places;
+      for (int i = 0; left || i <= places; ++i, left /= 10) {
+        if (i == places && places) *--p = '.';
+        *--p = char('0' + left % 10);
+      }
+      if (minus) *--p = '-';
+      out.append(p, end);
+      return;
+    }
+  }
+  std::snprintf(buf, sizeof buf, "%.9g", v);
+  out += buf;
+}
 
 void escape(std::string& out, const std::string& s) {
   out += '"';
@@ -208,10 +280,7 @@ void write(std::string& out, const Json& j, int indent, int level) {
     case Json::Type::Number: {
       double v = j.number();
       if (!std::isfinite(v)) { out += "null"; break; }
-      char buf[32];
-      if (v == std::floor(v) && std::fabs(v) < 1e15) std::snprintf(buf, sizeof buf, "%.0f", v);
-      else std::snprintf(buf, sizeof buf, "%.9g", v);
-      out += buf;
+      number(out, v);
       break;
     }
     case Json::Type::String: escape(out, j.string()); break;

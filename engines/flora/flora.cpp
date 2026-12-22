@@ -154,8 +154,9 @@ class Flora : public Engine {
     d["name"] = "flora";
     d["version"] = kVersion;
     d["summary"] = "Vegetation placement by species mix, density, clustering and site rules.";
-    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "hydro.depth", "settlement.sites", "settlement.roads", "stone.instances", "planet.state", "weather.state", "weather.snow", "weather.wind"});
-    d["writes"] = Json::list(std::vector<std::string>{"flora.instances"});
+    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "hydro.depth", "hydro.wetness", "settlement.sites", "settlement.roads", "stone.instances", "planet.state", "weather.state", "weather.temperature", "weather.snow", "weather.wind", "fire.fires"});
+    declare(d, R"J({
+      "flora.instances":{"kind":"rows","for":"engines","holds":["kind, index into kinds","x, m","z, m","height, m"],"when":"every operation, growth and burning"}})J");
     d["presents"] = true;
     d["kinds"] = Json::array();
     for (int k = 0; k < kKinds; ++k) {
@@ -180,6 +181,7 @@ class Flora : public Engine {
     o["thin"] = op_spec("Remove a share of plants in an area.", Json::parse(R"({"circle":"{x,z,r}","path":"area","percent":"default 40","filter":"species only"})"));
     o["replace"] = op_spec("Re-draw species and size in an area, keeping positions.", Json::parse(R"({"circle":"{x,z,r}","path":"area","style":"or kind/weights","filter":"species only"})"));
     o["erase"] = op_spec("Remove plants in an area.", Json::parse(R"({"circle":"{x,z,r}","path":"area","filter":"species only"})"));
+    o["grow"] = op_spec("Advance plant growth over years using shore wetness and temperature, and remove fire-scorched plants.", Json::parse(R"({"years":"0..200, default 1"})"));
     o["stats"] = op_spec("Counts per species.", Json());
     o["look"] = op_spec("Read or change how a species looks: any plant design (broadleaf, conifer, palm, shrub, herb, succulent). Returns every look and the archetype catalogue.",
                         Json::parse(R"J({"kind":"species to change, optional","plant":"preset name or {preset|archetype, params, colors}","reset":"bool: back to the default look"})J"));
@@ -204,6 +206,27 @@ class Flora : public Engine {
       for (int k = 0; k < kKinds; ++k) looks[kIds[k]] = looks_[size_t(k)].describe();
       r["looks"] = looks;
       r["archetypes"] = plant::describe_archetypes();
+      return r;
+    }
+    if (op == "grow") {
+      const double years = a.num("years", 1);
+      if (!(years >= 0 && years <= 200)) throw Error("years must be 0..200");
+      const Channel *wet = ctx.find("hydro.wetness"), *temp = ctx.find("weather.temperature");
+      int burned = scorch(ctx, trees), grown = 0;
+      for (Tree& t : trees) {
+        const double max_h = typical(t.kind) * 1.25;
+        if (t.size >= max_h) continue;
+        const size_t k = size_t(ctx.index(t.x, t.z));
+        const double w = wet ? wet->data[k] : 0.25;
+        const double tc = temp ? temp->data[k] : 15.0;
+        const double warm = clamp((tc - 2.0) / 18.0, 0.1, 1.2);
+        const double rate = (.04 + .06 * w) * warm;
+        const double next = t.size + (max_h - t.size) * (1.0 - std::exp(-rate * years));
+        if (next > t.size + 1e-4) t.size = next, ++grown;
+      }
+      if (burned || grown) write(ctx, trees);
+      Json r = stats(ctx);
+      r["grown"] = grown, r["burned"] = burned;
       return r;
     }
     if (op == "detail") {
@@ -257,6 +280,21 @@ class Flora : public Engine {
     return r;
   }
 
+  bool tick(Context& ctx, double dt) override {
+    fire_clock_ += dt;
+    if (fire_clock_ < 1.0) return false;
+    fire_clock_ = 0;
+    auto it = ctx.records.find("fire.fires");
+    if (it == ctx.records.end() || !it->second.size()) return false;
+    std::vector<Tree> trees = read(ctx);
+    if (trees.empty()) return false;
+    if (scorch(ctx, trees) > 0) {
+      write(ctx, trees);
+      return true;
+    }
+    return false;
+  }
+
   void present(Context& ctx, Scene& scene) override {
     std::vector<Tree> trees = read(ctx);
     if (trees.empty()) return;
@@ -294,6 +332,7 @@ class Flora : public Engine {
       Mesh m = *plant::cached(look, uint32_t(f / 3 % int(kVariants)), how);
       static const char* const kStage[] = {".young", "", ".old"};
       m.name = g.name = std::string("flora.") + kIds[t.kind] + "." + std::to_string(f / 3 % int(kVariants)) + kStage[stage];
+      m.material = {.72f, 0, .18f, .28f};  // waxy foliage and bark
       g.skin = m.skin, g.height = look.get("height");
       scene.add(std::move(m));
     }
@@ -355,6 +394,35 @@ class Flora : public Engine {
     return v;
   }();
   double detail_ = 0;  // 0: by the number of plants
+  double fire_clock_ = 0;
+  static int scorch(const Context& ctx, std::vector<Tree>& trees) {
+    auto it = ctx.records.find("fire.fires");
+    if (it == ctx.records.end() || !it->second.size()) return 0;
+    struct Heat { double x, z, r2; };
+    std::vector<Heat> hot;
+    for (const Json& f : it->second.items()) {
+      if (f.num("out", -1) >= 0) continue;
+      const double kw = f.num("kw", 0), rad = f.num("radius", 0.5);
+      if (kw < 20) continue;
+      const double reach = rad + clamp(std::sqrt(kw) * .12, 1.0, 8.0);
+      hot.push_back({f.num("x", 0), f.num("z", 0), reach * reach});
+    }
+    if (hot.empty()) return 0;
+    std::vector<Tree> kept;
+    kept.reserve(trees.size());
+    int burned = 0;
+    for (const Tree& t : trees) {
+      bool hit = false;
+      for (const Heat& h : hot) {
+        const double dx = t.x - h.x, dz = t.z - h.z;
+        if (dx * dx + dz * dz <= h.r2) { hit = true; break; }
+      }
+      if (hit) ++burned;
+      else kept.push_back(t);
+    }
+    if (burned) trees.swap(kept);
+    return burned;
+  }
   double detail(size_t plants) const { return detail_ > 0 ? detail_ : clamp(std::pow(60.0 / double(std::max<size_t>(plants, 1)), .42), .12, 1); }
   // Canopy plants keep wide spacing from each other.
   bool upper(int kind) const {

@@ -1,0 +1,47 @@
+{
+  "archetype": "quadruped",
+  "units": "degrees",
+  "stiffness_units": "N*m/rad",
+  "default_pose": "Standing squarely on all four limbs facing +Z, spine horizontal, head raised slightly.",
+  "joints": [
+    {"name": "pelvis", "parent": null, "sided": false, "free": true, "dof": [
+      {"axis": "translate_x", "negative": "left", "positive": "right", "range": null, "comfort": null, "stiffness": null},
+      {"axis": "translate_y", "negative": "down", "positive": "up", "range": null, "comfort": null, "stiffness": null},
+      {"axis": "translate_z", "negative": "back", "positive": "forward", "range": null, "comfort": null, "stiffness": null},
+      {"axis": "pitch", "negative": "nose_down", "positive": "nose_up", "range": null, "comfort": null, "stiffness": null},
+      {"axis": "yaw", "negative": "left", "positive": "right", "range": null, "comfort": null, "stiffness": null},
+      {"axis": "roll", "negative": "left", "positive": "right", "range": null, "comfort": null, "stiffness": null}
+    ]},
+    {"name": "spine", "parent": "pelvis", "sided": false, "dof": [
+      {"axis": "flexion", "negative": "extension", "positive": "flexion", "range": [-25, 35], "comfort": 0, "stiffness": 18.0},
+      {"axis": "lateral", "negative": "left", "positive": "right", "range": [-30, 30], "comfort": 0, "stiffness": 16.0}
+    ]},
+    {"name": "neck", "parent": "spine", "sided": false, "dof": [
+      {"axis": "flexion", "negative": "extension", "positive": "flexion", "range": [-45, 55], "comfort": 0, "stiffness": 8.0},
+      {"axis": "lateral", "negative": "left", "positive": "right", "range": [-50, 50], "comfort": 0, "stiffness": 7.0}
+    ]},
+    {"name": "tail", "parent": "pelvis", "sided": false, "dof": [
+      {"axis": "flexion", "negative": "raise", "positive": "drop", "range": [-50, 45], "comfort": 0, "stiffness": 1.2},
+      {"axis": "lateral", "negative": "left", "positive": "right", "range": [-45, 45], "comfort": 0, "stiffness": 1.0}
+    ]},
+    {"name": "shoulder", "parent": "spine", "sided": true, "dof": [
+      {"axis": "flexion", "negative": "retract", "positive": "protract", "range": [-45, 55], "comfort": 0, "stiffness": 12.0},
+      {"axis": "abduction", "negative": "adduct", "positive": "abduct", "range": [-15, 25], "comfort": 0, "stiffness": 14.0}
+    ]},
+    {"name": "elbow", "parent": "shoulder", "sided": true, "dof": [
+      {"axis": "flexion", "negative": "extend", "positive": "flex", "range": [-10, 115], "comfort": 10, "stiffness": 8.0}
+    ]},
+    {"name": "hip", "parent": "pelvis", "sided": true, "dof": [
+      {"axis": "flexion", "negative": "extend", "positive": "flex", "range": [-50, 60], "comfort": 0, "stiffness": 15.0},
+      {"axis": "abduction", "negative": "adduct", "positive": "abduct", "range": [-15, 25], "comfort": 0, "stiffness": 14.0}
+    ]},
+    {"name": "stifle", "parent": "hip", "sided": true, "dof": [
+      {"axis": "flexion", "negative": "extend", "positive": "flex", "range": [-10, 110], "comfort": 15, "stiffness": 10.0}
+    ]},
+    {"name": "hock", "parent": "stifle", "sided": true, "dof": [
+      {"axis": "flexion", "negative": "extend", "positive": "flex", "range": [-55, 45], "comfort": 0, "stiffness": 9.0}
+    ]}
+  ],
+  "couplings": [],
+  "passive": []
+}

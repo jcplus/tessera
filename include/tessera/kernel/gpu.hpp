@@ -50,17 +50,25 @@ class Batch {
   void* impl_ = nullptr;
 };
 
-// Indexed triangle raster into RGBA8 with a depth buffer. Vertex layout is
-// decided by the shader; the kernel only moves bytes. Extra buffers follow the
-// uniforms in the fragment stage.
-bool raster(Program& p, const char* vertex_fn, const char* fragment_fn, Buffer& vertices, Buffer& indices,
-            uint32_t index_count, Buffer& uniforms, int width, int height, const float clear[4],
+// One instanced triangle draw into a shared vertex and instance buffer.
+struct Draw {
+  uint32_t first_vertex = 0;    // in vertices (multiple of 3)
+  uint32_t vertex_count = 0;    // in vertices (multiple of 3)
+  uint32_t first_instance = 0;
+  uint32_t instance_count = 1;
+};
+
+// Instanced triangle raster into RGBA8 with a depth buffer. Vertex and instance
+// layouts are decided by the shader; the kernel only moves bytes. Extra buffers
+// follow the uniforms in the fragment stage.
+bool raster(Program& p, const char* vertex_fn, const char* fragment_fn, Buffer& vertices, Buffer& instances,
+            const std::vector<Draw>& draws, Buffer& uniforms, int width, int height, const float clear[4],
             std::vector<uint8_t>& rgba, std::string* error, const std::vector<Buffer*>& extra = {});
 
 // Depth only: draws into a size x size map and copies it to `out` as floats,
 // 0 nearest, 1 where nothing was drawn.
-bool depth_map(Program& p, const char* vertex_fn, Buffer& vertices, Buffer& indices, uint32_t index_count,
-               Buffer& uniforms, int size, Buffer& out, std::string* error);
+bool depth_map(Program& p, const char* vertex_fn, Buffer& vertices, Buffer& instances,
+               const std::vector<Draw>& draws, Buffer& uniforms, int size, Buffer& out, std::string* error);
 }  // namespace gpu
 
 }  // namespace tessera

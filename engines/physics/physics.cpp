@@ -15,6 +15,93 @@ V vectorArg(const Json& j) {
   return v;
 }
 
+static const char* shapeName(Shape s) {
+  switch (s) {
+    case Shape::Sphere: return "sphere";
+    case Shape::Capsule: return "capsule";
+    case Shape::Convex: return "convex";
+    default: return "box";
+  }
+}
+
+static double within(const Json& a, const char* what, double fallback, double least, double most) {
+  const double v = a.num(what,fallback);
+  if (!(v >= least && v <= most)) throw Error(std::string(what)+" out of range");
+  return v;
+}
+
+// What is not given stays as it is.
+static void rig(Body& b, const Json& a) {
+  Sail s = b.sail;
+  s.area = within(a,"area",s.area,0,1e5);
+  if (a.has("at")) s.at = vectorArg(a.get("at"));
+  else if (b.sail.area == 0) s.at = {0,b.half.y+.5*std::sqrt(s.area),0};
+  if (a.has("trim")) s.trim = a.get("trim").is_string() && a.get("trim").string() == "auto" ? -1 : within(a,"trim",0,0,std::numbers::pi/2);
+  b.sail = s;
+}
+static void steer(Body& b, const Json& a) {
+  Rudder r = b.rudder;
+  r.area  = within(a,"area",r.area,0,1e4);
+  r.angle = within(a,"angle",r.angle,-std::numbers::pi/2,std::numbers::pi/2);
+  if (a.has("at")) r.at = vectorArg(a.get("at"));
+  else if (b.rudder.area == 0) r.at = b.half.x > b.half.z ? V{-b.half.x,-.5*b.half.y,0} : V{0,-.5*b.half.y,-b.half.z};
+  b.rudder = r;
+}
+static void drive(Body& b, const Json& a) {
+  Force f{a.text("name",""),vectorArg(a.get("force")),{},a.flag("turns",false)};
+  if (a.has("at")) f.at = vectorArg(a.get("at"));
+  auto it = std::find_if(b.forces.begin(),b.forces.end(),[&](const Force& o) { return o.name == f.name; });
+  if (length(f.newton) == 0) {
+    if (it != b.forces.end()) b.forces.erase(it);
+  } else if (it != b.forces.end()) *it = f;
+  else if (b.forces.size() >= 16) throw Error("a body takes 16 forces at most");
+  else b.forces.push_back(f);
+}
+
+// Text for when a lamp burns, in the order of Lantern::When.
+static constexpr const char* whens[] = {"always","dusk","never"};
+static void hang(Body& b, const Json& a) {
+  const std::string name = a.text("name","");
+  auto it = std::find_if(b.lamps.begin(),b.lamps.end(),[&](const Lantern& o) { return o.name == name; });
+  if (a.flag("remove",false)) {
+    if (it != b.lamps.end()) b.lamps.erase(it);
+    return;
+  }
+  if (it == b.lamps.end() && b.lamps.size() >= 16) throw Error("a body takes 16 lamps at most");
+  Lantern l;
+  if (it != b.lamps.end()) l = *it;
+  else {
+    double top = b.half.y+(b.shape == Shape::Capsule ? b.half.x : 0);
+    if (b.shape == Shape::Convex) {
+      top = b.hull[0].y;
+      for (const V& v : b.hull) top = std::max(top,v.y);
+    }
+    l.name = name, l.at = {0,top+.5,0};
+  }
+  if (a.has("at")) l.at = vectorArg(a.get("at"));
+  const auto numbers = [&](const char* what, double* to, size_t count, double most) {
+    if (!a.has(what)) return;
+    const Json& v = a.get(what);
+    if (!v.is_array() || v.size() != count) throw Error(std::string(what)+" takes "+std::to_string(count)+" numbers");
+    for (size_t i = 0; i < count; ++i) {
+      if (!v[i].is_number() || !(v[i].number() >= 0 && v[i].number() <= most)) throw Error(std::string(what)+" out of range");
+      to[i] = v[i].number();
+    }
+  };
+  numbers("color",l.color,3,1), numbers("size",l.size,2,20);
+  l.bright = within(a,"bright",l.bright,0,1000);
+  l.cast   = within(a,"cast",l.cast,0,1000);
+  l.reach  = within(a,"reach",l.reach,0,200);
+  if (a.has("lit")) {
+    const std::string lit = a.text("lit","");
+    auto when = std::find(std::begin(whens),std::end(whens),lit);
+    if (when == std::end(whens)) throw Error("lit must be always, dusk or never");
+    l.when = Lantern::When(when-std::begin(whens));
+  }
+  if (it != b.lamps.end()) *it = l;
+  else b.lamps.push_back(l);
+}
+
 static Body makeBody(const Json& a, int id) {
   Body b;
   b.id = id;
@@ -23,11 +110,14 @@ static Body makeBody(const Json& a, int id) {
   auto found    = std::find_if(std::begin(materials),std::end(materials),
                                [&](Material m) { return m.name == material; });
   if (found == std::end(materials)) throw Error("unknown physics material");
-  if (shape != "sphere" && shape != "box") throw Error("expected box or sphere");
-  b.mat    = *found;
-  b.sphere = shape == "sphere";
-  b.ccd    = a.flag("ccd",true);
-  b.p      = vectorArg(a.get("position"));
+  if (shape == "box") b.shape = Shape::Box;
+  else if (shape == "sphere") b.shape = Shape::Sphere;
+  else if (shape == "capsule") b.shape = Shape::Capsule;
+  else if (shape == "convex") b.shape = Shape::Convex;
+  else throw Error("expected box, sphere, capsule or convex");
+  b.mat = *found;
+  b.ccd = a.flag("ccd",true);
+  b.p   = vectorArg(a.get("position"));
   if (a.has("velocity")) b.velocity = vectorArg(a.get("velocity"));
   if (a.has("spin")) b.spin = vectorArg(a.get("spin"));
   if (a.has("rotation")) {
@@ -38,28 +128,107 @@ static Body makeBody(const Json& a, int id) {
     b.q = {{q[0].number(),q[1].number(),q[2].number()},q[3].number()};
     if (!(std::abs(dot(b.q.v,b.q.v)+b.q.w*b.q.w-1) < 1e-5)) throw Error("expected unit quaternion");
   }
-  double r = a.num("radius",.5);
-  b.half   = b.sphere ? V{r,r,r} : (a.has("size") ? vectorArg(a.get("size"))*.5 : V{.5,.5,.5});
-  auto [x,y,z] = b.half;
-  if (!(std::min({x,y,z}) >= .025 && std::max({x,y,z}) <= 500)) throw Error("invalid body dimensions");
-  double volume = b.sphere ? 4*std::numbers::pi*r*r*r/3 : 8*x*y*z;
-  b.inverseMass = 1/(volume*b.mat.density);
-  if (b.sphere)
+  if (b.shape == Shape::Sphere) {
+    double r = a.num("radius",.5);
+    b.half   = {r,r,r};
+    if (!(r >= .025 && r <= 500)) throw Error("invalid body dimensions");
+    b.volume         = 4*std::numbers::pi*r*r*r/3;
+    b.inverseMass    = 1/(b.volume*b.mat.density);
     b.inverseInertia = V{1,1,1}*(2.5*b.inverseMass/(r*r));
-  else
+  } else if (b.shape == Shape::Capsule) {
+    double r = a.num("radius",.35), h = a.num("height",1.0);
+    if (!(r >= .025 && r <= 500 && h >= .01 && h <= 1000)) throw Error("invalid capsule dimensions");
+    double hh = h*.5;
+    b.half    = {r,hh,r};
+    double vc = std::numbers::pi*r*r*h, vs = 4*std::numbers::pi*r*r*r/3;
+    b.volume  = vc + vs;
+    double mc = vc*b.mat.density, ms = vs*b.mat.density;
+    b.inverseMass = 1/(mc + ms);
+    double iy  = mc*r*r*.5 + ms*r*r*.4;
+    double ixz = mc*(r*r*.25 + h*h/12.0) + ms*(r*r*.4 + hh*hh + .75*hh*r);
+    b.inverseInertia = {1/ixz, 1/iy, 1/ixz};
+  } else if (b.shape == Shape::Convex) {
+    const Json& pts_j = a.get("points");
+    if (!pts_j.is_array() || pts_j.size() < 4 || pts_j.size() > 256) throw Error("convex needs 4..256 points");
+    std::vector<V> pts;
+    pts.reserve(pts_j.size());
+    for (const Json& p : pts_j.items()) pts.push_back(vectorArg(p));
+    V center;
+    b.volume = build_hull(pts, b.hull, b.faces, center, b.half);
+    if (!(b.volume > 1e-6) || std::max({b.half.x,b.half.y,b.half.z}) > 500) throw Error("degenerate or oversized convex hull");
+    b.inverseMass = 1/(b.volume*b.mat.density);
+    auto [x,y,z]  = b.half;
     b.inverseInertia = V{3/(y*y+z*z),3/(x*x+z*z),3/(x*x+y*y)}*b.inverseMass;
+  } else {
+    b.half       = a.has("size") ? vectorArg(a.get("size"))*.5 : V{.5,.5,.5};
+    auto [x,y,z] = b.half;
+    if (!(std::min({x,y,z}) >= .025 && std::max({x,y,z}) <= 500)) throw Error("invalid body dimensions");
+    b.volume         = 8*x*y*z;
+    b.inverseMass    = 1/(b.volume*b.mat.density);
+    b.inverseInertia = V{3/(y*y+z*z),3/(x*x+z*z),3/(x*x+y*y)}*b.inverseMass;
+  }
+  b.keel = a.num("keel",0), b.streamline = a.num("streamline",0);
+  if (!(b.keel >= 0 && b.keel <= 1e5)) throw Error("keel must be 0..100000 square metres");
+  b.ballast = a.num("ballast",0);
+  if (!(b.ballast >= 0 && b.ballast <= 100)) throw Error("ballast must be 0..100 metres");
+  if (!(b.streamline >= 0 && b.streamline <= 1)) throw Error("streamline must be 0..1");
+  if (a.has("sail")) rig(b,a.get("sail"));
+  if (a.has("rudder")) steer(b,a.get("rudder"));
+  for (const Json& f : a.get("forces").items()) drive(b,f);
+  for (const Json& l : a.get("lamps").items()) {
+    const size_t before = b.lamps.size();
+    hang(b,l);
+    if (b.lamps.size() == before) throw Error("lamps of one body need names of their own");
+  }
   return b;
 }
 
 static Json encode(const Body& b) {
   Json j        = Json::object();
   j["id"]       = b.id;
-  j["shape"]    = b.sphere ? "sphere" : "box";
+  j["shape"]    = shapeName(b.shape);
   j["material"] = b.mat.name;
   j["ccd"]      = b.ccd;
   j["mass"]     = 1/b.inverseMass;
-  if (b.sphere) j["radius"] = b.half.x;
-  else j["size"] = xyz(b.half*2);
+  if (b.shape == Shape::Sphere) j["radius"] = b.half.x;
+  else if (b.shape == Shape::Capsule) j["radius"] = b.half.x, j["height"] = b.half.y*2;
+  else if (b.shape == Shape::Convex) {
+    Json pts = Json::array();
+    for (const V& v : b.hull) pts.push(xyz(v));
+    j["points"] = std::move(pts);
+  } else j["size"] = xyz(b.half*2);
+  if (b.afloat > 0) j["afloat"] = b.afloat;
+  if (b.keel > 0) j["keel"] = b.keel;
+  if (b.ballast > 0) j["ballast"] = b.ballast;
+  if (b.shipped > 0) j["shipped"] = b.shipped, j["aboard"] = b.aboard, j["pool"] = xyz(b.pool);
+  if (b.streamline > 0) j["streamline"] = b.streamline;
+  if (b.sail.area > 0) {
+    Json& s   = j["sail"] = Json::object();
+    s["area"] = b.sail.area, s["at"] = xyz(b.sail.at);
+    if (b.sail.trim >= 0) s["trim"] = b.sail.trim;
+    s["boom"] = b.sail.boom;
+  }
+  if (b.rudder.area > 0) {
+    Json& r   = j["rudder"] = Json::object();
+    r["area"] = b.rudder.area, r["at"] = xyz(b.rudder.at), r["angle"] = b.rudder.angle;
+  }
+  if (!b.forces.empty()) {
+    Json& all = j["forces"] = Json::array();
+    for (const Force& f : b.forces) {
+      Json o     = Json::object();
+      o["name"]  = f.name, o["force"] = xyz(f.newton), o["at"] = xyz(f.at), o["turns"] = f.turns;
+      all.push(std::move(o));
+    }
+  }
+  if (!b.lamps.empty()) {
+    Json& all = j["lamps"] = Json::array();
+    for (const Lantern& l : b.lamps) {
+      Json o     = Json::object();
+      o["name"]  = l.name, o["at"] = xyz(l.at), o["color"] = Json::list<double>({l.color[0],l.color[1],l.color[2]}), o["bright"] = l.bright;
+      o["size"]  = Json::list<double>({l.size[0],l.size[1]}), o["cast"] = l.cast, o["reach"] = l.reach, o["lit"] = whens[l.when];
+      all.push(std::move(o));
+    }
+  }
   j["position"] = xyz(b.p);
   j["velocity"] = xyz(b.velocity);
   j["spin"]     = xyz(b.spin);
@@ -76,10 +245,20 @@ Bodies read(const Context& ctx) {
   if (it == ctx.records.end()) return bodies;
   for (const Json& j : it->second.items()) {
     Body b  = makeBody(j,j.integer("id",0));
-    b.quiet = j.num("quiet",0);
+    b.sail.boom = j.get("sail").num("boom",0);
+    b.quiet = j.num("quiet",0), b.afloat = clamp(j.num("afloat",0),0,1);
+    if (const Json& at = j.get("pool"); at.size() == 3) b.shipped = j.num("shipped",0), b.aboard = j.num("aboard",0), b.pool = {at[0].number(),at[1].number(),at[2].number()};
     bodies.push_back(b);
   }
   return bodies;
+}
+
+// Where bodies are, for a host that moves its own models with them.
+static void lay_out(Context& ctx, const Bodies& bodies) {
+  Table& t = ctx.tables["physics.poses"];
+  t.comps = 15, t.data.clear();
+  for (const Body& b : bodies)
+    for (double v : {double(b.id),b.p.x,b.p.y,b.p.z,b.q.v.x,b.q.v.y,b.q.v.z,b.q.w,b.velocity.x,b.velocity.y,b.velocity.z,b.spin.x,b.spin.y,b.spin.z,b.afloat}) t.data.push_back(float(v));
 }
 
 static void write(Context& ctx, const Bodies& bodies) {
@@ -90,23 +269,72 @@ static void write(Context& ctx, const Bodies& bodies) {
     data.push(encode(b));
   }
   ctx.records[key] = std::move(data);
+  lay_out(ctx,bodies);
   ctx.touch(key);
 }
 
 class Physics : public Engine {
 #ifdef TESSERA_WITH_JOLT
   std::shared_ptr<Dynamics> world;
-  void load(Context&, const Json&) override { world.reset(); }
 #endif
+  Meetings meetings;
+  int next = 1;  // number of the next body; none comes back until a reset
+
+  static void put(Context& ctx, const char* name, Json list) {
+    if (!list.size() && !ctx.records.count(name)) return;
+    if (list.size()) ctx.records[name] = std::move(list);
+    else ctx.records.erase(name);
+    ctx.touch(name);
+  }
+  void tell(Context& ctx, const Splashes& splashes) {
+    put(ctx,"physics.contacts",meetings.told());
+    Json rows = Json::array();
+    for (const auto& [id,s] : splashes) rows.push(Json::list<double>({double(id),s.x,s.z,s.radius,s.volume,s.momentum}));
+    put(ctx,"physics.splash",std::move(rows));
+  }
+
  public:
+  Json save(const Context&) const override {
+    Json s = Json::object();
+    s["touching"] = meetings.save(), s["next"] = next;
+    return s;
+  }
+  void load(Context& ctx, const Json& s) override {
+#ifdef TESSERA_WITH_JOLT
+    world.reset();
+#endif
+    meetings.load(s.get("touching"));
+    next = std::max(1,s.integer("next",1));
+    lay_out(ctx,read(ctx));
+  }
   std::string name() const override { return "physics"; }
   Json describe() const override {
     Json d        = Json::object();
     d["name"]     = name();
     d["version"]  = kVersion;
-    d["summary"]  = "Rigid bodies with friction, terrain and building contacts, buoyancy and currents.";
-    d["reads"]    = Json::list<std::string>({"planet.state","terrain.height","hydro.depth","hydro.current","settlement.sites",key,joints});
-    d["writes"]   = Json::list<std::string>({key,joints});
+    d["summary"]  = "Rigid bodies with friction, terrain and building contacts, buoyancy, currents and wind. Sails and rudders drive and steer them, and forces may last. Hulls ride the waves and press the water aside, what falls in makes waves, and every contact is told when it begins. People and animals stop bodies and are not moved by them.";
+    d["reads"]    = Json::list<std::string>({"planet.state","terrain.height","hydro.depth","hydro.surface","hydro.current","weather.wind","weather.state","settlement.sites","stone.instances","stone.face","people.agents","fauna.animals","hydro.washes",key,joints,hulls});
+    declare(d, R"J({
+      "physics.bodies":{"kind":"list","for":"engines","holds":{"id":"number","shape":"box | sphere | capsule | convex","material":"id","ccd":"true | false",
+        "mass":"kg","size?":"box: [x,y,z] m","radius?":"sphere and capsule, m","height?":"capsule: between the middles of its ends, m",
+        "points?":"convex: [[x,y,z],...] about the centre of mass","afloat?":"0..1, how far it has settled on the water","keel?":"as given","ballast?":"as given",
+        "shipped?":"m3 of water on its deck","aboard?":"m3 of it that the sea around has left behind: it weighs on the hull until it has run off over the sides","pool?":"middle of it, [x,y,z] m from the body",
+        "streamline?":"as given","sail?":{"area":"m2","at":"[x,y,z] m","trim?":"as given","boom":"radians from fore and aft at which it now stands, its end out to port above 0"},"rudder?":{"area":"m2","at":"[x,y,z] m","angle":"radians"},
+        "forces?":[{"name":"text","force":"[x,y,z] N","at":"[x,y,z] m","turns":"true | false"}],
+        "lamps?":[{"name":"text","at":"[x,y,z] m in the axes of the body","color":"linear [r,g,b] 0..1","bright":"times that colour","size":"[wide,high] m","cast":"as given","reach":"m","lit":"always | dusk | never"}],"position":"centre of mass, [x,y,z] m","velocity":"[x,y,z] m/s","spin":"[x,y,z] rad/s","rotation":"quaternion [x,y,z,w]",
+        "quiet":"s it has hardly moved","sleeping":"true | false"},"when":"every operation, and each tick while one is awake"},
+      "physics.poses":{"kind":"table","for":"host","holds":["id in physics.bodies","x, m","y, m","z, m","turn x","turn y","turn z","turn w","velocity x, m/s","y","z","spin x, rad/s","y","z","0..1, how much of it floats"],
+        "when":"each tick, add, remove and impulse"},
+      "physics.hull":{"kind":"channel","for":"engines","holds":["how deep hulls press the surface down, m","height of the water they float on, m"],
+        "when":"each tick; only while a body floats that covers more than 4 m2; presses with its whole weight from 8 m2"},
+      "physics.contacts":{"kind":"list","for":"engines","holds":{"body":"id in physics.bodies","with":"body | ground | building | stone | water | person | animal",
+        "id":"of the other: in physics.bodies, or its place in settlement.sites, stone.instances, people.agents or fauna.animals; -1 for ground, water and bare rock",
+        "point":"[x,y,z] m","normal":"[x,y,z], towards the body","impulse":"of the blow along the normal, N s","speed":"at which they closed, m/s","after":"seconds into the tick"},
+        "when":"each tick, those that began in it, by number of the body; absent when there are none"},
+      "physics.splash":{"kind":"rows","for":"engines","holds":["id in physics.bodies","x, m","z, m","radius, m","water it shoved aside, m3","momentum the water was given, N s"],
+        "when":"each tick in which a body goes in or comes out at more than a heave"},
+      "physics.constraints":{"kind":"list","for":"internal","holds":{"id":"number","type":"fixed | point | hinge | distance","a":"body id",
+        "b":"body id, 0 for the world","length?":"distance: m","pa":"anchor in the axes of a","pb":"in those of b","xa?":"hinge and fixed: axis in a","xb?":"in b","ya?":"across it in a","yb?":"in b"},"when":"physics.constrain"}})J");
 #ifdef TESSERA_MESH_COLLISION
     d["reads"].push("settlement.colliders");
     d["building_collision"] = "mesh";
@@ -122,12 +350,24 @@ class Physics : public Engine {
     d["dynamics"] = "builtin";
 #endif
     Json& o       = d["ops"];
-    o["add"]      = op_spec("Create a body and return its state.",Json::parse(R"({
-      "position":"centre [x,y,z] in metres","shape":"box (default) or sphere","size":"full box [x,y,z], each 0.05..1000, default [1,1,1]",
-      "radius":"sphere 0.025..500, default 0.5","material":"wood (default), stone, metal, rubber or ice",
-      "ccd":"Jolt linear cast + adaptive rotational substeps for boxes, default true; builtin uses discrete contacts","velocity":"[x,y,z] m/s","spin":"[x,y,z] rad/s","rotation":"unit quaternion [x,y,z,w]"})"));
+    o["add"]      = op_spec("Create a body and return its state.",Json::parse(R"J({
+      "position":"centre [x,y,z] in metres","shape":"box (default), sphere, capsule or convex","size":"full box [x,y,z], each 0.05..1000, default [1,1,1]",
+      "radius":"sphere or capsule radius 0.025..500, default 0.5 (sphere) / 0.35 (capsule)","height":"capsule cylinder height 0.01..1000, default 1.0",
+      "points":"convex local vertices [[x,y,z],...], 4..256 non-coplanar points","material":"wood (default), stone, metal, rubber or ice",
+      "ccd":"Jolt linear cast + adaptive rotational substeps, default true; builtin always takes what is fast in small steps of its own","velocity":"[x,y,z] m/s","spin":"[x,y,z] rad/s","rotation":"unit quaternion [x,y,z,w]",
+      "keel":"square metres of fin under a hull that keep it from slipping sideways, default 0","streamline":"share of the end-on drag that a fine bow and stern take away, 0..1, default 0","ballast":"metres the weight hangs below the middle while afloat, which rights a hull that leans, default 0",
+      "sail":"as for the operation sail, without id","rudder":"as for the operation rudder, without id","forces":"list of what the operation force takes, without id","lamps":"list of what the operation lamp takes, without id"})J"));
     o["remove"]   = op_spec("Remove one body.",Json::parse(R"({"id":"body id"})"));
     o["impulse"]  = op_spec("Apply an impulse and wake a body.",Json::parse(R"({"id":"body id","impulse":"[x,y,z] N s","point":"world [x,y,z], default centre"})"));
+    o["force"]    = op_spec("A force that lasts until it is set again; [0,0,0] ends it.",Json::parse(R"({"id":"body id","force":"[x,y,z] N","at":"where it acts, [x,y,z] m from the centre, default the centre",
+      "turns":"true when force and place turn with the body, default false: along the axes of the map","name":"to tell it from others on the same body, up to 16, default empty"})"));
+    o["lamp"]     = op_spec("Hang a lamp on a body, or change it. It goes where the body goes, lights what is about it and is told among the lamps of present with the number of the body.",Json::parse(R"({"id":"body id","at":"[x,y,z] m in the axes of the body from its centre, default half a metre over its top",
+      "color":"linear [r,g,b], 0..1 each, default [1,0.64,0.3]","bright":"how many times that colour the eye sees, 0..1000, default 6; as shown, not a photometric value","size":"[wide,high] m, 0..20, default [0.3,0.3]; 0 for a light that is not seen itself",
+      "cast":"light it throws on what faces it one metre off, in the brightness of the lamp, 0..1000, default 3","reach":"metres at which its light has died away, 0..200, default 24","lit":"always (default), dusk: while the sun of weather is low, or never",
+      "name":"to tell it from others on the same body, up to 16, default empty","remove":"true takes it off"})"));
+    o["sail"]     = op_spec("Give a body a sail, or trim it. It draws from the wind of weather, pushes and heels the body, and cannot drive it into the wind.",Json::parse(R"({"id":"body id","area":"m2, 0 takes it down","at":"where the wind acts on it, [x,y,z] m in the axes of the body from its centre, default over the middle",
+      "trim":"radians from fore and aft to the boom, 0..pi/2, or \"auto\" for the best at each moment (default); the bow is the end of the longer level side in + direction"})"));
+    o["rudder"]   = op_spec("Give a body a rudder, or turn it. It steers by the water that runs past it.",Json::parse(R"({"id":"body id","angle":"radians, -pi/2..pi/2; above 0 turns the bow to port","area":"m2, 0 takes it off","at":"[x,y,z] m in the axes of the body from its centre, default low at the stern"})"));
     o["blast"]    = op_spec("Radial impulse with linear falloff.",Json::parse(R"({"center":"[x,y,z]","radius":"positive metres","strength":"peak impulse in N s"})"));
     o["raycast"]  = op_spec("Nearest rigid body on a ray.",Json::parse(R"({"origin":"[x,y,z]","direction":"nonzero [x,y,z]","max_distance":"positive metres, default 10000"})"));
     o["stats"]    = op_spec("Count total, active and sleeping bodies.",Json::object());
@@ -137,7 +377,7 @@ class Physics : public Engine {
       "anchor_b":"distance only: world [x,y,z], defaults to centre of b; required for world",
       "length":"distance only: positive metres, default initial distance"})"));
     o["unconstrain"] = op_spec("Remove a constraint and wake its bodies.",Json::parse(R"({"id":"constraint id"})"));
-    o["reset"]       = op_spec("Clear bodies and constraints.",Json::object());
+    o["reset"]       = op_spec("Clear bodies and constraints; numbers start over.",Json::object());
     return d;
   }
 
@@ -148,8 +388,10 @@ class Physics : public Engine {
       world.reset();
 #endif
       ctx.records.erase(joints);
+      meetings.clear(), tell(ctx,{}), next = 1;
       ctx.touch(joints);
       write(ctx,{});
+      press(ctx,{},{});
       return out;
     }
     Bodies bodies = read(ctx);
@@ -183,13 +425,15 @@ class Physics : public Engine {
       d          = d*(1/length(d));
       out["hit"] = false;
       for (const Body& b : bodies) {
-        double t = ray(b,p,d);
-        if (t > best) continue;
+        V n;
+        double t = ray(b,p,d,&n);
+        if (!(t <= best)) continue;
         best            = t;
         out["hit"]      = true;
         out["id"]       = b.id;
         out["distance"] = t;
         out["point"]    = xyz(p+d*t);
+        out["normal"]   = xyz(n);
       }
       return out;
     }
@@ -202,10 +446,11 @@ class Physics : public Engine {
       b.quiet = 0;
     };
     if (op == "add") {
-      int id = bodies.empty() ? 1 : bodies.back().id+1;
+      const int id = std::max(next,bodies.empty() ? 1 : bodies.back().id+1);
       bodies.push_back(makeBody(a,id));
+      next = id+1;
       out = encode(bodies.back());
-    } else if (op == "remove" || op == "impulse") {
+    } else if (op == "remove" || op == "impulse" || op == "force" || op == "sail" || op == "rudder" || op == "lamp") {
       double id = a.num("id",-1);
       auto it   = std::find_if(bodies.begin(),bodies.end(),[&](const Body& b) { return b.id == id; });
       if (it == bodies.end()) throw Error("unknown body id");
@@ -213,9 +458,19 @@ class Physics : public Engine {
 #ifdef TESSERA_WITH_JOLT
         detach(ctx,it->id,true);
 #endif
+        meetings.forget(it->id);
         bodies.erase(it);
         for (auto& b : bodies) b.quiet = 0;
         out["removed"] = id;
+      } else if (op == "lamp") {
+        hang(*it,a);
+        out = encode(*it);
+      } else if (op != "impulse") {
+        if (op == "sail") rig(*it,a);
+        else if (op == "rudder") steer(*it,a);
+        else drive(*it,a);
+        kick(*it,{},{});  // wakes it
+        out = encode(*it);
       } else {
         V arm = a.has("point") ? vectorArg(a.get("point"))-it->p : V{};
         kick(*it,vectorArg(a.get("impulse")),arm);
@@ -244,18 +499,55 @@ class Physics : public Engine {
 
   bool tick(Context& ctx, double dt) override {
     Bodies bodies = read(ctx);
-    if (bodies.empty()) return false;
+    meetings.begin();
+    if (bodies.empty()) {
+      meetings.clear(), tell(ctx,{});
+      press(ctx,{},bodies);
+      return false;
+    }
+    // Bodies move a few metres in a tick at most; the water stands still meanwhile.
+    const WaterSurface top = water_about(ctx,bodies);
+    const Channel* hull = ctx.find(hulls);
+    const auto on_map = [&](V p) { return p.x >= 0 && p.z >= 0 && p.x <= ctx.n-1 && p.z <= ctx.n-1; };
+    // The slope along x or z of the plane a hull lay on a tick ago, from what it left on the grid about cell k.
+    const auto lay = [&](size_t k, int dx, int dz, double fallback) {
+      const int n = ctx.n, i = int(k%size_t(n)), j = int(k/size_t(n));
+      const auto cell = [&](int s) { return (size_t(j+dz*s)*n+i+dx*s)*2; };
+      const auto on = [&](int s) { return i+dx*s >= 0 && j+dz*s >= 0 && i+dx*s < n && j+dz*s < n && hull->data[cell(s)] > 0; };
+      int lo = 0, hi = 0;
+      while (lo > -4 && on(lo-1)) --lo;
+      while (hi < 4 && on(hi+1)) ++hi;
+      return hi > lo ? (double(hull->data[cell(hi)+1])-hull->data[cell(lo)+1])/(hi-lo) : fallback;
+    };
+    for (Body& b : bodies)
+      if (const size_t k = size_t(ctx.index(b.p.x,b.p.z)); on_map(b.p) && hull && hull->data[k*2] > 0 && hull_share(b) > 0) {
+        const Water at = water_under(ctx,top,b);
+        const double x = double(k%size_t(ctx.n)), z = double(k/size_t(ctx.n));
+        if (at.wet) {
+          b.rise = clamp((at.level+at.gx*(x-b.p.x)+at.gz*(z-b.p.z)-hull->data[k*2+1])/dt,-5,5);
+          b.sway = {clamp((lay(k,0,1,at.gz)-at.gz)/dt,-1,1),0,clamp((at.gx-lay(k,1,0,at.gx))/dt,-1,1)};
+        }
+      }
+    ship(ctx,bodies,dt);
+    Splashes splashes;
     bool resting = std::all_of(bodies.begin(),bodies.end(),[](const Body& b) { return b.sleeping(); });
 #ifdef TESSERA_WITH_JOLT
-    bool active  = advance(world,ctx,bodies,dt);
+    bool active  = advance(world,ctx,top,bodies,dt,meetings,splashes);
 #else
     if (ctx.records.count(joints) && ctx.records.at(joints).size()) throw Error("constraints require a Jolt build");
-    bool active  = simulate(ctx,bodies,dt);
+    bool active  = simulate(ctx,top,bodies,dt,meetings,splashes);
 #endif
-    if (active || !resting) write(ctx,bodies);
-    return active;
+    const bool settling = settle(ctx,top,bodies,dt);
+    if (active || !resting || settling) write(ctx,bodies);
+    press(ctx,top,bodies);
+    tell(ctx,splashes);
+    return active || settling;
   }
-  void present(Context& ctx, Scene& scene) override { presentBodies(read(ctx),scene); }
+  void present(Context& ctx, Scene& scene) override {
+    const Bodies bodies = read(ctx);
+    presentBodies(bodies,scene);
+    presentLamps(bodies,darkness(ctx),scene);
+  }
 };
 
 TESSERA_ENGINE(Physics, "physics")

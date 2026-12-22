@@ -8,17 +8,18 @@
 // door in its own bay and clear of the windows.
 // Files: settlement.cpp (ops, records, presentation), develop.cpp (whole
 // places), lots.cpp (land between the roads), place.cpp (single roads and
-// buildings, castles), roads.cpp
-// (routes), roadbed.cpp (cut and fill under roads), pavement.cpp (road
-// surfaces), lights.cpp (windows and street lamps at night), sites.cpp
-// (records, footprints, facade plan), buildings.cpp (geometry), ground.cpp (ground checks and levelling).
+// buildings, castles), roads.cpp (routes), roadbed.cpp (cut and fill under
+// roads), bridges.cpp (river crossings), pavement.cpp (road surfaces),
+// lights.cpp (windows and street lamps at night), sites.cpp (records,
+// footprints, massing, facade plan), buildings.cpp (geometry), ground.cpp
+// (ground checks and levelling).
 // Reads terrain.height, hydro.depth, flora.instances, stone.instances,
 // planet.state, and for display weather.wet and weather.state. Writes
-// settlement.sites, settlement.roads, settlement.lots, settlement.edge (metres inside a road),
-// settlement.spill (what roads shed on the ground), settlement.roof (height
-// of roofs over the ground), terrain.height (level road
-// beds and building platforms), flora.instances and stone.instances (plants
-// and stones on roads and lots).
+// settlement.sites, settlement.roads, settlement.lots, settlement.bridges,
+// settlement.edge (metres inside a road), settlement.spill (what roads shed
+// on the ground), settlement.roof (height of roofs over the ground),
+// terrain.height (level road beds and building platforms), flora.instances
+// and stone.instances (plants and stones on roads and lots).
 #pragma once
 
 #include <array>
@@ -111,18 +112,38 @@ inline const Kind kKinds[] = {
     {"shop", 9, 12, 2, 3.8, 3.0, 3.0, 1.1, 1.5, .85, 1.2, 2.5, true, true, true, false},
     {"inn", 12, 10, 3, 3.4, 3.0, 3.0, 1.1, 1.4, .9, 1.4, 2.4, true, true, false, false},
     {"chapel", 9, 16, 1, 7.5, 0, 3.4, 1.1, 3.4, 1.8, 1.6, 3.2, false, true, false, false},
+    {"mill", 10, 9, 2, 3.2, 2.8, 3.0, 1.0, 1.2, .9, 1.3, 2.4, true, true, false, false},
+    {"dock", 12, 8, 1, 3.0, 0, 3.2, 1.1, 1.1, .9, 1.8, 2.4, false, true, false, true},
     {"apartment", 20, 15, 6, 3.6, 3.0, 3.0, 1.3, 1.5, .9, 1.8, 2.5, true, false, false, true},
     {"office", 24, 20, 12, 4.5, 3.6, 3.0, 2.7, 2.3, .6, 2.2, 2.9, false, true, false, true}};
 // Fortification pieces keep their own sizes: w, d, floors.
 inline const std::map<std::string, std::array<double, 3>> kFort = {
     {"well", {2, 2, 1}}, {"tower", {4, 4, 2}}, {"gate", {7, 3, 2}}, {"keep", {8, 7, 3}}, {"wall", {6, 1.5, 1}}};
 struct Site {
-  std::string type, style;
+  std::string type, style, shape = "rect";
   double x = 0, z = 0, yaw = 0, w = 4, d = 4;
-  int floors = 1, theme = 0, group = 1;
+  int floors = 1, theme = 0, group = 1, mirror = 0;
   bool has_door = false;
   Vec2 door;
   Json facade;
+};
+// One rectangular wing of a building's massing in local building axes.
+// role: 0 primary front bar, 1 rear wing (L/T/U), 2 back bar (courtyard), 3 side bar (courtyard).
+struct Mass {
+  double cx = 0, cz = 0, w = 0, d = 0;
+  int floors = 1;
+  bool primary = false;
+  int role = 0;
+};
+// A bridge carrying a road across water.
+struct Bridge {
+  int road = -1, cls = kCountry;
+  double width = 7;
+  std::vector<Vec2> path;
+  std::vector<double> y;
+  double water_y = 0, span = 0, clearance = 0;
+  std::string material;
+  int piers = 0, group = 0;
 };
 // ------------------------------------------------------------ facade plan
 // Openings per face. Faces: 0 front (+Z, towards the road), 1 back,
@@ -138,6 +159,7 @@ struct Plan {
   int rows = 0, bays = 0, door_bay = 0;
 };
 // --------------------------------------------------------------- geometry
+Json wings_of(const Site& site);
 struct SolidParts;
 #ifdef TESSERA_WITH_MANIFOLD
 void solid_box(SolidParts& parts, P3 center, P3 size);
@@ -149,42 +171,57 @@ Json solid_mesh(const Context& ctx, const Site& site, const Json& args);
 struct Kit {
   SolidParts* solid = nullptr;
   MeshBuilder b;
+  Material mat{.88f, 0, .04f, .2f};
+  void tag(size_t from) {
+    size_t n = b.m.positions.size() / 3;
+    b.m.materials.reserve(n * 4);
+    for (size_t i = from; i < n; ++i)
+      b.m.materials.insert(b.m.materials.end(), {mat.roughness, mat.metal, mat.sheen, mat.specular});
+  }
   void quad(const P3& p0, const P3& p1, const P3& p2, const P3& p3, uint32_t col) {
 #ifdef TESSERA_WITH_MANIFOLD
     if (solid) return solid_panel(*solid,{p0,p1,p2,p3});
 #endif
+    size_t from = b.m.positions.size() / 3;
     double c[3];
     MeshBuilder::rgb(col, 1, c);
-    uint32_t i = uint32_t(b.m.positions.size() / 3);
+    uint32_t i = uint32_t(from);
     for (const P3* p : {&p0, &p1, &p2, &p3}) b.vertex((*p)[0], (*p)[1], (*p)[2], c);
     b.m.indices.insert(b.m.indices.end(), {i, i + 1, i + 2, i, i + 2, i + 3});
+    tag(from);
   }
   void tri(const P3& p0, const P3& p1, const P3& p2, uint32_t col) {
 #ifdef TESSERA_WITH_MANIFOLD
     if (solid) return solid_panel(*solid,{p0,p1,p2});
 #endif
+    size_t from = b.m.positions.size() / 3;
     double c[3];
     MeshBuilder::rgb(col, 1, c);
-    uint32_t i = uint32_t(b.m.positions.size() / 3);
+    uint32_t i = uint32_t(from);
     for (const P3* p : {&p0, &p1, &p2}) b.vertex((*p)[0], (*p)[1], (*p)[2], c);
     b.m.indices.insert(b.m.indices.end(), {i, i + 1, i + 2});
+    tag(from);
   }
   // Box standing on y0.
   void box(double cx, double y0, double cz, double sx, double sy, double sz, uint32_t col, int open = MeshBuilder::kClosed) {
 #ifdef TESSERA_WITH_MANIFOLD
     if (solid) return solid_box(*solid,{cx,y0+sy/2,cz},{sx,sy,sz});
 #endif
+    size_t from = b.m.positions.size() / 3;
     b.box(cx, y0 + sy / 2, cz, sx, sy, sz, col, open);
+    tag(from);
   }
 };
 struct Faces {
-  double w, d;
+  double cx, cz, w, d;
+  Faces(double width, double depth) : cx(0), cz(0), w(width), d(depth) {}
+  Faces(double x, double z, double width, double depth) : cx(x), cz(z), w(width), d(depth) {}
   P3 at(int face, double u, double y, double out) const {
     switch (face) {
-      case 0: return {u, y, d / 2 + out};
-      case 1: return {-u, y, -d / 2 - out};
-      case 2: return {w / 2 + out, y, -u};
-      default: return {-w / 2 - out, y, u};
+      case 0: return {cx + u, y, cz + d / 2 + out};
+      case 1: return {cx - u, y, cz - d / 2 - out};
+      case 2: return {cx + w / 2 + out, y, cz - u};
+      default: return {cx - w / 2 - out, y, cz + u};
     }
   }
   void rect(Kit& k, int face, double u0, double u1, double y0, double y1, double out, uint32_t col) const {
@@ -267,17 +304,37 @@ void present_roads(const Context& ctx, const std::vector<Road>& roads, const std
 // sites.cpp
 int style_index(const std::string& id);
 const Kind* kind_of(const std::string& id);
+bool valid_shape(const std::string& id);
+std::vector<Mass> masses_of(const Site& b);
 Vec2 local_point(const Site& b, double u, double v);
 bool occupies(const Site& b, double x, double z, double pad = 0);
 // Separating-axis test on two oriented rectangles.
 bool overlaps(const Site& a, const Site& b, double pad);
 bool is_fort(const std::string& type);
 double floor_y(const Kind& k, int f);
-Plan plan_of(const Kind& k, const Style& s, double w, double d, int floors);
-// Door point, facade summary; call after size, style and floors are set.
+Plan plan_of(const Kind& k, const Style& s, double w, double d, int floors, bool with_door = true);
+Plan plan_for_mass(const Kind& k, const Style& s, const std::vector<Mass>& masses, size_t index);
+// Door point, facade summary; call after size, style, shape and floors are set.
 void finish(Site& b);
 Json to_json(const Site& b);
 Site site_from(const Json& o);
+
+// barriers.cpp
+// Writes settlement.solid, what stops water between the cells of the ground.
+void mark_solid(Context& ctx, const std::vector<Site>& sites, const std::vector<Bridge>& bridges);
+
+// bridges.cpp
+// One leg that carries a bridge.
+struct Pier {
+  size_t station;  // point of the path it stands under
+  Vec2 at, along, across;
+  double half_along, half_across;
+};
+std::vector<Pier> piers_of(const Bridge& b);
+double max_bridge_span(int cls);
+std::vector<Bridge> find_bridges(const Context& ctx, const std::vector<Road>& roads);
+Json to_json(const Bridge& b);
+void present_bridges(const Context& ctx, const std::vector<Bridge>& bridges, Scene& scene);
 
 void walls(Kit& kit, const Faces& faces, const Plan& plan, double bottom, double top, uint32_t color);
 #ifdef TESSERA_WITH_MANIFOLD
@@ -287,7 +344,7 @@ constexpr double kPanelInset = 0;
 #endif
 
 // buildings.cpp
-Mesh building(const Site& b, SolidParts* solid = nullptr);
+Mesh building(const Site& b, SolidParts* solid = nullptr, double roof_snow = 0);
 Mesh fortification(const Site& b, SolidParts* solid = nullptr);
 // The glass of a building, in its own axes: the middle of each pane, the way
 // it faces, half its size, and its floor. `shop`: a shop window or a lobby.
@@ -321,12 +378,17 @@ class Settlement : public Engine {
   Json describe() const override;
   Json call(Context& ctx, const std::string& op, const Json& a) override;
   void present(Context& ctx, Scene& scene) override;
-#ifdef TESSERA_MESH_COLLISION
   bool tick(Context& ctx, double dt) override;
+#ifdef TESSERA_MESH_COLLISION
   void load(Context& ctx, const Json&) override { ctx.records.erase("settlement.colliders"); }
 #endif
 
  private:
+#ifdef TESSERA_MESH_COLLISION
+  static void build_colliders(Context& ctx);
+#endif
+  double since_ = 1;  // seconds since the crossings were looked at
+  static bool span_water(Context& ctx, const std::vector<Road>& roads);
   static std::vector<Site> read_sites(Context& ctx);
   static std::vector<Road> read_roads(Context& ctx);
   static void write(Context& ctx, const std::vector<Site>& sites, const std::vector<Road>& roads);

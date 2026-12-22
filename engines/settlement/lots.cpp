@@ -14,9 +14,8 @@ namespace tessera::settlement {
 namespace {
 
 constexpr double kStep = .5;      // along a ray and between rays, metres
-constexpr double kSteep = .6;     // land steeper than this is not worth owning,
-constexpr double kBank = 4;       // but a lot may reach across a bank this wide
-constexpr double kNarrow = 20;    // frontage that always makes a lot
+constexpr double kSteep = .6;     // land steeper than this is not worth owning
+constexpr double kNarrow = 9;     // frontage that always makes a lot
 constexpr double kOwnEdge = 1.3;  // the first cells of a ray may still be the road's own
 
 struct Ray {
@@ -159,8 +158,8 @@ LotPlan cut_lots(const Ground& g, const std::vector<float>& land, const std::vec
     const int o = owner[k];
     if (o >= 0 && o != id && (holder[size_t(o)].first != edge || std::fabs(holder[size_t(o)].second - r.s) > 6)) return false;
     if (free[k] == kGentle) r.gentle = d;
-    else if (d - r.gentle > kBank) return false;
-    if (o < 0) owner[k] = id;
+    else if (d - r.gentle > rules.reach) return false;
+    if (o < 0 && free[k] == kGentle) owner[k] = id;
     r.deep = d;
     return true;
   };
@@ -227,19 +226,20 @@ LotPlan cut_lots(const Ground& g, const std::vector<float>& land, const std::vec
       int end = i;
       while (end + 1 < m && deep[size_t(end) + 1] > 1) ++end;
       std::vector<Run> runs;
+      const double min_depth = std::min(rules.shallow, 9.0);
       for (int a = i; a <= end;) {
-        if (deep[size_t(a)] < rules.shallow) {
+        if (deep[size_t(a)] < min_depth) {
           ++a;
           continue;
         }
         int b = a;
-        while (b < end && deep[size_t(b) + 1] >= rules.shallow) ++b;
-        if (rays[size_t(b)].s - rays[size_t(a)].s >= std::min(rules.front_min * .8, kNarrow)) runs.push_back({a, b, a, b, false});
+        while (b < end && deep[size_t(b) + 1] >= min_depth) ++b;
+        if (rays[size_t(b)].s - rays[size_t(a)].s >= std::min(rules.front_min * .6, kNarrow)) runs.push_back({a, b, a, b, false});
         a = b + 1;
       }
       auto gap = [&](int a, int b, Run* before, Run* after) {
         const double len = rays[size_t(b)].s - rays[size_t(a)].s;
-        if (len <= rules.front_max && (before || after)) {
+        if (len <= rules.front_max * 2.0 && (before || after)) {
           const int mid = !before ? a : !after ? b : (a + b) / 2;
           if (before) before->to = mid;
           if (after) after->from = mid;
@@ -247,7 +247,7 @@ LotPlan cut_lots(const Ground& g, const std::vector<float>& land, const std::vec
         }
         double area = 0;
         for (int q = a + 1; q <= b; ++q) area += deep[size_t(q)] * (rays[size_t(q)].s - rays[size_t(q) - 1].s);
-        return Run{a, b, a, b, len >= 4 && area >= 3 * len};
+        return Run{a, b, a, b, len >= 2.0 && area >= 0.8 * len};
       };
       std::vector<Run> spare;
       for (size_t k = 0; k <= runs.size(); ++k) {
@@ -296,7 +296,7 @@ LotPlan cut_lots(const Ground& g, const std::vector<float>& land, const std::vec
           lot.cap = deep[size_t(mid)];
           for (int j = std::max(from, run.a); j <= std::min(to, run.b); ++j)
             if (std::fabs(rays[size_t(j)].s - (s + s1) / 2) < .4 * lot.f) lot.cap = std::min(lot.cap, deep[size_t(j)]);
-          lot.buildable = lot.f >= std::max(5.0, rules.front_min / 2) && lot.cap >= rules.shallow;
+          lot.buildable = lot.f >= std::clamp(rules.front_min / 2, 5.0, 9.0) && lot.cap >= std::min(rules.shallow, 9.0);
           std::vector<Vec2> front, rear;
           for (int j = from; j <= to; ++j) {
             const Ray& q = rays[size_t(j)];

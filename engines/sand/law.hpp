@@ -91,6 +91,17 @@ inline double bedload(double speed, double depth) {
   return rate * limit / (rate + limit + 1e-12) * ramp(.0006, .004, depth);
 }
 
+// Aeolian saltation transport, m2/s, by wind of `speed` m/s over dry/damp sand
+// (Bagnold cubic excess law). Standing water suppresses wind transport; capillary
+// moisture raises the fluid threshold velocity.
+inline double windload(double speed, double moisture, double depth) {
+  if (depth > .002) return 0;
+  const double thresh = 4.5 + 9.0 * bond(moisture);
+  if (speed <= thresh) return 0;
+  const double ex = speed - thresh;
+  return std::min(2.5e-5 * ex * ex * ex, .02) * (1 - ramp(.0005, .002, depth));
+}
+
 // Water through the surface, m/s: above 0 it wells up, below 0 it soaks in.
 inline double exchange(double table, double ground, double depth, double moisture) {
   const double head = table - (ground + depth);

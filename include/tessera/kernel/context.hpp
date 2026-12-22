@@ -23,6 +23,13 @@ struct Channel {
   const float* cell(int k) const { return data.data() + size_t(k) * comps; }
 };
 
+// Rows of numbers that hosts read as they are, set anew by its engine; not
+// saved, as it says again what is held elsewhere.
+struct Table {
+  int comps = 1;
+  std::vector<float> data;
+};
+
 // Shared state between engines. Engines never call each other; they read and
 // write named channels and records. This is what lets each engine run alone.
 class Context {
@@ -36,6 +43,7 @@ class Context {
   gpu::Info gpu_info;
   std::map<std::string, Channel> channels;
   std::map<std::string, Json> records;
+  std::map<std::string, Table> tables;
   Clock clock;
   std::vector<std::string> notes;  // warnings collected during a call
   std::function<void(Scene&)> gather;  // set by the host: collects present()
@@ -45,6 +53,7 @@ class Context {
   Channel* find(const std::string& name);
   const Channel* find(const std::string& name) const;
   Json& record(const std::string& name);  // creates an empty array
+  const Json& record(const std::string& name) const;  // null when there is none
   // Height at a continuous point; same diagonal split as the terrain mesh.
   double height(double x, double z) const;
   double depth(double x, double z) const;
@@ -52,5 +61,9 @@ class Context {
   void touch(const std::string& what) { dirty.push_back(what); }
   std::vector<std::string> dirty;
 };
+
+// How much lamps are needed under the sky of weather.state: 0 by day and
+// without weather .. 1 at night. It falls dark sooner under clouds.
+double darkness(const Context& ctx);
 
 }  // namespace tessera

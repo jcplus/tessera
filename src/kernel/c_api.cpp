@@ -64,6 +64,17 @@ float* ts_channel(ts_host* h, const char* name, int* n, int* comps) {
   if (comps) *comps = c->comps;
   return c->data.data();
 }
+int ts_view(ts_host* h, const char* name, const char* part, ts_rows* out) {
+  if (!h || !name || !out) return 0;
+  try {
+    Stage::View v;
+    if (!h->host->view(name, part ? part : "", v)) return 0;
+    *out = {v.data, int(v.count), v.comps, v.version};
+    return 1;
+  } catch (...) {
+    return 0;
+  }
+}
 void ts_free(char* text) { std::free(text); }
 
 }

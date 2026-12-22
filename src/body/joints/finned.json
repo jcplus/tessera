@@ -1,0 +1,31 @@
+{
+  "archetype": "finned",
+  "units": "degrees",
+  "stiffness_units": "N*m/rad",
+  "default_pose": "Level swim facing +Z, body straight, pectoral fins slightly swept back.",
+  "joints": [
+    {"name": "body", "parent": null, "sided": false, "free": true, "dof": [
+      {"axis": "translate_x", "negative": "left", "positive": "right", "range": null, "comfort": null, "stiffness": null},
+      {"axis": "translate_y", "negative": "down", "positive": "up", "range": null, "comfort": null, "stiffness": null},
+      {"axis": "translate_z", "negative": "back", "positive": "forward", "range": null, "comfort": null, "stiffness": null},
+      {"axis": "pitch", "negative": "dive", "positive": "rise", "range": null, "comfort": null, "stiffness": null},
+      {"axis": "yaw", "negative": "left", "positive": "right", "range": null, "comfort": null, "stiffness": null},
+      {"axis": "roll", "negative": "left", "positive": "right", "range": null, "comfort": null, "stiffness": null}
+    ]},
+    {"name": "mid_body", "parent": "body", "sided": false, "dof": [
+      {"axis": "lateral", "negative": "left", "positive": "right", "range": [-25, 25], "comfort": 0, "stiffness": 1.5}
+    ]},
+    {"name": "peduncle", "parent": "mid_body", "sided": false, "dof": [
+      {"axis": "lateral", "negative": "left", "positive": "right", "range": [-35, 35], "comfort": 0, "stiffness": 1.0}
+    ]},
+    {"name": "caudal", "parent": "peduncle", "sided": false, "dof": [
+      {"axis": "lateral", "negative": "left", "positive": "right", "range": [-40, 40], "comfort": 0, "stiffness": 0.6}
+    ]},
+    {"name": "pectoral", "parent": "body", "sided": true, "dof": [
+      {"axis": "sweep", "negative": "back", "positive": "brake", "range": [-30, 55], "comfort": 0, "stiffness": 0.4},
+      {"axis": "pitch", "negative": "dive", "positive": "lift", "range": [-30, 30], "comfort": 0, "stiffness": 0.4}
+    ]}
+  ],
+  "couplings": [],
+  "passive": []
+}

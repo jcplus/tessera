@@ -1,0 +1,235 @@
+#version 450
+// The easing of short waves over deep water, for Vulkan.
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer Ground { float h[]; };
+layout(std430,binding=1) readonly buffer Depth { float d[]; };
+layout(std430,binding=2) readonly buffer Walls { float w[]; };
+layout(std430,binding=3) readonly buffer Level { float l[]; };
+layout(std430,binding=4) buffer Bonds { float e[]; };
+layout(std430,binding=5) buffer Ease { float c[]; };
+layout(std430,binding=6) readonly buffer Gates { float s[]; };
+layout(std430,binding=7) buffer Told { float o[]; };
+
+// deep.inl begins
+float d_ramp(float a, float b, float v) {
+  float t = clamp((v - a) / (b - a), 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
+}
+float d_part(int j) { return j == 0 ? 1.0 : j == 1 ? 0.03207 : 0.000893; }
+int d_at(int plane, int i) { return plane * int(l[5]) + i; }
+int d_first(int x, int z) { return z * int(l[0]) + x + int(l[1]); }
+
+void lay(int i) {
+  int k = i + int(l[1]);
+  e[d_at(4, k)] = h[i] + d[i];
+  e[d_at(5, k)] = min(d[i], 60.0);
+  e[d_at(6, k)] = 0.0;
+}
+// Bond between two cells that lie `fall` apart at the surface. None in thin
+// water, over a wall and on the steep front of a wave that breaks.
+float d_bond(float fall, float deep, float wall) {
+  float b = 0.361616 * deep * deep * d_ramp(0.6, 1.5, deep) * (1.0 - d_ramp(0.12, 0.3, abs(fall)));
+  return wall > -1e8 ? 0.0 : b;
+}
+void bind(int x, int z) {
+  int n = int(l[0]);
+  int i = d_first(x, z);
+  float own = e[d_at(4, i)];
+  float deep = e[d_at(5, i)];
+  float east = d_bond(e[d_at(4, i + 1)] - own, min(deep, e[d_at(5, i + 1)]), w[(z * n + x) * 2]);
+  float south = d_bond(e[d_at(4, i + n)] - own, min(deep, e[d_at(5, i + n)]), w[(z * n + x) * 2 + 1]);
+  e[d_at(2, i)] = x + 1 < n ? east : 0.0;
+  e[d_at(3, i)] = z + 1 < n ? south : 0.0;
+}
+void hold(int id) {
+  int n = int(l[0]);
+  int i = int(s[id * 5]) + int(l[1]);
+  if (e[d_at(2, i)] + e[d_at(3, i)] + e[d_at(2, i - 1)] + e[d_at(3, i - n)] <= 0.0) return;
+  float up = e[d_at(4, i)] - s[id * 5 + 1];
+  e[d_at(6, i)] = 1.0;
+  for (int j = 0; j < 3; ++j) c[d_at(j, i)] = up * s[id * 5 + 2 + j];
+}
+void tie(int i) {
+  int n = int(l[0]);
+  float free = 1.0 - e[d_at(6, i)];
+  float own = e[d_at(4, i)];
+  float ke = e[d_at(2, i)];
+  float ks = e[d_at(3, i)];
+  e[d_at(0, i)] = ke * free * (1.0 - e[d_at(6, i + 1)]);
+  e[d_at(1, i)] = ks * free * (1.0 - e[d_at(6, i + n)]);
+  e[d_at(7, i)] = ke * (e[d_at(4, i + 1)] - own) + ks * (e[d_at(4, i + n)] - own) +
+                       e[d_at(2, i - 1)] * (e[d_at(4, i - 1)] - own) + e[d_at(3, i - n)] * (e[d_at(4, i - n)] - own);
+}
+void owe(int i, int j) {
+  int n = int(l[0]);
+  float r = d_part(j);
+  float ke = e[d_at(2, i)];
+  float ks = e[d_at(3, i)];
+  float kw = e[d_at(2, i - 1)];
+  float kn = e[d_at(3, i - n)];
+  float all = ke + ks + kw + kn;
+  ke *= e[d_at(6, i + 1)];
+  ks *= e[d_at(6, i + n)];
+  kw *= e[d_at(6, i - 1)];
+  kn *= e[d_at(6, i - n)];
+  float now = c[d_at(j, i)];
+  float past = c[d_at(j + 3, i)];
+  float held = e[d_at(6, i)];
+  float owed = r * (e[d_at(7, i)] + ke * c[d_at(j, i + 1)] + ks * c[d_at(j, i + n)] + kw * c[d_at(j, i - 1)] + kn * c[d_at(j, i - n)]);
+  float weight = all > 0.0 ? 1.0 + r * (ke + ks + kw + kn) : 0.0;
+  float over = all > 0.0 ? 1.0 / (1.0 + r * all) : 0.0;
+  float next = all > 0.0 ? 2.0 * now - past : 0.0;  // it goes on as it went
+  e[d_at(8 + j, i)] = held > 0.0 ? -1.0 : weight;
+  e[d_at(11 + j, i)] = held > 0.0 ? 1.0 : over;
+  e[d_at(14 + j, i)] = held > 0.0 ? now : owed;
+  c[d_at(j, i)] = held > 0.0 ? now : next;
+  c[d_at(j + 3, i)] = all > 0.0 ? now : 0.0;
+}
+// What a cell would have if it owed nothing.
+float d_even(int i, int j) {
+  int n = int(l[0]);
+  float sum = e[d_at(0, i)] * c[d_at(j, i + 1)] + e[d_at(1, i)] * c[d_at(j, i + n)] +
+              e[d_at(0, i - 1)] * c[d_at(j, i - 1)] + e[d_at(1, i - n)] * c[d_at(j, i - n)];
+  return (e[d_at(14 + j, i)] + d_part(j) * sum) * e[d_at(11 + j, i)];
+}
+void ease(int i, int j) { c[d_at(j, i)] = d_even(i, j); }
+// One cell of the coarser grid from four: a bond is half of those it takes
+// together, as it is twice as long; and what is still owed to them.
+void gather(int x, int z, int j) {
+  int n = int(l[0]);
+  float east = 0.0;
+  float south = 0.0;
+  float weight = 0.0;
+  float owed = 0.0;
+  for (int q = 0; q < 2; ++q)
+    for (int p = 0; p < 2; ++p) {
+      int u = x * 2 + p < n ? x * 2 + p : n - 1;
+      int v = z * 2 + q < n ? z * 2 + q : n - 1;
+      int k = d_first(u, v);
+      float own = e[d_at(8 + j, k)];
+      float bond = p == 1 ? e[d_at(0, k)] : 0.0;
+      float below = q == 1 ? e[d_at(1, k)] : 0.0;
+      float over = e[d_at(11 + j, k)];
+      float still = (d_even(k, j) - c[d_at(j, k)]) / (own > 0.0 ? over : 1.0);
+      own = x * 2 + p < n ? own : 0.0;  // past the last column
+      own = z * 2 + q < n ? own : 0.0;
+      east += own > 0.0 ? 0.5 * bond : 0.0;
+      south += own > 0.0 ? 0.5 * below : 0.0;
+      weight += own > 0.0 ? own : 0.0;
+      owed += own > 0.0 ? still : 0.0;
+    }
+  int to = z * int(l[2]) + x + int(l[3]);
+  if (j == 0) {
+    e[d_at(0, to)] = east;
+    e[d_at(1, to)] = south;
+  }
+  e[d_at(8 + j, to)] = weight;
+  e[d_at(14 + j, to)] = owed;
+  c[d_at(j, to)] = 0.0;
+}
+void settle(int i, int j) {
+  float all = e[d_at(0, i)] + e[d_at(1, i)] + e[d_at(0, i - 1)] + e[d_at(1, i - int(l[0]))];
+  float weight = e[d_at(8 + j, i)];
+  float over = 1.0 / (weight + d_part(j) * all);
+  e[d_at(11 + j, i)] = weight > 0.0 ? over : 0.0;
+}
+void hand_down(int x, int z, int j) {
+  int i = d_first(x, z);
+  int m = int(l[2]);
+  int u = x / 2 + (x & 1) * 2 - 1;
+  int v = z / 2 + (z & 1) * 2 - 1;
+  u = u < 0 ? x / 2 : u;
+  u = u >= m ? x / 2 : u;
+  v = v < 0 ? z / 2 : v;
+  v = v >= m ? z / 2 : v;
+  int here = z / 2 * m + int(l[3]);
+  int next = v * m + int(l[3]);
+  float own = c[d_at(j, i)];
+  float more = 0.75 * (0.75 * c[d_at(j, here + x / 2)] + 0.25 * c[d_at(j, here + u)]) +
+               0.25 * (0.75 * c[d_at(j, next + x / 2)] + 0.25 * c[d_at(j, next + u)]);
+  c[d_at(j, i)] = e[d_at(8 + j, i)] > 0.0 ? own + more : own;
+}
+// The easing between a cell and the one `step` further on.
+float d_fall(int i, int step, float bond) {
+  float deep = min(e[d_at(5, i)], e[d_at(5, i + step)]);
+  float more = 0.86259 * (c[d_at(0, i + step)] - c[d_at(0, i)]) + 0.11018 * (c[d_at(1, i + step)] - c[d_at(1, i)]) +
+               0.02723 * (c[d_at(2, i + step)] - c[d_at(2, i)]);
+  float part = bond / (0.361616 * max(deep * deep, 0.01)) * more;
+  return bond > 0.0 ? part : 0.0;
+}
+// The shortest waves spill and are gone: by the fourth power of their number,
+// so that waves of 20 m hardly notice.
+float d_spill(int i, int step, float bond) {
+  float p = e[d_at(5, i)];
+  float q = e[d_at(5, i + step)];
+  float part = 0.3 / 0.361616 * (e[d_at(7, i + step)] / max(q * q, 0.01) - e[d_at(7, i)] / max(p * p, 0.01));
+  return bond > 0.0 ? part : 0.0;
+}
+// Where the surface goes up and down from cell to cell and steeply, it
+// tumbles: that evens it out. A front that all falls one way is left alone.
+float d_roll(int i, int step, float wall) {
+  float own = e[d_at(4, i)];
+  float next = e[d_at(4, i + step)];
+  float fall = next - own;
+  float beside = 0.5 * (own - e[d_at(4, i - step)] + e[d_at(4, i + 2 * step)] - next);
+  float deep = min(e[d_at(5, i)], e[d_at(5, i + step)]);
+  float jagged = clamp(-beside * fall / max(fall * fall, 1e-6), 0.0, 1.0);
+  // The higher the harder, but never so much that a cell runs dry.
+  float stir = clamp(1.0 + 3.0 * (abs(fall) - 0.5), 1.0, 4.0);
+  float part = -jagged * d_ramp(0.6, 1.5, deep) * d_ramp(0.12, 0.3, abs(fall)) * clamp(stir * fall, -4.0 * deep, 4.0 * deep);
+  return wall > -1e8 ? 0.0 : part;
+}
+void tell(int x, int z) {
+  int n = int(l[0]);
+  int i = z * n + x;
+  int k = i + int(l[1]);
+  float east = d_roll(k, 1, w[i * 2]);
+  float south = d_roll(k, n, w[i * 2 + 1]);
+  o[i * 4] = d_fall(k, 1, e[d_at(2, k)]);
+  o[i * 4 + 1] = d_fall(k, n, e[d_at(3, k)]);
+  o[i * 4 + 2] = d_spill(k, 1, e[d_at(0, k)]) + (x + 1 < n ? east : 0.0);
+  o[i * 4 + 3] = d_spill(k, n, e[d_at(1, k)]) + (z + 1 < n ? south : 0.0);
+}
+// deep.inl ends
+
+void main() {
+  int id = int(gl_WorkGroupID.y * gl_NumWorkGroups.x * 64u + gl_GlobalInvocationID.x);
+#ifdef PASS_RUN_HOLD
+  if (id < int(l[6])) hold(id);
+#else
+#ifdef PASS_RUN_GATHER
+  int n = int(l[2]);
+#else
+  int n = int(l[0]);
+#endif
+  int x = id % n, z = id / n;
+  if (z >= n) return;
+#ifdef PASS_RUN_LAY
+  lay(id);
+#endif
+#ifdef PASS_RUN_BIND
+  bind(x, z);
+#endif
+#ifdef PASS_RUN_TIE
+  tie(d_first(x, z));
+#endif
+#ifdef PASS_RUN_OWE
+  for (int j = 0; j < 3; ++j) owe(d_first(x, z), j);
+#endif
+#ifdef PASS_RUN_EASE
+  if (((x + z) & 1) == int(l[4])) for (int j = 0; j < int(l[7]); ++j) ease(d_first(x, z), j);
+#endif
+#ifdef PASS_RUN_GATHER
+  for (int j = 0; j < int(l[8]); ++j) gather(x, z, j);
+#endif
+#ifdef PASS_RUN_SETTLE
+  for (int j = 0; j < int(l[7]); ++j) settle(d_first(x, z), j);
+#endif
+#ifdef PASS_RUN_HAND_DOWN
+  for (int j = 0; j < int(l[8]); ++j) hand_down(x, z, j);
+#endif
+#ifdef PASS_RUN_TELL
+  tell(x, z);
+#endif
+#endif
+}

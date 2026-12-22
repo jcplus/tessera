@@ -2,6 +2,8 @@
 // on the shore, and the wind sea that rides on open water.
 #pragma once
 
+#include <array>
+#include <complex>
 #include <vector>
 
 #include "tessera/kernel.hpp"
@@ -52,11 +54,19 @@ class WindSea {
 
  private:
   static constexpr int kTile = 128;
+  struct Wave {
+    size_t at;
+    double pace;                        // rad/s
+    std::complex<double> there, back;  // h0(k) and conj(h0(-k))
+    double x, z, spread;                // sideways shift and squeeze for a metre of height
+  };
   struct Tile {
     double size, c, s, from, to;
-    std::vector<float> amplitude;  // h0(k) and conj(h0(-k))
-    std::vector<At> field;
+    int reach;  // the farthest column that holds a wave
+    std::vector<Wave> waves;
+    std::vector<std::array<float, 4>> field;
   };
+  void turn(Tile& t, double seconds);
   std::vector<Tile> tiles_;
   double depth_, height_ = 0, crest_h_ = 0, crest_s_ = 0, limit_ = 1e9;
 };
@@ -78,20 +88,37 @@ class Swell {
   Swell() = default;
   Swell(const Setting& s, double depth, double gravity);
   bool on() const { return !parts_.empty(); }
-  // Level to hold a border cell at, above the still sea, so that the swell
-  // enters there and waves from inside leave. nx, nz point into the map.
-  double drive(double x, double z, double nx, double nz, double seconds) const;
+  // Cells of a border that the swell comes in over.
+  class Front {
+   public:
+    // nx, nz point into the map.
+    void add(const Swell& s, double x, double z, double nx, double nz);
+    // Level to hold each cell at, above the still sea, so that the swell
+    // enters there and waves from inside leave.
+    const std::vector<double>& drive(double seconds);
+
+   private:
+    struct Place {
+      double c, s, in;  // where in a part of the swell it lies, and how much of that it needs
+    };
+    size_t parts_ = 0;
+    double k_ = 0, depth_ = 1;
+    std::vector<double> pace_, size_, level_;
+    std::vector<Place> places_;  // for each cell, each part
+  };
   // How much the swell runs along a border rather than through it, 0..1.
   double along(double nx, double nz) const;
-  double level(double x, double z, double seconds) const;
+  // Speed of the groundswell against that of a long wave, 0..1.
+  double pace() const { return pace_; }
+  double number() const { return k_; }  // of waves in the groundswell, rad/m
 
  private:
   struct Part {
     double kx, kz, w, phase, a, dx, dz;
+    double in;  // speed against that of the groundswell
   };
   std::vector<Part> parts_;
-  double k_ = 0, depth_ = 1, ux_ = 1, uz_ = 0;
-  double sum(double x, double z, double nx, double nz, bool into, double seconds) const;
+  double k_ = 0, depth_ = 1, ux_ = 1, uz_ = 0, pace_ = 1;
 };
 
 }  // namespace tessera::hydro

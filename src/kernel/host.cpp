@@ -27,7 +27,7 @@ Host::Host(const std::string& engine, const Json& options) {
   ctx_.device = want != "cpu" && fault.empty() ? "gpu" : "cpu";
   if (want == "auto" && !fault.empty()) ctx_.notes.push_back("auto: gpu not usable (" + fault + "); using cpu");
   root_ = make_engine(engine);
-  ctx_.gather = [this](Scene& s) { root_->present(ctx_, s); };
+  ctx_.gather = [this](Scene& s) { s.from = root_->name(), root_->present(ctx_, s); };
   if (ctx_.n) root_->call(ctx_, "reset", Json::object());
 }
 
@@ -42,6 +42,8 @@ static Json host_ops() {
     "pack":"dir|zip; default follows the out extension",
     "incremental":"directory only; skip identical files and return their paths in skipped, default false",
     "preview":"{width,height,yaw,pitch,distance} when preview is included"})"));
+  o["present"] = op_spec("Bring what the engines draw up to date and list it. ts_view then gives each list as it lies in memory: positions, normals, colors, film, materials, indices, ids, instances, and for what moves at its joints posed and posed_normals; of the empty name, lamps. A list keeps its number in parts until it changes.", Json::parse(R"({
+    "engines":"only from these, e.g. [\"hydro\"]; default all","meshes":"only these; a name that ends in * stands for all that begin so; default all"})"));
   o["save"] = op_spec("Snapshot the full state as JSON (lossless, for hybrid runtime).", Json::parse(R"({"path":"optional file path"})"));
   o["channel"] = op_spec("Create or overwrite a grid channel, e.g. inputs for a branch engine used alone.", Json::parse(R"J({
     "name":"channel name, e.g. terrain.height","comps":"components per cell, default 1",
@@ -76,6 +78,17 @@ Json Host::call(const std::string& op_in, const Json& args) {
     return d;
   }
   if (op == "export") return io::export_world(ctx_, *root_, args);
+  if (op == "present") {
+    Scene s;
+    for (const Json& e : args.get("engines").items()) s.engines.push_back(e.string());
+    for (const Json& m : args.get("meshes").items()) s.names.push_back(m.string());
+    const auto ids = engine_ids();
+    for (const auto& e : s.engines)
+      if (std::find(ids.begin(), ids.end(), e) == ids.end() && !root_->describe().get("branches").has(e)) throw Error("no engine '" + e + "'");
+    ctx_.gather(s);
+    stage_.take(std::move(s));
+    return stage_.told();
+  }
   if (op == "clock") {
     Clock& c = ctx_.clock;
     double hour = args.num("hour", c.hour()), day = args.num("day_of_year", c.day_of_year());
@@ -155,6 +168,7 @@ Json Host::call(const std::string& op_in, const Json& args) {
     ctx_.seed = uint32_t(s.num("seed", 1));
     ctx_.channels.clear();
     ctx_.records.clear();
+    ctx_.tables.clear();
     for (const auto& [k, c] : s.get("channels").members()) {
       Channel& ch = ctx_.channel(k, c.integer("comps", 1));
       auto v = io::unbase64(c.text("f32", ""));
@@ -172,6 +186,18 @@ Json Host::call(const std::string& op_in, const Json& args) {
   std::string prefix = root_->name() + ".";
   if (op.rfind(prefix, 0) == 0 && root_->name() != "world") op = op.substr(prefix.size());
   return root_->call(ctx_, op, args);
+}
+
+bool Host::view(const std::string& name, const std::string& part, Stage::View& out) {
+  if (!part.empty()) return stage_.view(name, part, out);
+  const auto it = ctx_.tables.find(name);
+  if (it == ctx_.tables.end()) return false;
+  const Table& t = it->second;
+  const uint64_t mark = mark_of(t.data.data(), t.data.size() * 4);
+  auto& [was, version] = tables_[name];
+  if (!version || was != mark) was = mark, ++version;
+  out = {t.data.data(), t.data.size() / size_t(t.comps), t.comps, version};
+  return true;
 }
 
 bool Host::tick(double dt) {

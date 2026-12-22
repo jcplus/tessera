@@ -37,6 +37,7 @@ Mesh post() {
   b.box(0, kPost + .24, .33, .07, .07, .8, 0x3a4042);
   b.box(0, kPost + .17, .75, .34, .09, .5, 0x2c3133);
   Mesh m = b.done("settlement.lamp");
+  m.material = {.35f, .85f, 0, .5f};  // painted cast iron
   return m;
 }
 
@@ -84,11 +85,9 @@ void present_lights(const Context& ctx, const std::vector<Road>& roads, const st
     }
   }
   // Nobody needs a light before the sun is low.
-  auto ws = ctx.records.find("weather.state");
-  if (ws == ctx.records.end() || !ws->second.is_object() || ws->second.get("sun").size() != 3) return;
-  const double sun = ws->second.get("sun")[1].number(), hour = ws->second.num("hour", 12);
-  const double dark = 1 - eased((sun + .12) / (.19 + .1 * ws->second.num("cloud", 0)));
+  const double dark = darkness(ctx);
   if (dark <= 0) return;
+  const double hour = ctx.records.at("weather.state").num("hour", 12);
   for (size_t i = 0; i < posts.size(); ++i) {
     if (dark < .35 + .25 * draw(int(i), 5, 1)) continue;  // each has its own sensor
     const Post& p = posts[i];
@@ -96,11 +95,11 @@ void present_lights(const Context& ctx, const std::vector<Road>& roads, const st
     l.at[0] = float(p.x + .75 * p.nx), l.at[1] = float(p.y + kPost + .03), l.at[2] = float(p.z + .75 * p.nz);
     for (int k = 0; k < 3; ++k) l.color[k] = 6 * kGlow[k];
     l.half_w = .16f, l.half_h = .1f, l.cast = 3, l.reach = 24;
-    scene.lamps.push_back(l);
+    scene.shine(l);
   }
-  std::map<std::tuple<std::string, std::string, double, double, int>, std::vector<Pane>> known;
+  std::map<std::tuple<std::string, std::string, std::string, double, double, int, int>, std::vector<Pane>> known;
   for (const Site& b : sites) {
-    auto [it, added] = known.try_emplace({b.type, b.style, b.w, b.d, b.floors});
+    auto [it, added] = known.try_emplace({b.type, b.style, b.shape, b.w, b.d, b.floors, b.mirror});
     if (added) it->second = panes(b);
     const Kind* kind = is_fort(b.type) ? nullptr : kind_of(b.type);
     if (b.type == "barn" || (b.type == "chapel" && hour < 17)) continue;
@@ -122,7 +121,7 @@ void present_lights(const Context& ctx, const std::vector<Road>& roads, const st
       for (int k = 0; k < 3; ++k) l.color[k] = float(level * (warm[k] + (white[k] - warm[k]) * (kind ? cool : 0)));
       l.half_w = float(p.half_w), l.half_h = float(p.half_h);
       if (p.floor == 0) l.cast = float(1.1 * p.half_w * p.half_h * 4), l.reach = 9;
-      scene.lamps.push_back(l);
+      scene.shine(l);
     }
   }
 }

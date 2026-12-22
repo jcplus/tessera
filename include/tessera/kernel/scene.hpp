@@ -36,6 +36,7 @@ struct Skin {
 };
 
 constexpr float kOpenWater = 2;
+constexpr uint32_t kNewVertex = 0xffffffffu;
 
 // How a surface reflects, 0..1 each. Roughness is perceptual: its square is
 // the width of the lobe of the reflection. Metal turns the colour into the
@@ -60,6 +61,10 @@ struct Mesh {
   std::vector<float> materials;
   Material material;
   std::vector<uint32_t> indices;
+  // For a mesh whose vertices come and go from one time to the next: which are
+  // the same, kNewVertex for one that was not there before. Else none.
+  std::vector<uint32_t> ids;
+  std::string from;  // the engine it came from
   bool double_sided = false;
   bool casts_shadow = true;  // false for rain, snow and other effects
   bool glows = false;        // colours are light it gives off, in any light
@@ -75,6 +80,7 @@ struct Instance {
   float time = 0;              // seconds into the clip
   float film = 0;              // added to the film of the mesh
   float lean_x = 0, lean_z = 0;  // metres by which wind pushes the top aside
+  float foot_l = 0, foot_r = 0;  // ground height offset (m) under left/right feet for biped IK
 };
 
 // Something that shines at night: a lit pane or a lamp. `color` is what the eye
@@ -87,6 +93,8 @@ struct Lamp {
   float face[3] = {0, 0, 0};  // outward normal of a pane, level; 0 for a lamp that shines all round
   float half_w = .1f, half_h = .1f;
   float cast = 0, reach = 0;  // reach: metres at which its light has died away; 0 for none
+  int body = 0;               // the one in physics.bodies that carries it, 0 for none
+  std::string from;           // the engine it came from
 };
 
 // Smoke and flames as a box of cells, x running fastest, then y, then z.
@@ -108,9 +116,20 @@ struct Scene {
   // Instances reference a mesh by name. A mesh with no instances is drawn once
   // at the origin.
   std::map<std::string, std::vector<Instance>> instances;
+  // What the asker can do with; empty for all. A name that ends in * stands
+  // for all that begin so. Engines may leave out the rest, but need not.
+  std::vector<std::string> engines, names;
+  bool from_engine(const std::string& id) const;
+  bool wants(const std::string& name) const;
+  std::string from;  // the engine at work
   Mesh& add(Mesh m) {
+    m.from = from;
     meshes.push_back(std::move(m));
     return meshes.back();
+  }
+  void shine(Lamp l) {
+    l.from = from;
+    lamps.push_back(std::move(l));
   }
   const Mesh* find(const std::string& name) const;
 };
@@ -126,6 +145,9 @@ struct Pose {
   float root[3] = {0, 0, 0};
 };
 Pose pose_of(const Skin& skin, int clip, double time);
+// Analytical two-bone leg IK for biped rigs: lowers the pelvis and bends
+// thighs, shins and ankles so each foot meets its ground offset.
+void solve_foot_ik(const Skin& skin, Pose& pose, float foot_l, float foot_r);
 // Skinned positions and normals of a rigged mesh in a pose.
 void posed(const Mesh& m, const Pose& pose, std::vector<float>& positions, std::vector<float>& normals);
 

@@ -41,8 +41,19 @@ class Planet : public Engine {
     d["name"] = "planet";
     d["version"] = kVersion;
     d["summary"] = "The planet under the map (virtual): place on the globe, sun, moon, tides, gravity, climate band, curvature.";
-    d["reads"] = Json::list(std::vector<std::string>{"game clock"});
-    d["writes"] = Json::list(std::vector<std::string>{"planet.state", "game clock (day length, year length)"});
+    d["reads"] = Json::list(std::vector<std::string>{"game clock", "terrain.height (locate only)"});
+    declare(d, R"J({
+      "planet.state":{"kind":"object","for":"engines","holds":{"sun":"[x,y,z] towards the sun","moon":"[x,y,z] towards the moon","sun_altitude":"degrees",
+        "moon_altitude":"degrees","declination":"of the sun, degrees","daylight_hours":"h","moon_phase":"0 new .. 0.5 full .. 1",
+        "moon_light":"share of the disc that is lit","tide":"m over the mean sea level","mode":"virtual","radius":"m","gravity":"m/s2","tilt":"of the axis, degrees",
+        "moon_enabled":"true | false","moon_days":"from new moon to new moon","latitude":"degrees","longitude":"degrees",
+        "heading":"degrees the map is turned against north","elevation":"of the map's datum over the sea, m","climate":"id","climate_id":"index of the climate band",
+        "uplift":"0..1, how mountainous the region is","coast":"{coastal, distance_km, side}","atmosphere":"{pressure_hpa, solar_wm2, sea_breeze_ms}",
+        "population":"{density 0..1, class, pinned}","hemisphere":"north | south","mean_sea_level":"m in the heights of the map","sea_level":"the same with the tide",
+        "hour":"0..24","day_of_year":"from 1","day_hours":"length of the day in hours of the clock","year_days":"length of the year",
+        "curvature":"{on, centre, edge_drop, corner_drop}, m the land sinks away",
+        "ocean":"{current [x,z] m/s, speed, tide_rate m per game second, flood, temperature degC, fish 0..1}"},
+        "when":"every operation, and each tick of the clock"}})J", {"game clock (day length, year length)"});
     d["presents"] = false;
     Json& o = d["ops"];
     o["configure"] = op_spec("Shape of the planet. Defaults are Earth at 1:1.", Json::parse(R"J({
@@ -290,13 +301,53 @@ class Planet : public Engine {
     return o;
   }
 
+  static int band_id(const std::string& name) {
+    for (int i = 0; i < int(std::size(kBands)); ++i)
+      if (name == kBands[i].name) return i;
+    return 5;  // temperate
+  }
+
+  // Deterministic regional uplift (0..1) and nearest coast hint from globe coordinates.
+  double uplift() const {
+    const double a = p_.latitude * kRad, b = p_.longitude * kRad;
+    const double ridge = std::fabs(std::sin(a * 3.1 + b * 2.3) * std::cos(a * 1.9 - b * 3.7));
+    return clamp(.15 + .65 * ridge + clamp(p_.elevation / 2500.0, 0.0, .35), 0.0, 1.0);
+  }
+  Json coast() const {
+    const double a = p_.latitude * kRad, b = p_.longitude * kRad;
+    const double gx = std::cos(b * 2.1 + a * 1.3), gz = std::sin(a * 2.7 - b * 1.7);
+    const double land = .5 + .5 * std::sin(a * 2.4 + b * 1.8) * std::cos(a * 1.5 - b * 2.2);
+    const double dist_km = p_.elevation > 400 ? 80.0 + p_.elevation * .2 : std::max(0.0, (land - .32) * 320.0);
+    const bool coastal = p_.elevation <= 120 && dist_km < 25.0;
+    const char* side = "none";
+    if (coastal) side = std::fabs(gx) >= std::fabs(gz) ? (gx >= 0 ? "east" : "west") : (gz >= 0 ? "south" : "north");
+    Json c = Json::object();
+    c["coastal"] = coastal, c["distance_km"] = std::round(dist_km * 10) / 10, c["side"] = side;
+    return c;
+  }
+
   Json publish(Context& ctx) {
     SkyState sky = sky_at(ctx.clock, p_.latitude, p_.heading, orbit());
     Json s = sky_json(sky);
     s["mode"] = "virtual";
     s["radius"] = c_.radius, s["gravity"] = c_.gravity, s["tilt"] = c_.tilt, s["moon_enabled"] = c_.moon, s["moon_days"] = c_.moon_days;
     s["latitude"] = p_.latitude, s["longitude"] = p_.longitude, s["heading"] = p_.heading, s["elevation"] = p_.elevation;
-    s["climate"] = climate();
+    const std::string clim = climate();
+    s["climate"] = clim;
+    s["climate_id"] = band_id(clim);
+    s["uplift"] = uplift();
+    Json cinfo = coast();
+    s["coast"] = cinfo;
+    // Regional atmosphere: barometric pressure (hPa), peak solar irradiance (W/m^2),
+    // and coastal sea-breeze bias (m/s).
+    Json atmo = Json::object();
+    const double pressure_hpa = 1013.25 * std::exp(-std::max(0.0, p_.elevation) / 8434.5);
+    const double solar_wm2 = std::max(0.0, sky.sun[1]) * 1050.0 * std::exp(-.12 / std::max(.15, sky.sun[1]));
+    const double breeze = cinfo.flag("coastal", false) ? (sky.sun[1] > .05 ? 2.2 : -1.1) : 0.0;
+    atmo["pressure_hpa"] = std::round(pressure_hpa * 100) / 100;
+    atmo["solar_wm2"] = std::round(solar_wm2 * 10) / 10;
+    atmo["sea_breeze_ms"] = breeze;
+    s["atmosphere"] = atmo;
     double pop = population();
     Json people = Json::object();
     people["density"] = pop;
@@ -317,6 +368,7 @@ class Planet : public Engine {
     s["curvature"] = curve;
     s["ocean"] = ocean(ctx, sky);
     ctx.records["planet.state"] = s;
+    ctx.touch("planet.state");
     return s;
   }
 };

@@ -1,5 +1,8 @@
 #include "sea.hpp"
 
+#include "deep.hpp"
+#include "surf.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <complex>
@@ -26,26 +29,50 @@ double hashed(uint64_t v) {
 
 using Complex = std::complex<double>;
 
-// Inverse transform of n x n values, n a power of two, without scaling.
-void transform(std::vector<Complex>& v, int n) {
-  std::vector<Complex> turn(n / 2), line(n);
-  for (int i = 0; i < n / 2; ++i) turn[i] = std::polar(1.0, 2 * M_PI * i / n);
-  auto pass = [&](size_t start, size_t step) {
+// n x n values, n a power of two, their two parts apart so that whole rows go
+// at once.
+struct Plane {
+  int n;
+  std::vector<float> re, im;
+  explicit Plane(int n) : n(n), re(size_t(n) * n), im(size_t(n) * n) {}
+
+  // Inverse transform, without scaling. Only columns up to `reach` to either
+  // side of the first hold anything to begin with.
+  void transform(int reach) {
+    down(0, std::min(reach + 1, n)), down(std::max(n - reach, reach + 1), n);
+    turn_over(), down(0, n), turn_over();
+  }
+
+ private:
+  void down(int from, int to) {
+    if (from >= to) return;
+    float *r = re.data(), *m = im.data();
     for (int i = 0, j = 0; i < n; ++i) {
-      line[j] = v[start + size_t(i) * step];
+      if (i < j)
+        for (auto* v : {r, m}) std::swap_ranges(v + size_t(i) * n + from, v + size_t(i) * n + to, v + size_t(j) * n + from);
       for (int bit = n >> 1; (j ^= bit) < bit && bit; bit >>= 1) {}
     }
     for (int len = 2; len <= n; len <<= 1)
-      for (int i = 0; i < n; i += len)
-        for (int j = 0; j < len / 2; ++j) {
-          Complex a = line[i + j], b = line[i + j + len / 2] * turn[size_t(j) * (n / len)];
-          line[i + j] = a + b, line[i + j + len / 2] = a - b;
+      for (int j = 0; j < len / 2; ++j) {
+        const float c = float(std::cos(2 * M_PI * j / len)), s = float(std::sin(2 * M_PI * j / len));
+        for (int i = j; i < n; i += len) {
+          float *ar = r + size_t(i) * n, *am = m + size_t(i) * n, *br = ar + size_t(len / 2) * n, *bm = am + size_t(len / 2) * n;
+          ALL_AT_ONCE for (int x = from; x < to; ++x) {
+            const float pr = br[x] * c - bm[x] * s, pm = br[x] * s + bm[x] * c, qr = ar[x], qm = am[x];
+            ar[x] = qr + pr, am[x] = qm + pm, br[x] = qr - pr, bm[x] = qm - pm;
+          }
         }
-    for (int i = 0; i < n; ++i) v[start + size_t(i) * step] = line[i];
-  };
-  for (int z = 0; z < n; ++z) pass(size_t(z) * n, 1);
-  for (int x = 0; x < n; ++x) pass(x, n);
-}
+      }
+  }
+  void turn_over() {
+    constexpr int kBlock = 16;
+    for (auto* v : {re.data(), im.data()})
+      for (int z = 0; z < n; z += kBlock)
+        for (int x = z; x < n; x += kBlock)
+          for (int j = z; j < std::min(n, z + kBlock); ++j)
+            for (int i = std::max(x, j + 1); i < std::min(n, x + kBlock); ++i) std::swap(v[size_t(j) * n + i], v[size_t(i) * n + j]);
+  }
+};
 
 // The value a standard normal variable exceeds with probability p.
 double exceeded(double p) {
@@ -129,7 +156,7 @@ WindSea::WindSea(double speed, double toward, double fetch, double depth, uint32
   const double sizes[2] = {383, 97}, turns[2] = {.37, -.61}, split = 2 * M_PI / 10.6, ends[3] = {1.5 * 2 * M_PI / sizes[0], split, 2 * M_PI / 3};
   WindSpectrum::Band all;
   for (int t = 0; t < 2; ++t) {
-    Tile tile{sizes[t], std::cos(turns[t]), std::sin(turns[t]), ends[t], ends[t + 1], {}, {}};
+    Tile tile{sizes[t], std::cos(turns[t]), std::sin(turns[t]), ends[t], ends[t + 1], 0, {}, {}};
     auto band = spectrum.integrate(tile.from, tile.to);
     all.elevation += band.elevation, all.compression += band.compression, all.peaking += band.peaking;
     const double cell = 2 * M_PI / tile.size;
@@ -145,12 +172,14 @@ WindSea::WindSea(double speed, double toward, double fetch, double depth, uint32
       const double size = .6 - .4 * std::log(std::max(hashed(id * 0x9e3779b97f4a7c15ull), 1e-4));
       return std::polar(std::sqrt(.5 * density * cell * cell * size), 2 * M_PI * hashed((id + 1) * 0x9e3779b97f4a7c15ull));
     };
-    tile.amplitude.resize(size_t(n) * n * 4);
     for (int z = 0; z < n; ++z)
       for (int x = 0; x < n; ++x) {
-        Complex a = first(x, z), b = std::conj(first((n - x) % n, (n - z) % n));
-        float* o = &tile.amplitude[size_t(z * n + x) * 4];
-        o[0] = float(a.real()), o[1] = float(a.imag()), o[2] = float(b.real()), o[3] = float(b.imag());
+        const Complex a = first(x, z), b = std::conj(first((n - x) % n, (n - z) % n));
+        if (a == Complex(0) && b == Complex(0)) continue;
+        const int i = x < n / 2 ? x : x - n, j = z < n / 2 ? z : z - n;
+        const double kx = cell * (i * tile.c - j * tile.s), kz = cell * (i * tile.s + j * tile.c), k = std::hypot(kx, kz), flat = std::tanh(std::min(k * depth_, 20.0));
+        tile.reach = std::max(tile.reach, std::abs(i));
+        tile.waves.push_back({size_t(z) * n + size_t(x), std::sqrt(kG * k * flat), a, b, kx / (k * flat), kz / (k * flat), k / flat});
       }
     tiles_.push_back(std::move(tile));
   }
@@ -166,43 +195,41 @@ WindSea::WindSea(double speed, double toward, double fetch, double depth, uint32
 }
 
 void WindSea::advance(double seconds) {
+  share_out(int(tiles_.size()), 1, [&](int first, int last) {
+    for (int at = first; at < last; ++at) turn(tiles_[size_t(at)], seconds);
+  });
+}
+
+void WindSea::turn(Tile& t, double seconds) {
   const int n = kTile;
-  std::vector<Complex> shift(size_t(n) * n), rise(size_t(n) * n);
-  for (auto& t : tiles_) {
-    const double cell = 2 * M_PI / t.size;
-    for (int z = 0; z < n; ++z)
-      for (int x = 0; x < n; ++x) {
-        const size_t at = size_t(z) * n + x;
-        const float* a = &t.amplitude[at * 4];
-        shift[at] = rise[at] = 0;
-        if (!a[0] && !a[1] && !a[2] && !a[3]) continue;
-        const int i = x < n / 2 ? x : x - n, j = z < n / 2 ? z : z - n;
-        const double kx = cell * (i * t.c - j * t.s), kz = cell * (i * t.s + j * t.c), k = std::hypot(kx, kz);
-        const double flat = std::tanh(std::min(k * depth_, 20.0));
-        const Complex turn = std::polar(1.0, -std::fmod(std::sqrt(kG * k * flat) * seconds, 2 * M_PI));
-        const Complex h = Complex(a[0], a[1]) * turn + Complex(a[2], a[3]) * std::conj(turn), ih = h * Complex(0, 1);
-        shift[at] = (kx * ih + Complex(0, 1) * (kz * ih)) / (k * flat);
-        rise[at] = h + Complex(0, 1) * (-k / flat * h);  // height, and how much the surface spreads
-      }
-    transform(shift, n), transform(rise, n);
-    t.field.resize(shift.size());
-    for (size_t i = 0; i < shift.size(); ++i) t.field[i] = {float(rise[i].real()), float(shift[i].real()), float(shift[i].imag()), float(rise[i].imag())};
+  Plane shift(n), rise(n);
+  for (const Wave& w : t.waves) {
+    const Complex turn = std::polar(1.0, -std::fmod(w.pace * seconds, 2 * M_PI));
+    const Complex h = w.there * turn + w.back * std::conj(turn);
+    // i h along x and, a quarter turn on, along z; the height, and how much the surface spreads.
+    const double re = -h.imag(), im = h.real();
+    shift.re[w.at] = float(w.x * re - w.z * im), shift.im[w.at] = float(w.x * im + w.z * re);
+    rise.re[w.at] = float(h.real() + w.spread * h.imag()), rise.im[w.at] = float(h.imag() - w.spread * h.real());
   }
+  shift.transform(t.reach), rise.transform(t.reach);
+  t.field.resize(size_t(n) * n);
+  for (size_t i = 0; i < t.field.size(); ++i) t.field[i] = {rise.re[i], shift.re[i], shift.im[i], rise.im[i]};
 }
 
 WindSea::At WindSea::at(double x, double z) const {
-  At sum;
+  float sums[4] = {};  // as in At
   const int n = kTile;
   for (const auto& t : tiles_) {
     double u = (t.c * x + t.s * z) / t.size * n, v = (t.c * z - t.s * x) / t.size * n;
     const double fu = std::floor(u), fv = std::floor(v);
     const float a = float(u - fu), b = float(v - fv);
     const int i = int(int64_t(fu) & (n - 1)), j = int(int64_t(fv) & (n - 1)), e = (i + 1) & (n - 1), s = (j + 1) & (n - 1);
-    const At* f[4] = {&t.field[size_t(j) * n + i], &t.field[size_t(j) * n + e], &t.field[size_t(s) * n + i], &t.field[size_t(s) * n + e]};
     const float w[4] = {(1 - a) * (1 - b), a * (1 - b), (1 - a) * b, a * b};
-    for (int q = 0; q < 4; ++q) sum.y += w[q] * f[q]->y, sum.x += w[q] * f[q]->x, sum.z += w[q] * f[q]->z, sum.white += w[q] * f[q]->white;
+    const auto &f0 = t.field[size_t(j) * n + i], &f1 = t.field[size_t(j) * n + e], &f2 = t.field[size_t(s) * n + i], &f3 = t.field[size_t(s) * n + e];
+    for (int q = 0; q < 4; ++q) sums[q] += w[0] * f0[q] + w[1] * f1[q] + w[2] * f2[q] + w[3] * f3[q];
   }
-  sum.white = float(ramp(limit_, limit_ + .5, crest_h_ * sum.y - crest_s_ * sum.white));
+  At sum{sums[0], sums[1], sums[2], 0};
+  sum.white = float(ramp(limit_, limit_ + .5, crest_h_ * sum.y - crest_s_ * sums[3]));
   return sum;
 }
 
@@ -233,14 +260,13 @@ double quantile(F f, double lo, double hi, double share) {
 
 // Weights of the harmonics of a wave in shallow water, crest minus trough
 // kept; the ratio of height to depth and length decides how peaked it is.
-// What keeps such a wave steady is dispersion, which the flow does not have,
-// so the shape stays below the one that would break at once.
+// The shape stays below the one that would break at once.
 void shape(double height, double k, double depth, double out[6]) {
   const double length = 2 * M_PI / k, ursell = height * length * length / (depth * depth * depth), t = ramp(10, 40, ursell);
   const double q = std::min(ursell / 210 * (1 - t) + std::exp(-2 * M_PI * M_PI / std::sqrt(3 * std::max(ursell, 1e-6))) * t, .15);
-  double odd = 0;
-  for (int n = 1; n <= 6; ++n) {
-    out[n - 1] = n * std::pow(q, n - 1) * (1 - q * q) / (1 - std::pow(q, 2 * n));
+  double odd = 0, power = 1;  // q to the n - 1
+  for (int n = 1; n <= 6; ++n, power *= q) {
+    out[n - 1] = n * power * (1 - q * q) / (1 - power * power * q * q);
     if (n % 2) odd += out[n - 1];
   }
   for (int n = 0; n < 6; ++n) out[n] /= odd;
@@ -248,49 +274,86 @@ void shape(double height, double k, double depth, double out[6]) {
 
 }  // namespace
 
+// The younger swell as its parts share it: how fast each turns against the
+// peak, and how far aside it runs. That hangs on how widely it spreads only.
+struct Fan {
+  double spreading = -1, pace[kYoung], aside[kYoung];
+  void open(double wide_as) {
+    if (wide_as == spreading) return;
+    spreading = wide_as;
+    const int stride = int(std::lround(kYoung * .61803398875));
+    for (int j = 0; j < kYoung; ++j) {
+      const double f = pace[j] = quantile(jonswap, .85, 1.25, (j + .5) / kYoung);
+      const double wide = spreading * (f <= 1 ? std::pow(f, 5) : std::pow(f, -2.5));
+      aside[j] = quantile([&](double a) { return std::pow(std::cos(a / 2), 2 * wide); }, -M_PI, M_PI, ((j * stride) % kYoung + .5) / kYoung);
+    }
+  }
+};
+
 Swell::Swell(const Setting& s, double depth, double gravity) : depth_(std::max(depth, .5)) {
   if (s.height <= 0) return;
   // Both turn away from the given direction so that it stays their mean.
   const double main = s.toward - (1 - s.regular) * s.crossing, young = s.toward + s.regular * s.crossing;
   ux_ = std::cos(main), uz_ = std::sin(main);
-  const int stride = int(std::lround(kYoung * .61803398875));
+  static thread_local Fan fan;
+  fan.open(s.spreading);
   for (int i = 0; i <= kYoung; ++i) {
     double f = 1, way = main, share = s.regular;
     if (i) {
-      const int j = i - 1;
-      f = quantile(jonswap, .85, 1.25, (j + .5) / kYoung);
-      const double wide = s.spreading * (f <= 1 ? std::pow(f, 5) : std::pow(f, -2.5));
-      way = young + quantile([&](double a) { return std::pow(std::cos(a / 2), 2 * wide); }, -M_PI, M_PI, ((j * stride) % kYoung + .5) / kYoung);
-      f *= kYoungPeak, share = (1 - s.regular) / kYoung;
+      f = fan.pace[i - 1] * kYoungPeak, way = young + fan.aside[i - 1];
+      share = (1 - s.regular) / kYoung;
     }
-    // The flow carries every wave at the speed of a long one.
-    const double w = 2 * M_PI * f / s.period, k = w / std::sqrt(gravity * depth_);
-    if (!i) k_ = k;
+    const double w = 2 * M_PI * f / s.period, k = wave_number(w, depth_, gravity), pace = w / k / std::sqrt(gravity * depth_);
+    if (!i) k_ = k, pace_ = pace;
     if (share <= 0) continue;
-    parts_.push_back({k * std::cos(way), k * std::sin(way), w, 2 * M_PI * std::fmod(i * .5698402909 + .17, 1), s.height / 4 * std::sqrt(2 * share), std::cos(way), std::sin(way)});
+    parts_.push_back({k * std::cos(way), k * std::sin(way), w, 2 * M_PI * std::fmod(i * .5698402909 + .17, 1), s.height / 4 * std::sqrt(2 * share), std::cos(way), std::sin(way), pace / pace_});
   }
 }
 
-double Swell::sum(double x, double z, double nx, double nz, bool into, double seconds) const {
-  double c = 0, s = 0, whole_c = 0, whole_s = 0;
-  for (const auto& p : parts_) {
-    const double phase = p.kx * x + p.kz * z - std::fmod(p.w * seconds, 2 * M_PI) + p.phase, a = p.a * std::cos(phase), b = p.a * std::sin(phase);
+void Swell::Front::add(const Swell& s, double x, double z, double nx, double nz) {
+  if (!parts_) {
+    parts_ = s.parts_.size(), k_ = s.k_, depth_ = s.depth_;
+    for (const auto& p : s.parts_) pace_.push_back(p.w), size_.push_back(p.a);
+  }
+  for (const auto& p : s.parts_) {
+    const double phase = p.kx * x + p.kz * z + p.phase;
     // A border that lets waves out again takes in half of a level it is held
     // at, so a wave that comes straight in needs twice its own.
-    const double in = into ? 1 + p.dx * nx + p.dz * nz : 1;
-    c += in * a, s += in * b, whole_c += a, whole_s += b;
+    places_.push_back({std::cos(phase), std::sin(phase), 1 + (p.dx * nx + p.dz * nz) * p.in});
   }
-  const double size = std::hypot(c, s);
-  if (size < 1e-9) return 0;
-  double w[6], out = 0;
-  shape(2 * std::hypot(whole_c, whole_s), k_, depth_, w);
-  const double phase = std::atan2(s, c);
-  for (int n = 0; n < 6; ++n) out += w[n] * std::cos((n + 1) * phase);
-  return size * out;
+  level_.push_back(0);
 }
 
-double Swell::drive(double x, double z, double nx, double nz, double seconds) const { return sum(x, z, nx, nz, true, seconds); }
-double Swell::level(double x, double z, double seconds) const { return sum(x, z, 0, 0, false, seconds); }
+const std::vector<double>& Swell::Front::drive(double seconds) {
+  std::vector<double> turn(parts_ * 2);
+  for (size_t i = 0; i < parts_; ++i) {
+    const double a = std::fmod(pace_[i] * seconds, 2 * M_PI);
+    turn[i * 2] = size_[i] * std::cos(a), turn[i * 2 + 1] = size_[i] * std::sin(a);
+  }
+  const Place* p = places_.data();
+  for (double& level : level_) {
+    double c = 0, s = 0, whole_c = 0, whole_s = 0;
+    for (size_t i = 0; i < parts_; ++i, ++p) {
+      const double a = p->c * turn[i * 2] + p->s * turn[i * 2 + 1], b = p->s * turn[i * 2] - p->c * turn[i * 2 + 1];
+      c += p->in * a, s += p->in * b, whole_c += a, whole_s += b;
+    }
+    const double size = std::hypot(c, s);
+    level = 0;
+    if (size < 1e-9) continue;
+    double w[6];
+    shape(2 * std::hypot(whole_c, whole_s), k_, depth_, w);
+    // The cosines of 1 to 6 times the phase, each from the two before it.
+    const double first = c / size;
+    double before = 1, now = first;
+    for (int n = 0; n < 6; ++n) {
+      level += size * w[n] * now;
+      const double next = 2 * first * now - before;
+      before = now, now = next;
+    }
+  }
+  return level_;
+}
+
 double Swell::along(double nx, double nz) const {
   const double in = ux_ * nx + uz_ * nz;
   return 1 - ramp(.05, .5, std::fabs(in));

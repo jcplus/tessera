@@ -18,6 +18,44 @@ const Kind* kind_of(const std::string& id) {
   return nullptr;
 }
 
+bool valid_shape(const std::string& id) {
+  return id == "rect" || id == "L" || id == "T" || id == "U" || id == "courtyard";
+}
+
+std::vector<Mass> masses_of(const Site& b) {
+  if (b.shape == "L" && b.w >= 9.5 && b.d >= 9.0) {
+    double dm = clamp(b.d * .5, 4.5, b.d - 3.5);
+    double wm = clamp(b.w * .45, 4.5, std::min(dm, b.w - 3.5));
+    double rd = b.d - dm, side = b.mirror ? -1.0 : 1.0;
+    return {{0, b.d / 2 - dm / 2, b.w, dm, b.floors, true, 0},
+            {side * (b.w / 2 - wm / 2), -b.d / 2 + rd / 2, wm, rd, b.floors, false, 1}};
+  }
+  if (b.shape == "T" && b.w >= 10.0 && b.d >= 9.0) {
+    double dm = clamp(b.d * .5, 4.5, b.d - 3.5);
+    double wm = clamp(b.w * .44, 4.5, std::min(dm, b.w - 3.5));
+    double rd = b.d - dm;
+    return {{0, b.d / 2 - dm / 2, b.w, dm, b.floors, true, 0},
+            {0, -b.d / 2 + rd / 2, wm, rd, b.floors, false, 1}};
+  }
+  if (b.shape == "U" && b.w >= 12.5 && b.d >= 9.5) {
+    double dm = clamp(b.d * .46, 4.5, b.d - 4.0);
+    double wm = clamp(b.w * .32, 4.0, std::min(dm, (b.w - 3.5) / 2));
+    double rd = b.d - dm;
+    return {{0, b.d / 2 - dm / 2, b.w, dm, b.floors, true, 0},
+            {-b.w / 2 + wm / 2, -b.d / 2 + rd / 2, wm, rd, b.floors, false, 1},
+            {b.w / 2 - wm / 2, -b.d / 2 + rd / 2, wm, rd, b.floors, false, 1}};
+  }
+  if (b.shape == "courtyard" && b.w >= 13.0 && b.d >= 13.0) {
+    double t = clamp(std::min(b.w, b.d) * .28, 4.0, (std::min(b.w, b.d) - 4.0) / 2);
+    double sd = b.d - 2 * t;
+    return {{0, b.d / 2 - t / 2, b.w, t, b.floors, true, 0},
+            {0, -b.d / 2 + t / 2, b.w, t, b.floors, false, 2},
+            {-b.w / 2 + t / 2, 0, t, sd, b.floors, false, 3},
+            {b.w / 2 - t / 2, 0, t, sd, b.floors, false, 3}};
+  }
+  return {{0, 0, b.w, b.d, b.floors, true, 0}};
+}
+
 Vec2 local_point(const Site& b, double u, double v) {
   double c = std::cos(b.yaw), s = std::sin(b.yaw);
   return {b.x + c * u + s * v, b.z - s * u + c * v};
@@ -25,7 +63,12 @@ Vec2 local_point(const Site& b, double u, double v) {
 
 bool occupies(const Site& b, double x, double z, double pad) {
   double dx = x - b.x, dz = z - b.z, c = std::cos(b.yaw), s = std::sin(b.yaw);
-  return std::fabs(c * dx - s * dz) <= b.w / 2 + pad && std::fabs(s * dx + c * dz) <= b.d / 2 + pad;
+  double u = c * dx - s * dz, v = s * dx + c * dz;
+  if (std::fabs(u) > b.w / 2 + pad || std::fabs(v) > b.d / 2 + pad) return false;
+  if (b.shape == "rect") return true;
+  for (const Mass& m : masses_of(b))
+    if (std::fabs(u - m.cx) <= m.w / 2 + pad && std::fabs(v - m.cz) <= m.d / 2 + pad) return true;
+  return false;
 }
 
 // Separating-axis test on two oriented rectangles.
@@ -46,7 +89,7 @@ bool is_fort(const std::string& type) { return kFort.count(type) > 0; }
 
 double floor_y(const Kind& k, int f) { return .3 + (f ? k.ground + (f - 1) * k.storey : 0); }
 
-Plan plan_of(const Kind& k, const Style& s, double w, double d, int floors) {
+Plan plan_of(const Kind& k, const Style& s, double w, double d, int floors, bool with_door) {
   Plan p;
   std::string id = k.id;
   bool barn = id == "barn", chapel = id == "chapel", shop = id == "shop", office = id == "office";
@@ -64,7 +107,7 @@ Plan plan_of(const Kind& k, const Style& s, double w, double d, int floors) {
       double y = floor_y(k, f);
       for (int i = 0; i < nb; ++i) {
         double u = -len / 2 + (i + .5) * bay;
-        if (face == 0 && f == 0) {
+        if (with_door && face == 0 && f == 0) {
           if (i == p.door_bay) {
             p.open.push_back({0, 0, u, y, k.door_w, k.door_h, 1});
             continue;
@@ -93,13 +136,44 @@ Plan plan_of(const Kind& k, const Style& s, double w, double d, int floors) {
   return p;
 }
 
-// Door point, facade summary; call after size, style and floors are set.
+Plan plan_for_mass(const Kind& k, const Style& s, const std::vector<Mass>& masses, size_t index) {
+  const Mass& m = masses[index];
+  Plan p = plan_of(k, s, m.w, m.d, m.floors, m.primary);
+  if (masses.size() == 1) return p;
+  Faces fc{m.cx, m.cz, m.w, m.d};
+  double shutter = s.shutters && k.home && !k.flat ? .5 : 0;
+  std::vector<Opening> kept;
+  kept.reserve(p.open.size());
+  for (const Opening& o : p.open) {
+    bool blocked = false;
+    double half = o.w / 2 + (o.kind == 0 ? shutter : 0) + .25;
+    for (size_t j = 0; j < masses.size() && !blocked; ++j) {
+      if (j == index) continue;
+      const Mass& q = masses[j];
+      for (double du : {-half, 0.0, half}) {
+        P3 pt = fc.at(o.face, o.u + du, 0, .15);
+        if (std::fabs(pt[0] - q.cx) <= q.w / 2 + .2 && std::fabs(pt[2] - q.cz) <= q.d / 2 + .2) blocked = true;
+      }
+    }
+    if (!blocked) kept.push_back(o);
+  }
+  p.open = std::move(kept);
+  std::vector<int> rows;
+  for (const Opening& o : p.open)
+    if (o.kind != 1 && std::find(rows.begin(), rows.end(), o.floor) == rows.end()) rows.push_back(o.floor);
+  p.rows = int(rows.size());
+  return p;
+}
+
+// Door point, facade summary; call after size, style, shape and floors are set.
 void finish(Site& b) {
   const Kind* k = kind_of(b.type);
   if (!k) return;
   int si = std::max(0, style_index(b.style));
-  Plan p = plan_of(*k, kStyles[si], b.w, b.d, b.floors);
-  b.has_door = true, b.door = local_point(b, p.door_u, b.d / 2);
+  const auto masses = masses_of(b);
+  if (masses.size() == 1) b.shape = "rect";
+  Plan p = plan_for_mass(*k, kStyles[si], masses, 0);
+  b.has_door = true, b.door = local_point(b, masses[0].cx + p.door_u, masses[0].cz + masses[0].d / 2);
   Json f = Json::object();
   f["rows"] = p.rows, f["bays"] = p.bays, f["door_bay"] = p.door_bay, f["height"] = p.height;
   if (p.door_gap < 98) f["door_gap"] = p.door_gap;
@@ -110,18 +184,22 @@ Json to_json(const Site& b) {
   Json o = Json::object();
   o["type"] = b.type, o["x"] = b.x, o["z"] = b.z, o["yaw"] = b.yaw, o["w"] = b.w, o["d"] = b.d;
   o["floors"] = b.floors, o["group"] = b.group;
+  if (b.shape != "rect") o["shape"] = b.shape;
+  if (b.shape == "L" && b.mirror) o["mirror"] = b.mirror;
   if (is_fort(b.type)) o["theme"] = b.theme;
   else o["style"] = b.style;
   if (b.has_door) o["door"] = Json::list(std::vector<double>{b.door.x, b.door.z});
   if (!b.facade.is_null()) o["facade"] = b.facade;
+  if (Json wings = wings_of(b); wings.size()) o["wings"] = std::move(wings);
   return o;
 }
 
 Site site_from(const Json& o) {
   Site b;
-  b.type = o.text("type", "house"), b.style = o.text("style", "temperate");
+  b.type = o.text("type", "house"), b.style = o.text("style", "temperate"), b.shape = o.text("shape", "rect");
+  if (!valid_shape(b.shape)) b.shape = "rect";
   b.x = o.num("x", 0), b.z = o.num("z", 0), b.yaw = o.num("yaw", 0), b.w = o.num("w", 4), b.d = o.num("d", 4);
-  b.floors = o.integer("floors", 1), b.theme = o.integer("theme", 0), b.group = o.integer("group", 1);
+  b.floors = o.integer("floors", 1), b.theme = o.integer("theme", 0), b.group = o.integer("group", 1), b.mirror = o.integer("mirror", 0);
   if (o.has("door")) b.has_door = true, b.door = {o.get("door")[0].number(), o.get("door")[1].number()};
   if (o.has("facade")) b.facade = o.get("facade");
   return b;

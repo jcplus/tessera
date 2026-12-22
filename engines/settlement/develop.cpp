@@ -19,6 +19,34 @@ struct Profile {
   LotRules lots;  // farms_from: share of the radius
 };
 
+// How likely each compound massing shape is by building type (remainder is rect).
+struct MassRule {
+  const char* type;
+  double L, T, U, courtyard;
+};
+
+const MassRule kMassRules[] = {
+    {"house", .28, .12, .06, .04},
+    {"farmhouse", .35, .15, .18, .08},
+    {"inn", .25, .15, .25, .15},
+    {"apartment", .25, .10, .25, .20},
+    {"office", .25, .12, .20, .18},
+};
+
+std::string pick_shape(const std::string& type, const std::string& style, Rng& r) {
+  for (const MassRule& m : kMassRules) {
+    if (type != m.type) continue;
+    double court = m.courtyard * (style == "mediterranean" || style == "desert" ? 2.0 : 1.0);
+    double u = r();
+    if (u < court) return "courtyard";
+    if ((u -= court) < m.U) return "U";
+    if ((u -= m.U) < m.T) return "T";
+    if ((u -= m.T) < m.L) return "L";
+    return "rect";
+  }
+  return "rect";
+}
+
 const Profile kProfiles[] = {{"rural", false, 0, 0, 0, false, 12, 20, 0, 0, 4.5, 1.5, {70, 120, 14, 40, 60, 0, 0}},
                              {"village", false, 0, 0, 0, false, 3, 6, 0, 0, 4, .8, {13, 19, 12, 22, 40, .12, .6}},
                              {"town", true, 52, 40, 3, false, 0, 1.2, 9, 13, 2.5, .6, {7, 11, 8, 14, 30, 0, 0}},
@@ -53,7 +81,24 @@ Json Settlement::develop(Context& ctx, const Json& a, std::vector<Site>& sites, 
     if (ps->second.has("population")) population = ps->second.get("population").text("class", population);
   }
   std::string density = a.text("density", "auto"), style = a.text("style", "auto");
-  if (density == "auto") density = population;
+  if (density == "auto") {
+    density = population;
+    // Step down density on steep mountain terrain so grids are not forced onto cliffs.
+    if (g.h) {
+      double ssum = 0;
+      int scnt = 0;
+      const auto& hd = g.h->data;
+      for (int z = 2; z < n - 2; z += 4)
+        for (int x = 2; x < n - 2; x += 4) {
+          const size_t k = size_t(z) * n + x;
+          if (!g.inside[k]) continue;
+          ssum += std::hypot((hd[k + 1] - hd[k - 1]) * .5, (hd[k + n] - hd[k - n]) * .5), ++scnt;
+        }
+      const double mean_slope = scnt ? ssum / scnt : 0;
+      if (mean_slope > .38 && (density == "city" || density == "town")) density = "village";
+      else if (mean_slope > .55 && density == "village") density = "rural";
+    }
+  }
   const Profile* prof = nullptr;
   for (const Profile& p : kProfiles)
     if (density == p.id) prof = &p;
@@ -73,26 +118,55 @@ Json Settlement::develop(Context& ctx, const Json& a, std::vector<Site>& sites, 
   auto rr = [&](double lo, double hi) { return lo + (hi - lo) * r(); };
   bool level = a.flag("level", true), clear = a.flag("clear", true);
   const size_t first_road = roads.size();
-  auto dry = [&](Vec2 p) {
+  auto inside_land = [&](Vec2 p) {
     if (p.x < 1 || p.z < 1 || p.x > n - 2 || p.z > n - 2) return false;
-    int k = ctx.index(p.x, p.z);
-    if (!g.inside[size_t(k)] || (g.dep && g.dep->data[size_t(k)] > .3f)) return false;
+    return g.inside[size_t(ctx.index(p.x, p.z))] != 0;
+  };
+  auto is_wet = [&](Vec2 p) {
+    return g.dep && g.dep->data[size_t(ctx.index(p.x, p.z))] > .3f;
+  };
+  auto near_water = [&](Vec2 p) {
+    if (!g.dep) return false;
+    for (int dz = -3; dz <= 3; ++dz)
+      for (int dx = -3; dx <= 3; ++dx)
+        if (g.dep->data[size_t(ctx.index(p.x + dx, p.z + dz))] > .3f) return true;
+    return false;
+  };
+  auto dry = [&](Vec2 p) {
+    if (!inside_land(p) || is_wet(p)) return false;
     if (!g.h || !prof->grid) return true;  // routed roads already pick their way
     double gx = ctx.height(p.x + 1, p.z) - ctx.height(p.x - 1, p.z), gz = ctx.height(p.x, p.z + 1) - ctx.height(p.x, p.z - 1);
     return std::hypot(gx, gz) / 2 < .3;
   };
-  // Keep only the runs of a line that lie on usable land.
+  // Keep runs on usable land, allowing a bridge across water and its banks between dry ground.
   auto add_runs = [&](const std::vector<Vec2>& line, int cls) {
-    std::vector<Vec2> run;
+    const double span_limit = max_bridge_span(cls);
+    std::vector<Vec2> run, wet_buf;
+    double wet_len = 0;
     auto flush = [&] {
       if (run.size() >= 2 && length(run) >= 12) {
         roads.push_back({cls, kRoads[cls].width, run, group});
       }
       run.clear();
+      wet_buf.clear();
+      wet_len = 0;
     };
     for (const Vec2& p : resample(line, 2)) {
-      if (dry(p)) run.push_back(p);
-      else flush();
+      if (dry(p)) {
+        if (!wet_buf.empty()) {
+          run.insert(run.end(), wet_buf.begin(), wet_buf.end());
+          wet_buf.clear();
+          wet_len = 0;
+        }
+        run.push_back(p);
+      } else if (!run.empty() && inside_land(p) && (is_wet(p) || near_water(p))) {
+        double step = wet_buf.empty() ? std::hypot(p.x - run.back().x, p.z - run.back().z)
+                                      : std::hypot(p.x - wet_buf.back().x, p.z - wet_buf.back().z);
+        if (wet_len + step <= span_limit) {
+          wet_buf.push_back(p);
+          wet_len += step;
+        } else flush();
+      } else flush();
     }
     flush();
   };
@@ -210,6 +284,28 @@ Json Settlement::develop(Context& ctx, const Json& a, std::vector<Site>& sites, 
   std::vector<std::string> specials;
   if (density == "village") specials = {"chapel", "inn", "shop"};
   if (density == "town") specials = {"chapel", "inn"};
+  bool want_mill = (density == "rural" || density == "village" || density == "town") && g.dep;
+  bool want_dock = (density == "village" || density == "town") && g.dep;
+  auto water_at = [&](Vec2 p) {
+    const int px = int(std::lround(p.x)), pz = int(std::lround(p.z));
+    return g.dep && px >= 0 && pz >= 0 && px < n && pz < n && g.dep->data[size_t(pz) * n + px] > .15f;
+  };
+  auto lot_near_water = [&](const Lot& lot) {
+    const double cap = std::min(lot.cap, 40.0), reach = std::max(cap, lot.f) / 2 + 8;
+    const Vec2 mid{lot.p.x + lot.n.x * cap / 2, lot.p.z + lot.n.z * cap / 2};
+    for (double dz = -reach; dz <= reach; dz += 2)
+      for (double dx = -reach; dx <= reach; dx += 2)
+        if (water_at({mid.x + dx, mid.z + dz})) return true;
+    return false;
+  };
+  // Whether a mill or dock standing so has the water where it needs it: a
+  // stream along the wheel on the +X gable, or water under the pier at the back.
+  auto uses_water = [&](const Site& s) {
+    if (s.type == "dock") return water_at(local_point(s, 0, -s.d / 2 - 3.5)) && water_at(local_point(s, 0, -s.d / 2 - 5.2));
+    for (double gap = 1; gap <= 3; ++gap)
+      if (water_at(local_point(s, s.w / 2 + gap, -1.5)) && water_at(local_point(s, s.w / 2 + gap, 1.5))) return true;
+    return false;
+  };
   std::vector<Site> added;
   std::map<std::string, int> rejects;
   // Later tries move the building about its lot and make it smaller.
@@ -218,13 +314,13 @@ Json Settlement::develop(Context& ctx, const Json& a, std::vector<Site>& sites, 
     double w = k.w, d = k.d, set = std::max(.8, rr(prof->set_min, prof->set_max)) + (attempt ? rr(0, attempt) : 0);
     int fl = k.floors;
     bool grid = prof->grid;
-    if (!grid && attempt > 2) set = rr(3, 6);  // closer to the road where the land behind is poor
-    double room = grid ? lot.f : lot.f - 3;
-    if (type == "house") w = rr(7.5, 10.5), d = rr(7, 9), fl = r() < .6 ? 2 : 1;
-    else if (type == "farmhouse") w = rr(11, 14), d = rr(8.5, 10), fl = 2;
+    if (!grid && (attempt > 2 || lot.cap < set + 8.0)) set = std::min(set, std::max(1.8, std::min(rr(2.5, 5.0), lot.cap - 6.5)));
+    double room = grid ? lot.f : (lot.f < 12.0 ? lot.f - 1.4 : lot.f - 3.0);
+    if (type == "house") w = rr(8.0, 11.5), d = rr(7.5, 10.5), fl = r() < .6 ? 2 : 1;
+    else if (type == "farmhouse") w = rr(11.5, 15), d = rr(9.5, 12), fl = 2;
     else if (type == "terrace") w = lot.f, d = rr(prof->depth_min, prof->depth_max), fl = 2 + int(r() * 3);
     else if (type == "shop") w = grid ? lot.f : 9, d = grid ? rr(prof->depth_min, prof->depth_max) : 10, fl = 2 + int(r() * 2);
-    else if (type == "inn") w = grid ? lot.f : 12, d = grid ? rr(prof->depth_min, prof->depth_max) : 10, fl = 3;
+    else if (type == "inn") w = grid ? lot.f : 13, d = grid ? rr(prof->depth_min, prof->depth_max) : 11, fl = 3;
     else if (type == "chapel") w = 9.5, d = 16, fl = 1;
     else if (type == "apartment") w = lot.f - .4, d = rr(14, 20), fl = 5 + int(r() * 6);
     else if (type == "office") {
@@ -244,6 +340,8 @@ Json Settlement::develop(Context& ctx, const Json& a, std::vector<Site>& sites, 
       s.style = type == "office" ? (r() < .6 ? "glass" : "concrete")
                                  : (style == "temperate" || style == "nordic" || style == "alpine") && r() < .7 ? "brick" : "concrete";
     else s.style = town_style;
+    s.shape = pick_shape(type, s.style, r);
+    s.mirror = r() < .5 ? 0 : 1;
     const double out = set + d / 2, along = attempt ? (room - w) / 2 * rr(-1, 1) : 0;
     s.x = lot.p.x + lot.n.x * out + lot.t.x * along, s.z = lot.p.z + lot.n.z * out + lot.t.z * along;
     s.yaw = std::atan2(-lot.n.x, -lot.n.z);
@@ -301,17 +399,62 @@ Json Settlement::develop(Context& ctx, const Json& a, std::vector<Site>& sites, 
     }
     return false;
   };
+  // A mill or dock takes the place and the turn in its lot that bring it to the water.
+  auto settle_by_water = [&](const std::string& type, Lot& lot, double path_width) {
+    const Kind& k = *kind_of(type);
+    const double cap = std::min(lot.cap, 40.0), front = std::atan2(-lot.n.x, -lot.n.z);
+    int tries = 0;
+    for (double size : {1.0, .85, .7})
+      for (int turn : {0, 1, 3, 2})
+        for (double out = .8 + 2.5; out < cap; out += 1)
+          for (double along = -lot.f / 2 + 2.5; along <= lot.f / 2 - 2.5; along += 1) {
+            Site s;
+            s.type = type, s.style = town_style, s.group = group, s.floors = k.floors;
+            s.w = std::floor(k.w * size * 2) / 2, s.d = std::floor(k.d * size * 2) / 2;
+            s.x = lot.p.x + lot.n.x * out + lot.t.x * along, s.z = lot.p.z + lot.n.z * out + lot.t.z * along;
+            s.yaw = front + turn * M_PI / 2;
+            if (!uses_water(s)) continue;
+            finish(s);
+            if (try_site(s, lot, path_width)) {
+              lot.use = type;
+              return true;
+            }
+            if (++tries >= 200) return false;
+          }
+    return false;
+  };
+  int homes = 0;
   for (Lot& lot : lots) {
     if (sites.size() + added.size() >= 2000) {
       ++rejects["limit"];
       break;
     }
-    if (!lot.buildable) continue;
-    Site s;
-    const bool main = lot.cls == (prof->grid ? kArterial : kCountry);
-    if (!specials.empty() && lot.dist < .45 * R && (main || prof->grid) && settle(specials.front(), lot, 1.6, s)) {
-      specials.erase(specials.begin());
+    if (!lot.buildable) {
+      if ((density == "rural" || density == "village") && lot.area >= 35 && lot.use.empty()) lot.use = "field";
       continue;
+    }
+    Site s;
+    if (homes >= 2 && (want_mill || want_dock) && lot_near_water(lot)) {
+      if (want_mill && settle_by_water("mill", lot, 1.8)) { want_mill = false; continue; }
+      if (want_dock && settle_by_water("dock", lot, 2.0)) { want_dock = false; continue; }
+    }
+    // Outer peripheral lots in rural/village become cultivated fields when spaced away from core houses.
+    if (homes >= 2 && (density == "rural" || density == "village") && lot.dist > .62 * R && lot.area >= 60 && r() < .35) {
+      lot.use = "field";
+      continue;
+    }
+    const bool main = lot.cls == (prof->grid ? kArterial : kCountry);
+    const bool special_spot = (main || prof->grid) ? lot.dist < .55 * R : (density == "village" && lot.dist < .75 * R);
+    if (homes >= 2 && !specials.empty() && special_spot) {
+      bool placed = false;
+      for (size_t si = 0; si < specials.size(); ++si) {
+        if (settle(specials[si], lot, 1.6, s)) {
+          specials.erase(specials.begin() + ptrdiff_t(si));
+          placed = true;
+          break;
+        }
+      }
+      if (placed) continue;
     }
     std::string type;
     if (density == "rural") type = r() < .8 ? "farmhouse" : "house";
@@ -320,9 +463,14 @@ Json Settlement::develop(Context& ctx, const Json& a, std::vector<Site>& sites, 
     else type = lot.dist < .45 * R ? (r() < .85 ? "office" : "apartment") : (r() < .8 ? "apartment" : "office");
     bool farm = type == "farmhouse";
     if (!settle(type, lot, farm ? 3 : 1.6, s)) {
-      ++rejects[issue];
-      continue;
+      if (farm && settle("house", lot, 1.6, s)) farm = false;
+      else {
+        if ((density == "rural" || density == "village") && lot.area >= 45 && lot.use.empty()) lot.use = "field";
+        ++rejects[issue];
+        continue;
+      }
     }
+    if (type == "house" || type == "farmhouse" || type == "terrace" || type == "apartment") ++homes;
     if (farm) {  // a barn beside the farmhouse, its doors to the road as well
       const Site home = s;
       for (int i = 0; i < 6; ++i) {

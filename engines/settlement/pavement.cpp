@@ -65,6 +65,9 @@ class Pavement {
 
   Pavement(const Context& ctx, const std::vector<Road>& roads, const std::vector<Site>& sites) : ctx_(ctx), roads_(roads), n_(ctx.n), blocks(ctx.n) {
     for (const Road& r : roads) wear_.push_back(wear_of(r));
+    bridged_.assign(size_t(n_) * n_, 0);
+    for (const Bridge& br : find_bridges(ctx, roads))
+      for (const Area& a : fill_band(n_, br.path, br.width / 2 + 1.5)) bridged_[size_t(a.k)] = 1;
     find_near();
     combine();
     for (const Site& s : sites) {
@@ -147,6 +150,7 @@ class Pavement {
   };
 
   std::vector<double> wear_;
+  std::vector<uint8_t> bridged_;
   std::vector<uint32_t> start_;
   std::vector<Near> near_;
   std::vector<float> drive_, walk_;  // metres inside any carriage; inside any road with pavements
@@ -186,9 +190,10 @@ class Pavement {
       return {clamp(u.x + (v.x - u.x) * f - dz / l * o, 0, limit), clamp(u.z + (v.z - u.z) * f + dx / l * o, 0, limit)};
     }
   };
-  // On this road and away from any crossing.
+  // On this road and away from any crossing or bridge deck.
   bool clear(int road, Vec2 p, double room) const {
     int k = ctx_.index(p.x, p.z);
+    if (bridged_[size_t(k)]) return false;
     const Near* me = at(k, road);
     if (!me || me->carriage < -.3f) return false;
     for (const Near& q : near(k))
@@ -624,12 +629,17 @@ class Pavement {
     }
     if (!any) return;
     const Channel *h = ctx_.find("terrain.height"), *water = ctx_.find("hydro.depth");
+    bool on_bridge = false;
     for (int i = 0; i < 3; ++i) {
       size_t k = size_t(t.v[i]);
       double deep = water ? water->data[k] : 0;
       t.y[i] = h ? h->data[k] : 0;
-      if (deep > kWet) t.y[i] += deep + .5, t.deck = true;  // a plain deck over water
+      if (deep > kWet) {
+        t.y[i] += deep + .5, t.deck = true;
+        on_bridge |= bridged_[k] != 0;
+      }
     }
+    if (on_bridge) return;  // drawn by present_bridges instead of a flat deck
     Piece p = Piece::whole().keep(e, 1);
     share(t, p.keep(d, 1), true);
     Piece rest = p.keep(d, -1), raised = rest.keep(w, 1);
@@ -680,6 +690,7 @@ void present_roads(const Context& ctx, const std::vector<Road>& roads, const std
   Pavement p(ctx, roads, sites);
   Mesh m = p.mesh();
   m.name = "settlement.roads";
+  m.material = {.78f, 0, 0, .35f};
   if (!m.indices.empty()) scene.add(std::move(m));
   auto stones = p.stones();
   if (stones.empty()) return;

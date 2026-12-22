@@ -117,20 +117,44 @@ using namespace metal;
 #undef SURFACE_LAWS
                            R"(
 struct Map { float4 x, y, z, info; };
+struct Inst { float4 r0, r1, r2, r3; };
 // eye.w: the gain of the exposure.
 struct U { float4x4 vp; float4 eye; float4 sun; float4 sky; float4 ground; float4 sunc; float4 fog; Map open; float4 window; float4 slant; float4 even; float4 gas; float4 haze; float4 rim; };
 struct V { float4 pos [[position]]; float3 n; float3 c; float3 w; float3 face [[flat]]; float film; float4 mat; };
-static float3 at(device const float* v, uint id) { return float3(v[id * 14], v[id * 14 + 1], v[id * 14 + 2]); }
+static float3 world_pos(device const float* v, uint id, Inst in) {
+  float3 p = float3(v[id * 14], v[id * 14 + 1], v[id * 14 + 2]) * in.r1.xyz;
+  float rx = in.r0.w * p.x + in.r1.w * p.z, rz = -in.r1.w * p.x + in.r0.w * p.z;
+  p = float3(rx + in.r0.x, p.y + in.r0.y, rz + in.r0.z);
+  if (in.r3.z > 0.0 && p.y - in.r0.y > 0.0) {
+    float lean = in.r3.x * in.r3.x + in.r3.y * in.r3.y;
+    float u = min(1.0, (p.y - in.r0.y) / in.r3.z), bent = u * u * (1.5 - 0.5 * u);
+    p.x += in.r3.x * bent; p.z += in.r3.y * bent; p.y -= 0.6 * lean / in.r3.z * bent * bent / max(u, 0.05);
+  }
+  return p;
+}
+static float3 world_norm(device const float* v, uint id, Inst in) {
+  float3 n = float3(v[id * 14 + 3], v[id * 14 + 4], v[id * 14 + 5]) / in.r1.xyz;
+  float rnx = in.r0.w * n.x + in.r1.w * n.z, rnz = -in.r1.w * n.x + in.r0.w * n.z;
+  n = float3(rnx, n.y, rnz);
+  float py = v[id * 14 + 1] * in.r1.y;
+  if (in.r3.z > 0.0 && py > 0.0) {
+    float u = min(1.0, py / in.r3.z), by = (3.0 * u - 1.5 * u * u) / in.r3.z;
+    n.y -= by * (n.x * in.r3.x + n.z * in.r3.y);
+  }
+  return n;
+}
 static float3 project(constant Map& m, float3 p) { return float3(dot(m.x.xyz, p) + m.x.w, dot(m.y.xyz, p) + m.y.w, dot(m.z.xyz, p) + m.z.w); }
-vertex float4 map_vs(uint id [[vertex_id]], device const float* v [[buffer(0)]], constant Map& m [[buffer(1)]]) {
-  float3 q = project(m, at(v, id));
+vertex float4 map_vs(uint id [[vertex_id]], uint iid [[instance_id]], device const float* v [[buffer(0)]], constant Map& m [[buffer(1)]], device const Inst* inst [[buffer(2)]]) {
+  float3 q = project(m, world_pos(v, id, inst[iid]));
   return float4(q.x / m.info.x * 2 - 1, 1 - q.y / m.info.x * 2, q.z, 1);
 }
-vertex V vs(uint id [[vertex_id]], device const float* v [[buffer(0)]], constant U& u [[buffer(1)]]) {
-  V o; device const float* p = v + id * 14; uint t = id / 3 * 3;
-  o.w = float3(p[0], p[1], p[2]); o.n = float3(p[3], p[4], p[5]); o.c = float3(p[6], p[7], p[8]); o.film = p[9];
+vertex V vs(uint id [[vertex_id]], uint iid [[instance_id]], device const float* v [[buffer(0)]], constant U& u [[buffer(1)]], device const Inst* inst [[buffer(2)]]) {
+  V o; device const float* p = v + id * 14; uint t = id / 3 * 3; Inst in = inst[iid];
+  o.w = world_pos(v, id, in); o.n = world_norm(v, id, in);
+  o.c = float3(p[6], p[7], p[8]) * in.r2.xyz; o.film = p[9] + in.r2.w;
   o.mat = float4(p[10], p[11], p[12], p[13]);
-  o.face = cross(at(v, t + 1) - at(v, t), at(v, t + 2) - at(v, t));
+  float3 p0 = world_pos(v, t, in), p1 = world_pos(v, t + 1, in), p2 = world_pos(v, t + 2, in);
+  o.face = cross(p1 - p0, p2 - p0);
   o.pos = u.vp * float4(o.w, 1);
   o.pos.z = (o.pos.z + o.pos.w) * .5;  // the matrix gives depth -1..1, this device clips to 0..1
   return o;
@@ -189,7 +213,7 @@ fragment float4 fs(V i [[stage_in]], constant U& u [[buffer(1)]], device const f
   float3 direct = u.sunc.rgb * (max(0.0, u.sun.y) * .95 * cloud), dim = u.sky.rgb * .434;
   float3 thrown = u.ground.rgb * (dim + direct * glow((constant float*)&u.open, open, sunmap, i.w, n)) / max(dim + direct, 1e-6);
   thrown *= min(.5 + .5 * i.c / float3(.27, .24, .20), 1.0);
-  float3 c = surface_light(around, i.c, i.mat, n, normalize(toEye), u.sun.xyz, u.sunc.rgb * (.95 * shade * cloud), u.sky.rgb, thrown, sees, lamplight(around, i.w, n));
+  float3 c = surface_light(around, i.c, i.mat, n, normalize(toEye), u.sun.xyz, u.sunc.rgb * (.95 * shade * cloud), u.sky.rgb, thrown, sees, lamplight(around, (constant float*)&u.open, open, i.w, n));
   float4 wet = shine(around, (constant float*)&u.open, open, i.w, n, normalize(toEye), length(toEye), i.film, u.sun.xyz, u.sunc.rgb * (shade * cloud),
                      u.ground.rgb * .3 + direct * .06);
   c = (mix(c * wet.w + wet.rgb, far, f) * fog.w + fog.rgb) * u.eye.w;
@@ -207,17 +231,19 @@ class Render : public Engine {
     d["name"] = "render";
     d["version"] = kVersion;
     d["summary"] = "Shared renderer: draws render packets from all engines to PNG, CPU or GPU.";
-    d["reads"] = Json::list(std::vector<std::string>{"render packets from every presenting engine", "weather.state", "weather.mist"});
-    d["writes"] = Json::list(std::vector<std::string>{"render.exposure"});
+    d["reads"] = Json::list(std::vector<std::string>{"render packets from every presenting engine", "planet.state", "terrain.height", "weather.state", "weather.mist"});
+    declare(d, R"J({
+      "render.exposure":{"kind":"object","for":"internal","holds":{"stops":"gain the eye has adapted to","target":"gain asked for by the meter",
+        "metered":"mean of the picture, stops"},"when":"render.image with exposure auto"}})J");
     d["presents"] = false;
-    d["gpu"] = "Metal 4x MSAA or Vulkan compute raster";
+    d["gpu"] = "Metal or Vulkan compute raster, four samples to a pixel";
     Json& o = d["ops"];
     o["image"] = op_spec("Render the current world (or submitted meshes) to an image.", Json::parse(R"({
       "width":"default 1280","height":"default 800","yaw":"degrees around the target, default 20",
       "pitch":"degrees above the horizon, default 38","distance":"metres, default 1.2 x size",
       "target":"[x,y,z], default world centre","fov":"degrees, default 37","projection":"perspective|orthographic",
       "supersample":"cpu antialiasing factor 1..4, default 2","path":"write a PNG here",
-      "encode":"base64 to return the PNG inline","fog":"exp2 density, default 0.55/distance, scaled by weather","shadows":"samples per side of each cascade of the sun's shadow, 256..8192, 0 for none, default 2048","cascades":"cascades of the sun's shadow, nearest first, 1..4, default 4; the last holds all in view","exposure":"stops of gain, -16..16, default 0; or \"auto\" to meter the picture","compensation":"auto: stops added to the metered gain, -16..16, default 0","limits":"auto: [least, most] stops of gain, default [-2, 1.5], so that night stays darker than day","low":"auto: share of the darkest pixels left out of the meter, default 0.1","high":"auto: share of pixels up to the brightest counted, default 0.9","seconds":"auto: since the last picture; the eye adapts from render.exposure towards the meter, 0 at once, default 0","brighter":"auto: rate per second at which the eye adapts to more light, default 3","darker":"auto: rate per second at which it adapts to less, default 1","occlusion":"0..1 darkening where the sky is hidden, default 0.75","cloud_scale":"pixels to a ray through the clouds, each way, 1..8, default 2","ignore_weather":"use the fixed daylight instead of weather.state, default false"})"));
+      "encode":"base64 to return the PNG inline","fog":"exp2 density per metre, default 0.55/(1.2 x size), the same from any camera distance, scaled by weather","shadows":"samples per side of each cascade of the sun's shadow, 256..8192, 0 for none, default 2048","cascades":"cascades of the sun's shadow, nearest first, 1..4, default 4; the last holds all in view","exposure":"stops of gain, -16..16, default 0; or \"auto\" to meter the picture","compensation":"auto: stops added to the metered gain, -16..16, default 0","limits":"auto: [least, most] stops of gain, default [-2, 1.5], so that night stays darker than day","low":"auto: share of the darkest pixels left out of the meter, default 0.1","high":"auto: share of pixels up to the brightest counted, default 0.9","seconds":"auto: since the last picture; the eye adapts from render.exposure towards the meter, 0 at once, default 0","brighter":"auto: rate per second at which the eye adapts to more light, default 3","darker":"auto: rate per second at which it adapts to less, default 1","occlusion":"0..1 darkening where the sky is hidden, default 0.75","cloud_scale":"pixels to a ray through the clouds, each way, 1..8, default 2","reuse_clouds":"reuse previous frame's cloud rays in consecutive views, default false","ignore_weather":"use the fixed daylight instead of weather.state, default false"})"));
     o["submit"] = op_spec("Add meshes or posed bodies for standalone use (no other engines needed).", Json::parse(R"J({"meshes":"[{name, positions[], colors[], indices[], material: {roughness, metal, sheen, specular} 0..1 each, default a plain matte surface}]","bodies":"[{body: preset name or {preset|archetype, params, colors, pattern}, x, y, z, yaw (degrees), clip, time (seconds)}]","plants":"[{plant: preset name or {preset|archetype, params, colors}, variant, x, y, z, yaw (degrees), clip: calm|breeze|gale (sway, not for succulents), time (seconds)}]"})J"));
     o["clear"] = op_spec("Drop submitted meshes.", Json());
     return d;
@@ -230,6 +256,21 @@ class Render : public Engine {
       return Json::object();
     }
     if (op == "submit") {
+      if (a.flag("clear", false)) {
+        extra_.meshes.clear();
+        extra_.instances.clear();
+      }
+      std::map<const Mesh*, std::string> submitted;
+      auto share = [&](const std::shared_ptr<const Mesh>& cached, const char* prefix) -> const std::string& {
+        auto [it, added] = submitted.emplace(cached.get(), "");
+        if (added) {
+          Mesh mesh = *cached;
+          mesh.name = std::string(prefix) + std::to_string(extra_.meshes.size());
+          it->second = mesh.name;
+          extra_.add(std::move(mesh));
+        }
+        return it->second;
+      };
       for (const auto& m : a.get("meshes").items()) {
         Mesh mesh;
         mesh.name = m.text("name", "mesh" + std::to_string(extra_.meshes.size()));
@@ -255,29 +296,33 @@ class Render : public Engine {
       }
       for (const auto& e : a.get("bodies").items()) {
         Design d = body::read(e.has("body") ? e.get("body") : e);
-        Mesh mesh = *body::cached(d);
-        mesh.name = "body." + std::to_string(extra_.meshes.size());
+        auto cached = body::cached(d);
+        const std::string& name = share(cached, "body.");
         Instance in;
         in.x = float(e.num("x", 0)), in.z = float(e.num("z", 0)), in.y = float(e.num("y", 0));
         in.yaw = float(e.num("yaw", 0) * 3.14159265358979 / 180);
+        float sc = float(e.num("scale", 1));
+        in.sx = in.sy = in.sz = sc;
         std::string clip = e.text("clip", "");
-        if (!clip.empty() && (in.clip = mesh.skin->clip(clip)) < 0) throw Error("no clip '" + clip + "' for this body");
+        if (!clip.empty() && (in.clip = cached->skin->clip(clip)) < 0) throw Error("no clip '" + clip + "' for this body");
         in.time = float(e.num("time", 0));
-        extra_.instances[mesh.name].push_back(in);
-        extra_.add(std::move(mesh));
+        in.foot_l = float(e.num("foot_l", 0)), in.foot_r = float(e.num("foot_r", 0));
+        extra_.instances[name].push_back(in);
       }
       for (const auto& e : a.get("plants").items()) {
         Design d = plant::read(e.has("plant") ? e.get("plant") : e);
-        Mesh mesh = *plant::cached(d, uint32_t(std::max(0, e.integer("variant", 0))));
-        mesh.name = "plant." + std::to_string(extra_.meshes.size());
+        auto cached = plant::cached(d, uint32_t(std::max(0, e.integer("variant", 0))));
+        const std::string& name = share(cached, "plant.");
         Instance in;
         in.x = float(e.num("x", 0)), in.z = float(e.num("z", 0)), in.y = float(e.num("y", 0));
         in.yaw = float(e.num("yaw", 0) * 3.14159265358979 / 180);
+        float sc = float(e.num("scale", 1));
+        in.sx = in.sy = in.sz = sc;
         std::string clip = e.text("clip", "");
-        if (!clip.empty() && (!mesh.skin || (in.clip = mesh.skin->clip(clip)) < 0)) throw Error("no clip '" + clip + "' for this plant");
+        if (!clip.empty() && (!cached->skin || (in.clip = cached->skin->clip(clip)) < 0)) throw Error("no clip '" + clip + "' for this plant");
         in.time = float(e.num("time", 0));
-        extra_.instances[mesh.name].push_back(in);
-        extra_.add(std::move(mesh));
+        in.foot_l = float(e.num("foot_l", 0)), in.foot_r = float(e.num("foot_r", 0));
+        extra_.instances[name].push_back(in);
       }
       Json r = Json::object();
       r["meshes"] = extra_.meshes.size();
@@ -288,7 +333,7 @@ class Render : public Engine {
   }
 
   void present(Context&, Scene& scene) override {
-    for (const auto& m : extra_.meshes) scene.meshes.push_back(m);
+    for (const auto& m : extra_.meshes) scene.add(m);
     for (const auto& [name, list] : extra_.instances) {
       auto& to = scene.instances[name];
       to.insert(to.end(), list.begin(), list.end());
@@ -317,41 +362,120 @@ class Render : public Engine {
     bool parallel = false;
   };
 
-  // World-space triangles, kVertex floats per vertex, in three runs:
-  // in view without a shadow, in view casting one, and out of view casting
-  // one into it.
+  // Per-instance transform and tint (64 bytes, shared layout with Metal/Vulkan).
+  struct InstData {
+    float x = 0, y = 0, z = 0, c = 1;       // pos + cos(yaw)
+    float sx = 1, sy = 1, sz = 1, sn = 0;   // scale + sin(yaw)
+    float r = 1, g = 1, b = 1, film = 0;    // tint + extra film
+    float lean_x = 0, lean_z = 0, tall = 0, pad = 0;
+  };
+  static_assert(sizeof(InstData) == 64);
+
+  static inline void xform_pos(const float* src, const InstData& in, float out[3]) {
+    float x = src[0] * in.sx, y = src[1] * in.sy, z = src[2] * in.sz;
+    float rx = in.c * x + in.sn * z, rz = -in.sn * x + in.c * z;
+    x = rx + in.x, y += in.y, z = rz + in.z;
+    if (in.tall > 0 && y - in.y > 0) {
+      const float lean = in.lean_x * in.lean_x + in.lean_z * in.lean_z;
+      const float u = std::min(1.f, (y - in.y) / in.tall), bent = u * u * (1.5f - .5f * u);
+      x += in.lean_x * bent, z += in.lean_z * bent, y -= .6f * lean / in.tall * bent * bent / std::max(u, .05f);
+    }
+    out[0] = x, out[1] = y, out[2] = z;
+  }
+  static inline void xform_vertex(const float* src, const InstData& in, float dst[kVertex]) {
+    float x = src[0] * in.sx, y = src[1] * in.sy, z = src[2] * in.sz;
+    float nx = src[3] / in.sx, ny = src[4] / in.sy, nz = src[5] / in.sz;
+    float rx = in.c * x + in.sn * z, rz = -in.sn * x + in.c * z;
+    float rnx = in.c * nx + in.sn * nz, rnz = -in.sn * nx + in.c * nz;
+    x = rx + in.x, y += in.y, z = rz + in.z;
+    nx = rnx, nz = rnz;
+    if (in.tall > 0 && y - in.y > 0) {
+      const float lean = in.lean_x * in.lean_x + in.lean_z * in.lean_z;
+      const float u = std::min(1.f, (y - in.y) / in.tall), bent = u * u * (1.5f - .5f * u), by = (3 * u - 1.5f * u * u) / in.tall;
+      x += in.lean_x * bent, z += in.lean_z * bent, y -= .6f * lean / in.tall * bent * bent / std::max(u, .05f);
+      ny -= by * (nx * in.lean_x + nz * in.lean_z);
+    }
+    dst[0] = x, dst[1] = y, dst[2] = z;
+    dst[3] = nx, dst[4] = ny, dst[5] = nz;
+    dst[6] = src[6] * in.r, dst[7] = src[7] * in.g, dst[8] = src[8] * in.b;
+    dst[9] = src[9] + in.film;
+    dst[10] = src[10], dst[11] = src[11], dst[12] = src[12], dst[13] = src[13];
+  }
+
+  // Instanced scene geometry: each unique mesh (or unique posed skin bucket) is
+  // stored once in local space in `vertices`, and drawn via `view_draws` and
+  // `shadow_draws` referencing per-instance transforms in `instances`.
   class Triangles {
    public:
-    std::vector<float> data;
-    size_t plain = 0, seen = 0;  // where the first and second run end, in floats
-    bool wet = false;            // whether any of them has water on it
+    struct Bounds {
+      float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+    };
+    std::vector<float> vertices;         // unique local vertices, kVertex floats each
+    std::vector<InstData> instances;     // [0] is identity for non-instanced meshes
+    std::vector<gpu::Draw> view_draws;   // visible draws
+    std::vector<gpu::Draw> shadow_draws; // visible + hidden shadow casters
+    std::vector<Bounds> view_bounds;     // local AABB per view draw
+    std::vector<Bounds> shadow_bounds;   // local AABB per shadow draw
+    bool wet = false;                    // whether any drawn object has water on it
+
+    size_t view_triangles() const {
+      size_t n = 0;
+      for (const auto& dr : view_draws) n += size_t(dr.vertex_count / 3) * dr.instance_count;
+      return n;
+    }
+    size_t unique_triangles() const { return vertices.size() / kTriangle; }
+    size_t view_instances() const {
+      size_t n = 0;
+      for (const auto& dr : view_draws) n += dr.instance_count;
+      return n;
+    }
 
     Triangles(const Scene& scene, const M4& vp) : vp_(vp) {
+      instances.push_back(InstData{});  // identity instance at index 0
       for (bool casts : {false, true}) {
         for (const Mesh& m : scene.meshes) {
-          if (m.casts_shadow != casts) continue;
+          if (m.casts_shadow != casts || m.indices.empty()) continue;
           auto it = scene.instances.find(m.name);
           if (it == scene.instances.end()) {
-            emit(m, nullptr);
+            const Slot slot = slot_of(m, {-1, 0, 0, 0});
+            gpu::Draw dr{slot.first_vertex, slot.vertex_count, 0, 1};
+            view_draws.push_back(dr), view_bounds.push_back(slot.bounds);
+            if (casts) shadow_draws.push_back(dr), shadow_bounds.push_back(slot.bounds);
             continue;
           }
           double reach = 0;  // farthest vertex from the instance's origin
           for (size_t i = 0; i + 2 < m.positions.size(); i += 3)
             reach = std::max(reach, std::hypot(double(m.positions[i]), double(m.positions[i + 1]), double(m.positions[i + 2])));
+          std::map<PoseKey, std::vector<InstData>> buckets;
           for (const Instance& s : it->second) {
             double r = reach * std::max({s.sx, s.sy, s.sz}) + 1 + std::hypot(s.lean_x, s.lean_z);
-            if (in_view(s, r)) emit(m, &s);
+            if (in_view(s, r)) buckets[pose_key(m, s)].push_back(pack_inst(m, s));
             else if (casts) hidden_.push_back({&m, &s, r});
           }
+          for (auto& [key, list] : buckets) {
+            const Slot slot = slot_of(m, key);
+            const uint32_t first = uint32_t(instances.size()), count = uint32_t(list.size());
+            instances.insert(instances.end(), list.begin(), list.end());
+            gpu::Draw dr{slot.first_vertex, slot.vertex_count, first, count};
+            view_draws.push_back(dr), view_bounds.push_back(slot.bounds);
+            if (casts) shadow_draws.push_back(dr), shadow_bounds.push_back(slot.bounds);
+          }
         }
-        (casts ? seen : plain) = data.size();
       }
     }
     // Adds the casters outside the view for which the test holds.
     template <class Test>
     void add_hidden(Test test) {
+      std::map<std::pair<const Mesh*, PoseKey>, std::vector<InstData>> buckets;
       for (const auto& h : hidden_)
-        if (test(*h.s, h.r)) emit(*h.m, h.s);
+        if (test(*h.s, h.r)) buckets[{h.m, pose_key(*h.m, *h.s)}].push_back(pack_inst(*h.m, *h.s));
+      for (auto& [mp, list] : buckets) {
+        const Slot slot = slot_of(*mp.first, mp.second);
+        const uint32_t first = uint32_t(instances.size()), count = uint32_t(list.size());
+        instances.insert(instances.end(), list.begin(), list.end());
+        shadow_draws.push_back(gpu::Draw{slot.first_vertex, slot.vertex_count, first, count});
+        shadow_bounds.push_back(slot.bounds);
+      }
     }
 
    private:
@@ -360,12 +484,15 @@ class Render : public Engine {
       const Instance* s;
       double r;
     };
+    struct Slot {
+      uint32_t first_vertex = 0, vertex_count = 0;
+      Bounds bounds;
+    };
+    using PoseKey = std::tuple<int, int, int, int>;
     using Posed = std::pair<std::vector<float>, std::vector<float>>;
     M4 vp_;
     std::vector<Hidden> hidden_;
-    // Rigged meshes are posed per instance; poses are shared within one of
-    // 32 steps of a clip.
-    std::map<std::tuple<const Mesh*, int, int>, Posed> poses_;
+    std::map<std::pair<const Mesh*, PoseKey>, Slot> slots_;
     std::map<const Mesh*, float> tops_;
 
     float top_of(const Mesh& m) {
@@ -381,51 +508,70 @@ class Render : public Engine {
       double w = clip[3];
       return !(w < -r || clip[0] < -w - r * 2 || clip[0] > w + r * 2 || clip[1] < -w - r * 2 || clip[1] > w + r * 2);
     }
-    const Posed* posed_of(const Mesh& m, const Instance* s) {
-      if (!m.skin || !s || s->clip < 0 || size_t(s->clip) >= m.skin->clips.size()) return nullptr;
-      const Clip& c = m.skin->clips[size_t(s->clip)];
-      double f = std::fmod(s->time / std::max(1e-3f, c.duration), 1.0);
-      int step = int(std::floor((f < 0 ? f + 1 : f) * 32)) % 32;
-      auto key = std::make_tuple(&m, s->clip, step);
-      auto it = poses_.find(key);
-      if (it == poses_.end()) {
-        Posed pn;
-        posed(m, pose_of(*m.skin, s->clip, step / 32.0 * c.duration), pn.first, pn.second);
-        it = poses_.emplace(key, std::move(pn)).first;
+
+    static PoseKey pose_key(const Mesh& m, const Instance& s) {
+      if (!m.skin) return {-1, 0, 0, 0};
+      const bool has_clip = s.clip >= 0 && size_t(s.clip) < m.skin->clips.size();
+      const bool has_ik = std::fabs(s.foot_l) > 1e-3f || std::fabs(s.foot_r) > 1e-3f;
+      if (!has_clip && !has_ik) return {-1, 0, 0, 0};
+      int step = 0;
+      if (has_clip) {
+        const Clip& c = m.skin->clips[size_t(s.clip)];
+        double f = std::fmod(s.time / std::max(1e-3f, c.duration), 1.0);
+        step = int(std::floor((f < 0 ? f + 1 : f) * 32)) % 32;
       }
-      return &it->second;
+      const int fl_bin = has_ik ? int(std::lround(s.foot_l * 50.f)) : 0;
+      const int fr_bin = has_ik ? int(std::lround(s.foot_r * 50.f)) : 0;
+      return {has_clip ? s.clip : -1, step, fl_bin, fr_bin};
     }
-    void emit(const Mesh& m, const Instance* s) {
-      float c = s ? std::cos(s->yaw) : 1, sn = s ? std::sin(s->yaw) : 0;
-      bool has_n = m.normals.size() == m.positions.size(), has_c = m.colors.size() == m.positions.size();
-      const Posed* pn = posed_of(m, s);
+
+    InstData pack_inst(const Mesh& m, const Instance& s) {
+      InstData in;
+      in.x = s.x, in.y = s.y, in.z = s.z, in.c = std::cos(s.yaw);
+      in.sx = s.sx, in.sy = s.sy, in.sz = s.sz, in.sn = std::sin(s.yaw);
+      in.r = s.r, in.g = s.g, in.b = s.b, in.film = s.film;
+      in.lean_x = s.lean_x, in.lean_z = s.lean_z;
+      const float lean = s.lean_x * s.lean_x + s.lean_z * s.lean_z;
+      in.tall = lean > 0 ? top_of(m) * s.sy : 0;
+      wet |= s.film > 0;
+      return in;
+    }
+
+    Slot slot_of(const Mesh& m, const PoseKey& key) {
+      auto it = slots_.find({&m, key});
+      if (it != slots_.end()) return it->second;
+      Posed pn;
+      const bool use_pose = m.skin && (std::get<0>(key) >= 0 || std::get<2>(key) != 0 || std::get<3>(key) != 0);
+      if (use_pose) {
+        const int clip = std::get<0>(key), step = std::get<1>(key), fl_bin = std::get<2>(key), fr_bin = std::get<3>(key);
+        double t_sample = clip >= 0 ? step / 32.0 * m.skin->clips[size_t(clip)].duration : 0.0;
+        Pose pose = pose_of(*m.skin, clip, t_sample);
+        if (fl_bin != 0 || fr_bin != 0) solve_foot_ik(*m.skin, pose, fl_bin * .02f, fr_bin * .02f);
+        posed(m, pose, pn.first, pn.second);
+      }
+      const std::vector<float>& P = use_pose ? pn.first : m.positions;
+      const std::vector<float>& N = use_pose ? pn.second : m.normals;
+      const bool has_n = N.size() == P.size(), has_c = m.colors.size() == m.positions.size();
       const bool has_f = m.film.size() * 3 == m.positions.size(), has_m = m.materials.size() * 3 == m.positions.size() * 4;
       const float own[4] = {m.material.roughness, m.material.metal, m.material.sheen, m.material.specular};
-      wet |= has_f || (s && s->film > 0);
-      // Wind bends what stands from the foot up; it keeps its length.
-      const float lean = s ? s->lean_x * s->lean_x + s->lean_z * s->lean_z : 0, tall = lean > 0 ? top_of(m) * s->sy : 0;
-      const std::vector<float>& P = pn ? pn->first : m.positions;
-      const std::vector<float>& N = pn ? pn->second : m.normals;
+      wet |= has_f;
+      Slot slot;
+      slot.first_vertex = uint32_t(vertices.size() / kVertex);
+      slot.vertex_count = uint32_t(m.indices.size());
+      vertices.reserve(vertices.size() + m.indices.size() * kVertex);
       for (uint32_t idx : m.indices) {
         float x = P[idx * 3], y = P[idx * 3 + 1], z = P[idx * 3 + 2];
         float nx = has_n ? N[idx * 3] : 0, ny = has_n ? N[idx * 3 + 1] : 1, nz = has_n ? N[idx * 3 + 2] : 0;
         float r = has_c ? m.colors[idx * 3] : .7f, g = has_c ? m.colors[idx * 3 + 1] : .7f, b = has_c ? m.colors[idx * 3 + 2] : .7f;
         if (m.glows) nx = ny = nz = 0;  // not lit, see shade()
-        if (s) {
-          x *= s->sx, y *= s->sy, z *= s->sz;
-          nx /= s->sx, ny /= s->sy, nz /= s->sz;
-          float rx = c * x + sn * z, rz = -sn * x + c * z, rnx = c * nx + sn * nz, rnz = -sn * nx + c * nz;
-          x = rx + s->x, y += s->y, z = rz + s->z, nx = rnx, nz = rnz;
-          r *= s->r, g *= s->g, b *= s->b;
-          if (tall > 0 && y - s->y > 0) {
-            const float u = std::min(1.f, (y - s->y) / tall), bent = u * u * (1.5f - .5f * u), by = (3 * u - 1.5f * u * u) / tall;
-            x += s->lean_x * bent, z += s->lean_z * bent, y -= .6f * lean / tall * bent * bent / std::max(u, .05f);
-            ny -= by * (nx * s->lean_x + nz * s->lean_z);
-          }
-        }
         const float* mat = has_m ? &m.materials[size_t(idx) * 4] : own;
-        data.insert(data.end(), {x, y, z, nx, ny, nz, r, g, b, (has_f ? m.film[idx] : 0) + (s ? s->film : 0), mat[0], mat[1], mat[2], mat[3]});
+        slot.bounds.lo[0] = std::min(slot.bounds.lo[0], x), slot.bounds.hi[0] = std::max(slot.bounds.hi[0], x);
+        slot.bounds.lo[1] = std::min(slot.bounds.lo[1], y), slot.bounds.hi[1] = std::max(slot.bounds.hi[1], y);
+        slot.bounds.lo[2] = std::min(slot.bounds.lo[2], z), slot.bounds.hi[2] = std::max(slot.bounds.hi[2], z);
+        vertices.insert(vertices.end(), {x, y, z, nx, ny, nz, r, g, b, has_f ? m.film[idx] : 0.f, mat[0], mat[1], mat[2], mat[3]});
       }
+      slots_.emplace(std::make_pair(&m, key), slot);
+      return slot;
     }
   };
 
@@ -458,21 +604,38 @@ class Render : public Engine {
     Extent along, above;
     double near = 1e30, far = 0;  // metres along the view to what is in it
     const M4& m = fr.vp;
-    for (size_t t = 0; t + kTriangle <= tris.seen; t += kTriangle) {
-      int out = 31;  // sides of the view all three corners lie beyond
-      for (int v = 0; v < 3; ++v) {
-        const float* p = &tris.data[t + v * kVertex];
-        double x = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12], y = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
-        double w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
-        out &= (x < -w) | (x > w) << 1 | (y < -w) << 2 | (y > w) << 3 | (w <= 0) << 4;
-      }
-      if (out) continue;
-      for (int v = 0; v < 3; ++v) {
-        const float* p = &tris.data[t + v * kVertex];
-        along.add(sun, p), above.add(up, p);
-        double d = 0;
-        for (int i = 0; i < 3; ++i) d += (p[i] - fr.eye[i]) * fr.look[i];
-        near = std::min(near, d), far = std::max(far, d);
+    auto add_point = [&](const float p[3]) {
+      along.add(sun, p), above.add(up, p);
+      double d = 0;
+      for (int i = 0; i < 3; ++i) d += (p[i] - fr.eye[i]) * fr.look[i];
+      near = std::min(near, d), far = std::max(far, d);
+    };
+    for (size_t di = 0; di < tris.view_draws.size(); ++di) {
+      const gpu::Draw& dr = tris.view_draws[di];
+      if (dr.instance_count == 1) {
+        const InstData& in = tris.instances[dr.first_instance];
+        for (uint32_t v0 = dr.first_vertex, end = dr.first_vertex + dr.vertex_count; v0 + 3 <= end; v0 += 3) {
+          float p[3][3];
+          int out = 31;
+          for (int v = 0; v < 3; ++v) {
+            xform_pos(&tris.vertices[size_t(v0 + v) * kVertex], in, p[v]);
+            double x = m[0] * p[v][0] + m[4] * p[v][1] + m[8] * p[v][2] + m[12], y = m[1] * p[v][0] + m[5] * p[v][1] + m[9] * p[v][2] + m[13];
+            double w = m[3] * p[v][0] + m[7] * p[v][1] + m[11] * p[v][2] + m[15];
+            out &= (x < -w) | (x > w) << 1 | (y < -w) << 2 | (y > w) << 3 | (w <= 0) << 4;
+          }
+          if (out) continue;
+          for (int v = 0; v < 3; ++v) add_point(p[v]);
+        }
+      } else {
+        const Triangles::Bounds& b = tris.view_bounds[di];
+        for (uint32_t ii = 0; ii < dr.instance_count; ++ii) {
+          const InstData& in = tris.instances[dr.first_instance + ii];
+          for (int c = 0; c < 8; ++c) {
+            float loc[3] = {(c & 1) ? b.hi[0] : b.lo[0], (c & 2) ? b.hi[1] : b.lo[1], (c & 4) ? b.hi[2] : b.lo[2]}, p[3];
+            xform_pos(loc, in, p);
+            add_point(p);
+          }
+        }
       }
     }
     if (along.hi[0] < along.lo[0]) return;  // nothing in view
@@ -488,10 +651,18 @@ class Render : public Engine {
     });
     // Depth covers the casters as well.
     auto deepen = [&](Extent& e, const double axes[3][3]) {
-      for (size_t k = 0; k < tris.data.size(); k += kVertex) {
-        const float* p = &tris.data[k];
-        double d = axes[2][0] * p[0] + axes[2][1] * p[1] + axes[2][2] * p[2];
-        e.lo[2] = std::min(e.lo[2], d), e.hi[2] = std::max(e.hi[2], d);
+      for (size_t di = 0; di < tris.shadow_draws.size(); ++di) {
+        const gpu::Draw& dr = tris.shadow_draws[di];
+        const Triangles::Bounds& b = tris.shadow_bounds[di];
+        for (uint32_t ii = 0; ii < dr.instance_count; ++ii) {
+          const InstData& in = tris.instances[dr.first_instance + ii];
+          for (int c = 0; c < 8; ++c) {
+            float loc[3] = {(c & 1) ? b.hi[0] : b.lo[0], (c & 2) ? b.hi[1] : b.lo[1], (c & 4) ? b.hi[2] : b.lo[2]}, p[3];
+            xform_pos(loc, in, p);
+            double d = axes[2][0] * p[0] + axes[2][1] * p[1] + axes[2][2] * p[2];
+            e.lo[2] = std::min(e.lo[2], d), e.hi[2] = std::max(e.hi[2], d);
+          }
+        }
       }
     };
     // A map `side` metres across about (cx, cy) on the first two axes.
@@ -511,7 +682,10 @@ class Render : public Engine {
     };
     auto fit = [&](const Extent& e, const double axes[3][3], int size, double strength) {
       double side = std::max({e.hi[0] - e.lo[0], e.hi[1] - e.lo[1], 1.0}) * 1.01;
-      return square(e, axes, size, (e.lo[0] + e.hi[0]) / 2, (e.lo[1] + e.hi[1]) / 2, side / (size - 4), strength);
+      const double texel = side / (size - 4);
+      const double cx = std::round((e.lo[0] + e.hi[0]) * .5 / texel) * texel;
+      const double cy = std::round((e.lo[1] + e.hi[1]) * .5 / texel) * texel;
+      return square(e, axes, size, cx, cy, texel, strength);
     };
     if (shadow_size) {
       deepen(along, sun);
@@ -531,7 +705,7 @@ class Render : public Engine {
           centre = std::min(to, (from + to) / 2 * (1 + k2));
           radius = std::sqrt(std::max((to - centre) * (to - centre) + k2 * to * to, (from - centre) * (from - centre) + k2 * from * from));
         }
-        radius = std::exp2(std::ceil(std::log2(radius) * 4) / 4);  // one of few sizes
+        radius = std::exp2(std::ceil(std::log2(radius) * 2) / 2);  // coarse power-of-sqrt(2) steps reduce cascade jumping
         const double side = 2 * radius;
         if (side >= whole * .7) break;
         const double texel = side / (shadow_size - 16);
@@ -567,24 +741,28 @@ class Render : public Engine {
   static std::vector<float> draw_map(const Map& map, const Triangles& tris) {
     const int n = int(map.size);
     std::vector<float> depth(size_t(n) * n, 1.f);
-    for (size_t t = tris.plain; t + kTriangle <= tris.data.size(); t += kTriangle) {
-      float q[3][3];
-      for (int v = 0; v < 3; ++v) map.project(&tris.data[t + v * kVertex], q[v]);
-      double area = double(q[1][0] - q[0][0]) * (q[2][1] - q[0][1]) - double(q[2][0] - q[0][0]) * (q[1][1] - q[0][1]);
-      if (std::fabs(area) < 1e-12) continue;
-      int x0 = int(std::ceil(std::max(0.f, std::min({q[0][0], q[1][0], q[2][0]})) - .5f)), x1 = int(std::min(n - 1.f, std::max({q[0][0], q[1][0], q[2][0]})));
-      int y0 = int(std::ceil(std::max(0.f, std::min({q[0][1], q[1][1], q[2][1]})) - .5f)), y1 = int(std::min(n - 1.f, std::max({q[0][1], q[1][1], q[2][1]})));
-      for (int y = std::max(0, y0); y <= y1; ++y)
-        for (int x = std::max(0, x0); x <= x1; ++x) {
-          double px = x + .5, py = y + .5;
-          double w0 = ((q[1][0] - px) * (q[2][1] - py) - (q[2][0] - px) * (q[1][1] - py)) / area;
-          double w1 = ((q[2][0] - px) * (q[0][1] - py) - (q[0][0] - px) * (q[2][1] - py)) / area;
-          double w2 = 1 - w0 - w1;
-          if (w0 < 0 || w1 < 0 || w2 < 0) continue;
-          float& d = depth[size_t(y) * n + x];
-          d = std::min(d, float(w0 * q[0][2] + w1 * q[1][2] + w2 * q[2][2]));
+    for (const gpu::Draw& dr : tris.shadow_draws)
+      for (uint32_t ii = 0; ii < dr.instance_count; ++ii) {
+        const InstData& in = tris.instances[dr.first_instance + ii];
+        for (uint32_t v0 = dr.first_vertex, end = dr.first_vertex + dr.vertex_count; v0 + 3 <= end; v0 += 3) {
+          float p[3], q[3][3];
+          for (int v = 0; v < 3; ++v) xform_pos(&tris.vertices[size_t(v0 + v) * kVertex], in, p), map.project(p, q[v]);
+          double area = double(q[1][0] - q[0][0]) * (q[2][1] - q[0][1]) - double(q[2][0] - q[0][0]) * (q[1][1] - q[0][1]);
+          if (std::fabs(area) < 1e-12) continue;
+          int x0 = int(std::ceil(std::max(0.f, std::min({q[0][0], q[1][0], q[2][0]})) - .5f)), x1 = int(std::min(n - 1.f, std::max({q[0][0], q[1][0], q[2][0]})));
+          int y0 = int(std::ceil(std::max(0.f, std::min({q[0][1], q[1][1], q[2][1]})) - .5f)), y1 = int(std::min(n - 1.f, std::max({q[0][1], q[1][1], q[2][1]})));
+          for (int y = std::max(0, y0); y <= y1; ++y)
+            for (int x = std::max(0, x0); x <= x1; ++x) {
+              double px = x + .5, py = y + .5;
+              double w0 = ((q[1][0] - px) * (q[2][1] - py) - (q[2][0] - px) * (q[1][1] - py)) / area;
+              double w1 = ((q[2][0] - px) * (q[0][1] - py) - (q[0][0] - px) * (q[2][1] - py)) / area;
+              double w2 = 1 - w0 - w1;
+              if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+              float& d = depth[size_t(y) * n + x];
+              d = std::min(d, float(w0 * q[0][2] + w1 * q[1][2] + w2 * q[2][2]));
+            }
         }
-    }
+      }
     return depth;
   }
 
@@ -658,7 +836,7 @@ class Render : public Engine {
         thrown[i] = L.ground[i] * (dim + direct * bounce) / std::max(dim + direct, 1e-6f) * std::min(.5f + .5f * col[i] / kEarth[i], 1.f);
       }
       lit = laws::surface_light(q, lit, laws::float4(a[10], a[11], a[12], a[13]), normal, way * -1, sunwards, sun_color * (.95f * shadow * cloud),
-                                float3(L.sky[0], L.sky[1], L.sky[2]), float3(thrown[0], thrown[1], thrown[2]), sees, laws::lamplight(q, at, normal));
+                                float3(L.sky[0], L.sky[1], L.sky[2]), float3(thrown[0], thrown[1], thrown[2]), sees, laws::lamplight(q, open_map, open.data(), at, normal));
       if (a[9] > 0) {
         const float high = std::max(0.f, L.sun[1]) * .95f * cloud * .06f;
         wet = laws::shine(q, open_map, open.data(), at, normal, way * -1, far, a[9], sunwards, sun_color * (shadow * cloud),
@@ -675,59 +853,64 @@ class Render : public Engine {
   }
 
   // Visits every sample that a triangle in view covers: visit(sample, depth,
-  // weights of the first two corners, triangle). What lies behind the eye is
-  // cut off first.
+  // weights of the first two corners, first_vertex, instance_id). What lies
+  // behind the eye is cut off first.
   template <class Visit>
   static void raster(const Triangles& all, const M4& m, int w, int h, Visit&& visit) {
     constexpr double kNear = 1e-3;
     struct Corner {
       double c[4], q[3];
     };
-    for (size_t t = 0; t + kTriangle <= all.seen; t += kTriangle) {
-      Corner in[3], cut[4];
-      int kept = 0;
-      for (size_t v = 0; v < 3; ++v) {
-        const float* p = &all.data[t + v * kVertex];
-        for (size_t i = 0; i < 4; ++i) in[v].c[i] = m[i] * p[0] + m[4 + i] * p[1] + m[8 + i] * p[2] + m[12 + i];
-        for (size_t i = 0; i < 3; ++i) in[v].q[i] = i == v;
-      }
-      for (size_t v = 0; v < 3; ++v) {
-        const Corner &a = in[v], &b = in[(v + 1) % 3];
-        if (a.c[3] > kNear) cut[kept++] = a;
-        if ((a.c[3] > kNear) != (b.c[3] > kNear)) {
-          const double k = (kNear - a.c[3]) / (b.c[3] - a.c[3]);
-          Corner& o = cut[kept++];
-          for (int i = 0; i < 4; ++i) o.c[i] = a.c[i] + k * (b.c[i] - a.c[i]);
-          for (int i = 0; i < 3; ++i) o.q[i] = a.q[i] + k * (b.q[i] - a.q[i]);
+    for (const gpu::Draw& dr : all.view_draws)
+      for (uint32_t ii = 0; ii < dr.instance_count; ++ii) {
+        const uint32_t inst_id = dr.first_instance + ii;
+        const InstData& in = all.instances[inst_id];
+        for (uint32_t v0 = dr.first_vertex, end = dr.first_vertex + dr.vertex_count; v0 + 3 <= end; v0 += 3) {
+          Corner in_c[3], cut[4];
+          int kept = 0;
+          for (uint32_t v = 0; v < 3; ++v) {
+            float p[3];
+            xform_pos(&all.vertices[size_t(v0 + v) * kVertex], in, p);
+            for (size_t i = 0; i < 4; ++i) in_c[v].c[i] = m[i] * p[0] + m[4 + i] * p[1] + m[8 + i] * p[2] + m[12 + i];
+            for (size_t i = 0; i < 3; ++i) in_c[v].q[i] = i == v;
+          }
+          for (size_t v = 0; v < 3; ++v) {
+            const Corner &a = in_c[v], &b = in_c[(v + 1) % 3];
+            if (a.c[3] > kNear) cut[kept++] = a;
+            if ((a.c[3] > kNear) != (b.c[3] > kNear)) {
+              const double k = (kNear - a.c[3]) / (b.c[3] - a.c[3]);
+              Corner& o = cut[kept++];
+              for (int i = 0; i < 4; ++i) o.c[i] = a.c[i] + k * (b.c[i] - a.c[i]);
+              for (int i = 0; i < 3; ++i) o.q[i] = a.q[i] + k * (b.q[i] - a.q[i]);
+            }
+          }
+          for (int part = 1; part + 1 < kept; ++part) {
+            const Corner* c[3] = {&cut[0], &cut[part], &cut[part + 1]};
+            double sx[3], sy[3], sz[3], iw[3];
+            for (int v = 0; v < 3; ++v) iw[v] = 1 / c[v]->c[3], sx[v] = (c[v]->c[0] * iw[v] * .5 + .5) * w, sy[v] = (1 - (c[v]->c[1] * iw[v] * .5 + .5)) * h, sz[v] = c[v]->c[2] * iw[v];
+            const double area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]);
+            if (std::fabs(area) < 1e-12) continue;
+            const int x0 = int(std::floor(clamp(std::min({sx[0], sx[1], sx[2]}), 0, w))), x1 = int(std::ceil(clamp(std::max({sx[0], sx[1], sx[2]}), -1, w - 1)));
+            const int y0 = int(std::floor(clamp(std::min({sy[0], sy[1], sy[2]}), 0, h))), y1 = int(std::ceil(clamp(std::max({sy[0], sy[1], sy[2]}), -1, h - 1)));
+            for (int y = y0; y <= y1; ++y)
+              for (int x = x0; x <= x1; ++x) {
+                const double px = x + .5, py = y + .5;
+                const double w0 = ((sx[1] - px) * (sy[2] - py) - (sx[2] - px) * (sy[1] - py)) / area, w1 = ((sx[2] - px) * (sy[0] - py) - (sx[0] - px) * (sy[2] - py)) / area, w2 = 1 - w0 - w1;
+                if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+                const double z = w0 * sz[0] + w1 * sz[1] + w2 * sz[2];
+                if (z < -1) continue;
+                const double k[3] = {w0 * iw[0], w1 * iw[1], w2 * iw[2]}, all_k = k[0] + k[1] + k[2];
+                double q[2] = {0, 0};
+                for (int v = 0; v < 3; ++v)
+                  for (int i = 0; i < 2; ++i) q[i] += k[v] / all_k * c[v]->q[i];
+                visit(size_t(y) * size_t(w) + size_t(x), z, q[0], q[1], v0, inst_id);
+              }
+          }
         }
       }
-      for (int part = 1; part + 1 < kept; ++part) {
-        const Corner* c[3] = {&cut[0], &cut[part], &cut[part + 1]};
-        double sx[3], sy[3], sz[3], iw[3];
-        for (int v = 0; v < 3; ++v) iw[v] = 1 / c[v]->c[3], sx[v] = (c[v]->c[0] * iw[v] * .5 + .5) * w, sy[v] = (1 - (c[v]->c[1] * iw[v] * .5 + .5)) * h, sz[v] = c[v]->c[2] * iw[v];
-        const double area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]);
-        if (std::fabs(area) < 1e-12) continue;
-        const int x0 = int(std::floor(clamp(std::min({sx[0], sx[1], sx[2]}), 0, w))), x1 = int(std::ceil(clamp(std::max({sx[0], sx[1], sx[2]}), -1, w - 1)));
-        const int y0 = int(std::floor(clamp(std::min({sy[0], sy[1], sy[2]}), 0, h))), y1 = int(std::ceil(clamp(std::max({sy[0], sy[1], sy[2]}), -1, h - 1)));
-        for (int y = y0; y <= y1; ++y)
-          for (int x = x0; x <= x1; ++x) {
-            const double px = x + .5, py = y + .5;
-            const double w0 = ((sx[1] - px) * (sy[2] - py) - (sx[2] - px) * (sy[1] - py)) / area, w1 = ((sx[2] - px) * (sy[0] - py) - (sx[0] - px) * (sy[2] - py)) / area, w2 = 1 - w0 - w1;
-            if (w0 < 0 || w1 < 0 || w2 < 0) continue;
-            const double z = w0 * sz[0] + w1 * sz[1] + w2 * sz[2];
-            if (z < -1) continue;
-            const double k[3] = {w0 * iw[0], w1 * iw[1], w2 * iw[2]}, all_k = k[0] + k[1] + k[2];
-            double q[2] = {0, 0};
-            for (int v = 0; v < 3; ++v)
-              for (int i = 0; i < 2; ++i) q[i] += k[v] / all_k * c[v]->q[i];
-            visit(size_t(y) * size_t(w) + size_t(x), z, q[0], q[1], t);
-          }
-      }
-    }
   }
 
   static void cpu(const Frame& fr, const Triangles& all, int ss, std::vector<float>& rgba) {
-    const std::vector<float>& tris = all.data;
     std::vector<float> sunmap(kSunHead), open;
     sun_table(fr, sunmap.data());
     for (const Map& c : fr.cascades) {
@@ -739,19 +922,22 @@ class Render : public Engine {
     // Nearest triangle per sample first, colour afterwards.
     struct Hit {
       float depth = 2, q0 = 0, q1 = 0;
-      uint32_t tri = ~0u;
+      uint32_t first_v = ~0u, inst_id = 0;
     };
     std::vector<Hit> hits(size_t(W) * H);
-    raster(all, fr.vp, W, H, [&](size_t at, double z, double q0, double q1, size_t t) {
-      if (z < hits[at].depth) hits[at] = {float(z), float(q0), float(q1), uint32_t(t / kTriangle)};
+    raster(all, fr.vp, W, H, [&](size_t at, double z, double q0, double q1, uint32_t first_v, uint32_t inst_id) {
+      if (z < hits[at].depth) hits[at] = {float(z), float(q0), float(q1), first_v, inst_id};
     });
     rgba.assign(size_t(fr.w) * fr.h * 4, 0.f);
     for (int y = 0; y < H; ++y)
       for (int x = 0; x < W; ++x) {
         const Hit& hit = hits[size_t(y) * W + x];
-        if (hit.tri == ~0u) continue;
+        if (hit.first_v == ~0u) continue;
+        float tri[kTriangle];
+        const InstData& in = all.instances[hit.inst_id];
+        for (uint32_t v = 0; v < 3; ++v) xform_vertex(&all.vertices[size_t(hit.first_v + v) * kVertex], in, tri + v * kVertex);
         float c[3], *o = &rgba[(size_t(y / ss) * fr.w + x / ss) * 4];
-        shade(fr, sunmap, open, &tris[size_t(hit.tri) * kTriangle], hit.q0, hit.q1, 1 - hit.q0 - hit.q1, c);
+        shade(fr, sunmap, open, tri, hit.q0, hit.q1, 1 - hit.q0 - hit.q1, c);
         o[0] += c[0], o[1] += c[1], o[2] += c[2], o[3] += 1;
       }
     for (float& v : rgba) v /= float(ss * ss);  // premultiplied coverage
@@ -762,25 +948,19 @@ class Render : public Engine {
     static std::shared_ptr<gpu::Program> program;
     if (!program) program = gpu::compile(kMetal.c_str(), &err, "render");
     if (!program) throw Error(err);
-    const std::vector<float>& tris = all.data;
-    size_t verts = tris.size() / kVertex, plain = all.plain / kVertex, seen = all.seen / kVertex;
+    const size_t verts = all.vertices.size() / kVertex;
     if (verts > 0xFFFFFFFFu) throw Error("scene too large for one draw");
-    auto vb = gpu::buffer(std::max<size_t>(tris.size() * 4, 64));
-    std::memcpy(vb->data, tris.data(), tris.size() * 4);
-    auto run = [](size_t from, size_t to) {
-      auto b = gpu::buffer(std::max<size_t>((to - from) * 4, 64));
-      auto* ix = static_cast<uint32_t*>(b->data);
-      for (size_t i = from; i < to; ++i) ix[i - from] = uint32_t(i);
-      return b;
-    };
-    auto ib = run(0, seen), casters = run(plain, verts);
+    auto vb = gpu::buffer(std::max<size_t>(all.vertices.size() * 4, 64));
+    if (!all.vertices.empty()) std::memcpy(vb->data, all.vertices.data(), all.vertices.size() * 4);
+    auto instb = gpu::buffer(std::max<size_t>(all.instances.size() * sizeof(InstData), 64));
+    if (!all.instances.empty()) std::memcpy(instb->data, all.instances.data(), all.instances.size() * sizeof(InstData));
     auto draw = [&](const Map& map) {
       size_t n = size_t(map.size);
       auto out = gpu::buffer(std::max<size_t>(n * n * 4, 64));
       if (!n) return out;
       auto at = gpu::buffer(sizeof map);
       std::memcpy(at->data, &map, sizeof map);
-      if (!gpu::depth_map(*program, "map_vs", *vb, *casters, uint32_t(verts - plain), *at, int(n), *out, &err)) throw Error(err);
+      if (!gpu::depth_map(*program, "map_vs", *vb, *instb, all.shadow_draws, *at, int(n), *out, &err)) throw Error(err);
       return out;
     };
     auto open = draw(fr.open);
@@ -810,7 +990,7 @@ class Render : public Engine {
     std::memcpy(around->data, fr.around.q.data(), fr.around.q.size() * 4);
     const float clear[4] = {0, 0, 0, 0};
     std::vector<uint8_t> px;
-    if (!gpu::raster(*program, "vs", "fs", *vb, *ib, uint32_t(seen), *ub, fr.w, fr.h, clear, px, &err, {sunmap.get(), open.get(), shade.get(), around.get()})) {
+    if (!gpu::raster(*program, "vs", "fs", *vb, *instb, all.view_draws, *ub, fr.w, fr.h, clear, px, &err, {sunmap.get(), open.get(), shade.get(), around.get()})) {
       ctx.notes.push_back("render gpu failed: " + err);
       return false;
     }
@@ -1218,11 +1398,15 @@ class Render : public Engine {
   // Metres along `look` to the first triangle in each pixel.
   static std::vector<float> distances(const Triangles& all, const M4& m, const double eye[3], const double look[3], int w, int h) {
     std::vector<float> far(size_t(w) * h, 1e9f);
-    raster(all, m, w, h, [&](size_t at, double, double q0, double q1, size_t t) {
+    raster(all, m, w, h, [&](size_t at, double, double q0, double q1, uint32_t first_v, uint32_t inst_id) {
       const double q[3] = {q0, q1, 1 - q0 - q1};
+      const InstData& in = all.instances[inst_id];
       double d = 0;
-      for (size_t v = 0; v < 3; ++v)
-        for (size_t i = 0; i < 3; ++i) d += q[v] * (all.data[t + v * kVertex + i] - eye[i]) * look[i];
+      for (uint32_t v = 0; v < 3; ++v) {
+        float p[3];
+        xform_pos(&all.vertices[size_t(first_v + v) * kVertex], in, p);
+        for (size_t i = 0; i < 3; ++i) d += q[v] * (p[i] - eye[i]) * look[i];
+      }
       far[at] = std::min(far[at], float(d));
     });
     return far;
@@ -1343,7 +1527,14 @@ class Render : public Engine {
     double sl = std::sqrt(58.0 * 58 + 92 * 92 + 38 * 38);
     L.sun[0] = float(-58 / sl), L.sun[1] = float(92 / sl), L.sun[2] = float(38 / sl);
     srgb(0xcce3ff, 1.1f, L.sky), srgb(0xb0ae9c, 1.1f, L.ground), srgb(0xffedcf, 1.05f, L.sun_color), srgb(0xd6ebec, 1, L.fog);
-    L.density = float(ortho_view ? 0 : a.num("fog", .55 / dist));
+    // Haze belongs to the air, not to the camera: its default follows the size of the map
+    // and the barometric air density from planet.state.atmosphere when present.
+    double air_density = 1.0;
+    if (auto ps = ctx.records.find("planet.state"); ps != ctx.records.end() && ps->second.is_object()) {
+      const Json& at = ps->second.get("atmosphere");
+      if (at.is_object()) air_density = clamp(at.num("pressure_hpa", 1013.25) / 1013.25, .2, 1.5);
+    }
+    L.density = float(ortho_view ? 0 : a.num("fog", .55 / (n * 1.2) * (.45 + .55 * air_density)));
     bool cloudy = false;
     const Json* flash = nullptr;
     Json weather;
@@ -1396,8 +1587,18 @@ class Render : public Engine {
     Triangles tris(scene, fr.vp);
     if (cloudy) {
       double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
-      for (size_t k = 0; k + kVertex <= tris.seen; k += kVertex)
-        for (int i = 0; i < 3; ++i) lo[i] = std::min<double>(lo[i], tris.data[k + i]), hi[i] = std::max<double>(hi[i], tris.data[k + i]);
+      for (size_t di = 0; di < tris.view_draws.size(); ++di) {
+        const gpu::Draw& dr = tris.view_draws[di];
+        const Triangles::Bounds& b = tris.view_bounds[di];
+        for (uint32_t ii = 0; ii < dr.instance_count; ++ii) {
+          const InstData& in = tris.instances[dr.first_instance + ii];
+          for (int c = 0; c < 8; ++c) {
+            float loc[3] = {(c & 1) ? b.hi[0] : b.lo[0], (c & 2) ? b.hi[1] : b.lo[1], (c & 4) ? b.hi[2] : b.lo[2]}, p[3];
+            xform_pos(loc, in, p);
+            for (int i = 0; i < 3; ++i) lo[i] = std::min<double>(lo[i], p[i]), hi[i] = std::max<double>(hi[i], p[i]);
+          }
+        }
+      }
       fr.clouds = clouds_.shade(lo, hi);
     }
     if (lightning) {
@@ -1419,8 +1620,8 @@ class Render : public Engine {
     if (tris.wet && !ortho_view) fill_sky(fr.around, firmament, eye, cloudy), fill_waves(fr.around, weather, 2 * tall / fr.h);
     if (!ortho_view) fill_mist(ctx, fr.around, L, weather);
     fill_lamps(fr.around, scene.lamps, n);
-    for (size_t k = 12; k < tris.data.size(); k += kVertex)
-      if (tris.data[k] > 0) {  // some sheen
+    for (size_t k = 12; k < tris.vertices.size(); k += kVertex)
+      if (tris.vertices[k] > 0) {  // some sheen
         fr.around.q[13] = float(fr.around.q.size());
         fr.around.q.insert(fr.around.q.end(), render::kSheenAlbedo, render::kSheenAlbedo + 1024);
         break;
@@ -1449,17 +1650,18 @@ class Render : public Engine {
     bool cloud_gpu = false;
     if (cloudy && !ortho_view) {
       const Clouds::View from{eye, look, side, rise, fr.w, fr.h, cloud_scale};
+      const bool reuse_clouds = a.flag("reuse_clouds", false);
       cloud_gpu = device == "gpu";
       if (cloud_gpu) {
         try {
-          rays = clouds_.over(from, rgba, behind, true);
+          rays = clouds_.over(from, rgba, behind, true, reuse_clouds);
         } catch (const std::exception& e) {
           if (ctx.gpu_required) throw Error(std::string("cloud gpu failed: ") + e.what());
           ctx.notes.push_back(std::string("cloud gpu unavailable: ") + e.what());
           cloud_gpu = false;
         }
       }
-      if (!cloud_gpu) rays = clouds_.over(from, rgba, behind, false);
+      if (!cloud_gpu) rays = clouds_.over(from, rgba, behind, false, reuse_clouds);
     }
     if (cloudy && !ortho_view && !lightning && over.sun[1] > .02) {
       const double fog = weather.get("light").num("overall_fog", weather.num("fog", 0)), damp = weather.num("humidity", .5);
@@ -1529,7 +1731,9 @@ class Render : public Engine {
     for (size_t k = 0; k < px.size(); ++k) px[k] = uint8_t(std::lround(clamp(shown[k], 0, 1) * 255));
     auto png = io::png(fr.w, fr.h, 3, 8, px);
     Json r = Json::object();
-    r["width"] = fr.w, r["height"] = fr.h, r["device"] = device, r["triangles"] = tris.seen / kTriangle, r["cloud_rays"] = double(rays);
+    r["width"] = fr.w, r["height"] = fr.h, r["device"] = device, r["triangles"] = tris.view_triangles();
+    r["unique_triangles"] = tris.unique_triangles(), r["instances"] = tris.view_instances(), r["draws"] = tris.view_draws.size();
+    r["cloud_rays"] = double(rays);
     if (rays) r["cloud_device"] = cloud_gpu ? "gpu" : "cpu";
     if (smoke_rays) r["smoke_rays"] = double(smoke_rays), r["smoke_device"] = smoke_gpu ? "gpu" : "cpu";
     if (a.has("path")) {

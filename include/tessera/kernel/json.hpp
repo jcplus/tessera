@@ -37,6 +37,7 @@ class Json {
   template <class T>
   static Json list(const std::vector<T>& v) {
     Json j = array();
+    j.arr_.reserve(v.size());
     for (const auto& x : v) j.push(Json(x));
     return j;
   }
@@ -68,6 +69,7 @@ class Json {
   const Json& operator[](size_t i) const { return arr_.at(i); }
   const std::vector<Json>& items() const { return arr_; }
   Json& push(Json v);
+  void reserve(size_t count) { arr_.reserve(count); }
 
   // Typed reads with defaults. They throw Error on a wrong type.
   double num(const std::string& key, double fallback) const;

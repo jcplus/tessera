@@ -139,4 +139,19 @@ Json op_spec(const char* summary, Json params) {
   return o;
 }
 
+bool Scene::from_engine(const std::string& id) const { return engines.empty() || std::find(engines.begin(), engines.end(), id) != engines.end(); }
+bool Scene::wants(const std::string& name) const {
+  return names.empty() || std::any_of(names.begin(), names.end(), [&](const std::string& w) {
+    return !w.empty() && w.back() == '*' ? name.compare(0, w.size() - 1, w, 0, w.size() - 1) == 0 : name == w;
+  });
+}
+
+void declare(Json& d, const char* outputs, const std::vector<std::string>& also) {
+  d["outputs"] = Json::parse(outputs);
+  Json writes = Json::array();
+  for (const auto& [name, spec] : d["outputs"].members()) writes.push(name);
+  for (const auto& name : also) writes.push(name);
+  d["writes"] = writes;
+}
+
 }  // namespace tessera

@@ -74,7 +74,7 @@ w.call("physics.unconstrain", id=pin["id"])
 
 Constraint types are `fixed`, `point` (ball joint), `hinge` and `distance`. Pass `b` to connect another body; omit it or pass 0 to connect to the world. Anchors and axes are in world coordinates. A distance constraint takes the other end in `anchor_b`, which is required when connecting to the world. By default Jolt sweeps translation along a straight line, and subdivides the time step for rotating boxes by the speed of their corners, so long thin bodies spinning fast about a fixed axis do not miss contacts. Turn this off per body with `ccd:false`. The built-in backend has discrete collision only and no constraints.
 
-With both Jolt and Manifold enabled, `engine.branches.physics.building_collision` in `describe` reads `mesh`. Bodies of a suitable size can pass through door and window openings and collide with walls and floors indoors. Doors and glass are for display only, and no building export is needed first. Other configurations read `box`, and buildings remain solid collision boxes.
+With both Jolt and Manifold enabled, `engine.branches.physics.building_collision` in `describe` reads `mesh`. Bodies of a suitable size can pass through door and window openings and collide with walls and floors indoors. Doors and glass are for display only, and no building export is needed first. Other configurations read `box`, and buildings are solid bodies, one for each wing and one for its pitched roof.
 
 #### Watertight buildings and terrain booleans
 
@@ -159,7 +159,7 @@ src/plant/         Plant archetypes: standard growth for broadleaf, conifer, pal
 engines/<id>/      One directory per engine; larger engines split into files by responsibility
 tools/             Command line and documentation generator
 bindings/          Python, C#, Godot, Unreal, Unity, WASM
-examples/          Recipes and an example external engine
+examples/          Recipes, a three.js page and an example external engine
 tests/             Test suite
 docs/              Architecture, engine reference, adapters, recipes
 ```

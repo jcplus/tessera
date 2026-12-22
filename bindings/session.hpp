@@ -20,6 +20,8 @@ class Session {
   Text request(const char* op, const char* args) {
     return Text(ts_call(host.get(), op, args), ts_free);
   }
+  // False when there is no such list or table; see ts_view.
+  bool view(const char* name, const char* part, ts_rows& out) { return ts_view(host.get(), name, part && *part ? part : nullptr, &out) != 0; }
   bool step(double seconds) { return ts_tick(host.get(), seconds) != 0; }
   void close() { host.reset(); }
 };

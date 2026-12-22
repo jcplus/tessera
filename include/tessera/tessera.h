@@ -48,6 +48,20 @@ TS_API int ts_tick(ts_host* host, double dt);
  * the world. Returns NULL when the channel does not exist. */
 TS_API float* ts_channel(ts_host* host, const char* name, int* n, int* comps);
 
+/* Rows of 32-bit numbers as they lie in memory: `count` rows of `comps`. They
+ * stay valid until the next call or tick. `version` changes when they do. */
+typedef struct ts_rows {
+  const void* data; /* float; uint32 for "indices" and "ids" */
+  int count;
+  int comps;
+  unsigned int version;
+} ts_rows;
+
+/* A list of a mesh that the host op "present" laid out, such as "water" and
+ * "positions", or with part NULL a table, such as "physics.poses". Returns 0
+ * when there is none. */
+TS_API int ts_view(ts_host* host, const char* name, const char* part, ts_rows* out);
+
 TS_API void ts_free(char* text);
 
 /* ---------------------------------------------------------------------

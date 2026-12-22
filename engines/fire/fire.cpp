@@ -182,7 +182,13 @@ class Fire : public Engine {
     d["version"] = kVersion;
     d["summary"] = "Flames and smoke as a flow of hot gas: campfires, bonfires, burning houses, smouldering heaps and the smoke of chimneys, blown by the wind and turned aside by land and roofs.";
     d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "hydro.depth", "settlement.roof", "settlement.flues", "settlement.sites", "weather.state"});
-    d["writes"] = Json::list(std::vector<std::string>{"fire.fires", "fire.hearths"});
+    declare(d, R"J({
+      "fire.fires":{"kind":"list","for":"engines","holds":{"id":"number","kind":"id from kinds","x":"m","y":"foot of the fire, m","z":"m","kw":"heat given off",
+        "radius":"m","smoke":"times that of its kind","detail":"fineness of the flow","seconds":"how long it burns, 0 for good","age":"s since it caught",
+        "out":"s since it went out, -1 while it burns","points?":"[[x,y,z],...] where it burns, for fires of many places"},
+        "when":"every operation, and each tick while one burns"},
+      "fire.hearths":{"kind":"object","for":"internal","holds":{"most":"chimneys that smoke at most",
+        "share?":"share of the houses with a fire lit; without it by the cold and the hour"},"when":"fire.hearths"}})J");
     d["presents"] = true;
     d["gpu"] = "Metal or Vulkan compute, same laws as the CPU";
     std::vector<std::string> kinds;
@@ -262,9 +268,7 @@ class Fire : public Engine {
   void present(Context& ctx, Scene& scene) override {
     const auto fires = read(ctx);
     // By day the eye hardly sees the light of a fire on what is about it.
-    double dark = 0;
-    if (auto ws = ctx.records.find("weather.state"); ws != ctx.records.end() && ws->second.get("sun").size() == 3)
-      dark = 1 - eased((ws->second.get("sun")[1].number() + .12) / .24);
+    const double dark = darkness(ctx);
     for (const Blaze& b : fires) {
       if (b.kind->flames && b.points.empty()) {
         if (!scene.find("fire.wood")) scene.add(wood()), scene.add(embers());
@@ -297,7 +301,7 @@ class Fire : public Engine {
         l.color[0] = 1, l.color[1] = .46f, l.color[2] = .14f;
         l.half_w = l.half_h = 0;  // the flames themselves are in the volume
         l.cast = float(6 * std::pow(now.kw / 60, .6) * (.012 + dark)), l.reach = float(std::min(160.0, std::sqrt(l.cast / .02)));
-        if (l.reach > .5) scene.lamps.push_back(l);
+        if (l.reach > .5) scene.shine(l);
       }
       scene.volumes.push_back(std::move(v));
     }

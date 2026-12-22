@@ -42,7 +42,7 @@ class Clouds {
     const double *eye, *look, *side, *rise;
     int w, h, scale;
   };
-  size_t over(const View& view, const std::vector<float>& rgba, std::vector<float>& behind, bool gpu) const;
+  size_t over(const View& view, const std::vector<float>& rgba, std::vector<float>& behind, bool gpu, bool reuse = false) const;
 
   // Share of the sun that reaches the ground, over a square window in the
   // plane of the cloud base.
@@ -69,6 +69,13 @@ class Clouds {
   std::vector<uint8_t> clear_;
   std::vector<uint32_t> cells_;  // dense, sun, overhead, clear: a byte each
   mutable std::shared_ptr<gpu::Buffer> sent_;  // cells_ on the device, once asked for
+  mutable std::vector<float> prev_seen_;
+  mutable std::vector<uint8_t> prev_valid_;
+  mutable Air prev_air_{};
+  mutable std::string prev_lit_;
+  mutable int prev_w_ = 0, prev_h_ = 0;
+  mutable bool prev_gpu_ = false;
+  mutable uint32_t frame_ = 0;
   void build(const std::string& type, double cover, uint32_t seed, double toward);
   void light();
 };

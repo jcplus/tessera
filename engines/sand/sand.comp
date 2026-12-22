@@ -1,0 +1,231 @@
+#version 450
+layout(local_size_x = 64) in;
+
+#ifdef PASS_SAND_FLUX
+layout(std430, binding = 0) readonly buffer Height { float h[]; };
+layout(std430, binding = 1) readonly buffer Depth { float deep[]; };
+layout(std430, binding = 2) readonly buffer Moisture { float wet[]; };
+layout(std430, binding = 3) readonly buffer Packing { float pack[]; };
+layout(std430, binding = 4) readonly buffer Table { float table[]; };
+layout(std430, binding = 5) readonly buffer Water { float water[]; };
+layout(std430, binding = 6) readonly buffer Current { vec2 cur[]; };
+layout(std430, binding = 7) readonly buffer Wind { vec2 wind[]; };
+layout(std430, binding = 8) writeonly buffer Flux { vec2 flux[]; };
+layout(std430, binding = 9) readonly buffer Params {
+  uint n, count;
+  float dt, pace, wx, wz, rain, most;
+  uint flags;  // bit 0: has_water, bit 1: has_current, bit 2: has_wind, bit 3: has_falls
+} p;
+#elif defined(PASS_SAND_SHARE)
+layout(std430, binding = 0) readonly buffer Depth { float deep[]; };
+layout(std430, binding = 1) readonly buffer Flux { vec2 flux[]; };
+layout(std430, binding = 2) writeonly buffer Share { float share[]; };
+layout(std430, binding = 3) readonly buffer Params {
+  uint n, count;
+  float dt, pace, wx, wz, rain, most;
+  uint flags;
+} p;
+#elif defined(PASS_SAND_APPLY)
+layout(std430, binding = 0) buffer Height { float h[]; };
+layout(std430, binding = 1) buffer Depth { float deep[]; };
+layout(std430, binding = 2) buffer Moisture { float wet[]; };
+layout(std430, binding = 3) buffer Packing { float pack[]; };
+layout(std430, binding = 4) buffer Table { float table[]; };
+layout(std430, binding = 5) buffer Water { float water[]; };
+layout(std430, binding = 6) readonly buffer Origin { float origin[]; };
+layout(std430, binding = 7) readonly buffer Rest { float rest[]; };
+layout(std430, binding = 8) readonly buffer Current { vec2 cur[]; };
+layout(std430, binding = 9) readonly buffer Falls { float falls[]; };
+layout(std430, binding = 10) readonly buffer Flux { vec2 flux[]; };
+layout(std430, binding = 11) readonly buffer Share { float share[]; };
+layout(std430, binding = 12) readonly buffer StartWet { float start_wet[]; };
+layout(std430, binding = 13) readonly buffer Params {
+  uint n, count;
+  float dt, pace, wx, wz, rain, most;
+  uint flags;
+} p;
+#endif
+
+// sand.inl begins
+float s_ramp(float a, float b, float v) {
+  float t = clamp((v - a) / (b - a), 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
+}
+float s_mix(float a, float b, float t) { return a + (b - a) * t; }
+float s_bond(float moisture) { return s_ramp(0.03, 0.20, moisture); }
+float s_cohesion(float moisture, float w) {
+  return 1000.0 * s_bond(moisture) * (w >= 0.0 ? s_mix(1.0, 0.3, min(w, 1.0)) : s_mix(1.0, 2.5, min(-w, 1.0)));
+}
+float s_steepest(float c, float wall, float repose) {
+  if (c <= 1.0) return repose;
+  float phi = atan(repose);
+  float x = max(wall, 0.0) * 16900.0 / (4.0 * c * cos(phi));
+  float a = 1.0 + x * sin(phi), b = x * cos(phi);
+  float angle = 3.14159265 - asin(min(x / sqrt(a * a + b * b), 1.0)) - atan(b, a);
+  return min(tan(clamp(angle, phi, 1.5533)), 12.0);
+}
+vec2 s_strength(float moisture, float w, float wall, float above, float depth) {
+  float under = s_ramp(0.004, 0.025, depth);
+  float soaked = max(s_ramp(0.84, 0.985, moisture), under);
+  float perched = s_ramp(0.5, 0.65, above);
+  float repose = s_mix(0.675, s_mix(0.31, 0.675, perched), soaked) * (1.0 - 0.1 * max(w, 0.0));
+  float crit = s_steepest(s_cohesion(moisture, w) * (1.0 - soaked * (1.0 - 0.4 * perched)), wall, repose);
+  float rate = s_mix(s_mix(0.20, 0.07, soaked), 0.016, under);
+  return vec2(crit, rate);
+}
+float s_retained(float above) {
+  return 0.0286 + 0.9714 * pow(1.0 + pow(max(3.5 * above, 1e-6), 4.5), -0.42);
+}
+float s_surface_moisture(float above) {
+  return min(s_retained(above), s_mix(0.9, 0.7, s_ramp(0.015, 0.1, above))) * (1.0 - s_ramp(0.45, 0.9, above));
+}
+float s_bared_moisture(float above, float above_before, float dug) {
+  float skin = 0.01 + 0.07 * s_ramp(0.3, 1.2, above_before);
+  return max(min(s_retained(above), 0.8), s_ramp(0.0, -0.05, above)) * s_ramp(skin, skin + 0.03, dug);
+}
+float s_bedload(float speed, float depth) {
+  if (speed < 0.05 || depth < 0.0006) return 0.0;
+  float shields = 0.00433 / pow(max(depth, 0.003), 0.33333334) * speed * speed / 0.00486;
+  float excess = max(shields - 0.06, 0.0);
+  float rate = 1.67e-4 * excess * sqrt(excess);
+  float limit = 0.1 * min(depth, 0.12) * speed;
+  return rate * limit / (rate + limit + 1e-12) * s_ramp(0.0006, 0.004, depth);
+}
+float s_windload(float speed, float moisture, float depth) {
+  if (depth > 0.002) return 0.0;
+  float thresh = 4.5 + 9.0 * s_bond(moisture);
+  if (speed <= thresh) return 0.0;
+  float ex = speed - thresh;
+  return min(2.5e-5 * ex * ex * ex, 0.02) * (1.0 - s_ramp(0.0005, 0.002, depth));
+}
+float s_exchange(float table, float ground, float depth, float moisture) {
+  float head = table - (ground + depth);
+  if (head > 0.0) return min(0.05 * head * s_ramp(0.0, 0.02, head), 0.012);
+  return -s_mix(0.0026, 0.0011, s_ramp(0.1, 0.8, moisture)) * s_ramp(0.0, 0.09, ground - table) * s_mix(0.4, 1.0, s_ramp(0.03, 0.01, depth));
+}
+// sand.inl ends
+
+#ifdef PASS_SAND_FLUX
+float water_at(uint k) { return (p.flags & 1u) != 0u ? water[k] : 0.0; }
+vec2 cur_at(uint k) { return (p.flags & 2u) != 0u ? cur[k] : vec2(0.0); }
+vec2 wind_at(uint k) { return (p.flags & 4u) != 0u ? wind[k] : vec2(p.wx, p.wz); }
+
+float bload(uint k, uint comp) {
+  if ((p.flags & 2u) == 0u || deep[k] < 1e-4) return 0.0;
+  vec2 c = cur_at(k);
+  float v = length(c);
+  if (v <= 0.0) return 0.0;
+  return min(s_bedload(v, water_at(k)) * p.pace, p.most) * (comp == 0u ? c.x : c.y) / v;
+}
+float wload(uint k, uint comp) {
+  if (deep[k] < 1e-4) return 0.0;
+  vec2 w = wind_at(k);
+  float v = length(w);
+  if (v <= 0.0) return 0.0;
+  return min(s_windload(v, wet[k], water_at(k)) * p.pace, p.most) * (comp == 0u ? w.x : w.y) / v;
+}
+vec2 hold_at(uint k) {
+  uint n = p.n, x = k % n, z = k / n;
+  float foot = h[k];
+  uint z0 = z > 0u ? z - 1u : 0u, z1 = z + 1u < n ? z + 1u : n - 1u;
+  uint x0 = x > 0u ? x - 1u : 0u, x1 = x + 1u < n ? x + 1u : n - 1u;
+  for (uint j = z0; j <= z1; ++j)
+    for (uint i = x0; i <= x1; ++i) foot = min(foot, h[j * n + i]);
+  return s_strength(wet[k], pack[k], h[k] - foot, h[k] - table[k], water_at(k));
+}
+float through(uint i, uint j, uint side, uint comp, bool inner) {
+  float out_f = 0.0;
+  float hi = h[i], hj = h[j];
+  float a = bload(i, comp), b = bload(j, comp);
+  if (a != 0.0 || b != 0.0)
+    out_f += (max(a, 0.0) + min(b, 0.0)) * p.dt + clamp(0.3 * 0.5 * (abs(a) + abs(b)) * p.dt, 0.0, 0.2) * (hi - hj);
+  float wa = wload(i, comp), wb = wload(j, comp);
+  if (wa != 0.0 || wb != 0.0)
+    out_f += (max(wa, 0.0) + min(wb, 0.0)) * p.dt;
+  float fall = hi - hj;
+  uint from = fall > 0.0 ? i : j, to = fall > 0.0 ? j : i;
+  if (abs(fall) > 0.25 && deep[from] >= 1e-4) {
+    float across = inner ? 0.25 * (h[i + side] + h[j + side] - h[i - side] - h[j - side]) : 0.0;
+    float steep = sqrt(fall * fall + across * across);
+    vec2 sr = hold_at(from);
+    float soft = s_ramp(0.03, 0.14, water_at(to));
+    float crit = s_mix(sr.x, min(sr.x, 0.55), soft);
+    float rate = s_mix(sr.y, min(sr.y, 0.012), soft);
+    if (steep > crit + 2e-5) out_f += fall * (1.0 - crit / steep) * rate;
+  }
+  return out_f;
+}
+#endif
+
+void main() {
+  uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u;
+  if (i >= p.count) return;
+  uint n = p.n, x = i % n, z = i / n;
+#ifdef PASS_SAND_FLUX
+  vec2 out_f = vec2(0.0);
+  if (x + 1u < n) out_f.x = through(i, i + 1u, n, 0u, z > 0u && z + 1u < n);
+  if (z + 1u < n) out_f.y = through(i, i + n, 1u, 1u, x > 0u && x + 1u < n);
+  flux[i] = out_f;
+#elif defined(PASS_SAND_SHARE)
+  float w = x > 0u ? flux[i - 1u].x : 0.0;
+  float a = z > 0u ? flux[i - n].y : 0.0;
+  float out_s = max(flux[i].x, 0.0) + max(flux[i].y, 0.0) + max(-w, 0.0) + max(-a, 0.0);
+  share[i] = out_s > deep[i] ? deep[i] / out_s : 1.0;
+#elif defined(PASS_SAND_APPLY)
+  float fx = flux[i].x * (flux[i].x > 0.0 ? share[i] : (x + 1u < n ? share[i + 1u] : 1.0));
+  float fz = flux[i].y * (flux[i].y > 0.0 ? share[i] : (z + 1u < n ? share[i + n] : 1.0));
+  float w = x > 0u ? flux[i - 1u].x * (flux[i - 1u].x > 0.0 ? share[i - 1u] : share[i]) : 0.0;
+  float a = z > 0u ? flux[i - n].y * (flux[i - n].y > 0.0 ? share[i - n] : share[i]) : 0.0;
+  float e = -fx, s = -fz, ch = w + a + e + s;
+  float arrived = 0.0, carried = 0.0;
+  if (w > 0.0) { arrived += w; carried += w * start_wet[i - 1u]; }
+  if (a > 0.0) { arrived += a; carried += a * start_wet[i - n]; }
+  if (e > 0.0) { arrived += e; carried += e * start_wet[i + 1u]; }
+  if (s > 0.0) { arrived += s; carried += s * start_wet[i + n]; }
+  if (ch != 0.0) {
+    float before = h[i];
+    h[i] = before + ch;
+    deep[i] = max(0.0, deep[i] + (h[i] - before));
+  }
+  if (deep[i] < 1e-4) return;
+  float kSkin = 0.05;
+  float mw = (start_wet[i] * kSkin + carried) / (kSkin + arrived);
+  float pk = pack[i];
+  if (arrived > 0.0) pk = pk >= 0.0 ? max(pk, s_ramp(0.0, 0.004, arrived)) : min(pk + arrived / 0.05, 0.0);
+  float depth = (p.flags & 1u) != 0u ? water[i] : 0.0;
+  float ground = h[i];
+  float tb = table[i];
+  tb += (rest[i] - tb) * (1.0 - exp(-p.dt / 80.0));
+  float high = s_ramp(0.25, 0.45, origin[i] - rest[i]);
+  float passing = s_exchange(tb, ground, depth, mw);
+  float soaks = min(max(-passing, 0.0), depth / p.dt);
+  float open = s_ramp(1.0, 0.5, depth);
+  if (tb < ground + depth)
+    tb = min(tb + (s_ramp(0.0008, 0.004, depth) * (0.022 + 0.2 * s_ramp(0.02, 0.2, depth)) * (1.0 - high) + soaks / 0.3 * high) * p.dt, ground + depth);
+  tb -= max(passing, 0.0) * p.dt / 0.4;
+  tb = min(tb, max(origin[i], ground + depth) + 0.004);
+  table[i] = tb;
+  if ((p.flags & 1u) != 0u && open > 0.0 && (soaks > 0.0 || passing > 0.0))
+    water[i] = max(0.0, depth + (passing > 0.0 ? passing : -soaks) * open * p.dt);
+  float above = ground - tb, covered = s_ramp(0.0003, 0.0015, depth);
+  if (covered > 0.0) {
+    mw = s_mix(mw, 1.0, covered * (1.0 - exp(-p.dt * 9.0)));
+    float spd = (p.flags & 2u) != 0u ? length(cur[i]) : 0.0;
+    pk *= exp(-p.dt * covered * ((pk > 0.0 ? 0.25 : 0.0) + 1.6 * min(spd, 3.0) * (pk < 0.0 ? 1.0 : 0.0)));
+  }
+  if (covered < 1.0) {
+    float rmoist = max(s_surface_moisture(above), s_bared_moisture(above, origin[i] - tb, origin[i] - ground));
+    if (p.rain > 0.0 && (p.flags & 8u) != 0u) mw = min(max(mw, 0.85), mw + p.rain * falls[i]);
+    if (mw > rmoist) {
+      float drains = mw > 0.74 ? (mw - 0.7) / 3.0 * s_ramp(-0.02, 0.08, above) * p.dt : 0.0;
+      float dries = 0.0042 * p.dt * (1.0 + 1.5 * max(pk, 0.0)) * s_mix(1.0, 0.3, s_ramp(0.3, 0.45, above)) * (pk < -0.2 ? 0.33 : 1.0);
+      mw = max(mw - (drains + dries) * (1.0 - covered), max(rmoist, pk < -0.2 ? min(mw, 0.2) : 0.0));
+    } else {
+      mw += (rmoist - mw) * (1.0 - exp(-p.dt * s_mix(1.4, 0.015, s_ramp(0.01, 0.06, ground - origin[i])))) * (1.0 - covered);
+    }
+    if (pk > 0.0) pk = max(pk - p.dt / 1500.0, 0.0);
+  }
+  wet[i] = clamp(mw, 0.0, 1.0);
+  pack[i] = clamp(pk, -1.0, 1.0);
+#endif
+}

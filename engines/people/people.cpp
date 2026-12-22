@@ -1,15 +1,16 @@
-// People engine: villagers who live in the settlement and keep a day plan.
+// People engine: households living in the settlement with age-based schedules,
+// occupations from settlement buildings, and weather/season adaptation.
 //
-// Each person has a home (a building from settlement.sites) and a workplace.
-// By the hour of the shared game clock: sleep at home, walk to work,
-// gather at the village centre in the evening, walk home. Walks follow A*
-// paths over the shared walkable grid.
-// Reads terrain.height, hydro.depth, settlement.sites and the game clock.
-// Writes record people.agents: [[x, y, z, yaw, activity, home], ...].
+// Reads terrain.height, hydro.depth, sand.depth, settlement.sites,
+// settlement.edge, settlement.bridges, stone.instances, weather.state and
+// the game clock. Writes record people.agents: [[x, y, z, yaw, activity, home], ...].
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <queue>
+#include <set>
 
+#include "people_schedules.inc"
 #include "tessera/body/body.hpp"
 #include "tessera/body/joints.hpp"
 #include "tessera/kernel.hpp"
@@ -19,30 +20,64 @@ namespace {
 
 constexpr size_t kMax = 2000;
 const char* kHomes[] = {"house", "farmhouse", "terrace", "shop", "inn", "apartment"};
-const char* kWork[] = {"farmhouse", "barn", "shop", "inn", "chapel", "office", "keep", "well", "tower", "gate"};
 constexpr int kLooks = 16;
+
 bool in(const char* const* list, size_t n, const std::string& s) {
   for (size_t i = 0; i < n; ++i)
     if (s == list[i]) return true;
   return false;
 }
 
-struct Person {
-  int home = -1;  // index into settlement.sites, -1 for a visitor
-  double x = 0, z = 0, y = 0, yaw = 0;
-  double hx = 0, hz = 0;  // home door
-  double wx = 0, wz = 0;  // workplace
-  double shift = 0;       // personal offset to the day plan, hours
-  int look = 0;  // index into the look pool
-  std::string activity = "home";
-  std::string goal;  // where the current walk leads: work | centre | home | wander
-  std::vector<int> path;
-  size_t next = 0;
-  double wait = 0;
+enum class Posture { kStand, kWalk, kWork, kGreet, kShelter, kLie };
+
+// Behaviour output: target, desired speed and posture (mapped to clips in present()).
+struct Intent {
+  double gx = 0, gz = 0, speed = 0;
+  Posture posture = Posture::kStand;
 };
 
-// A pool of looks: men, women, the old and children, each a biped body with
-// its own proportions and clothes.
+struct ScheduleSlot {
+  double from = 0, to = 24;
+  std::string goal;
+};
+
+struct WeatherRules {
+  double rain_mm_shelter = 1.0, rain_shelter = .15;
+  double heavy_rain_mm = 5.0, heavy_rain = .5;
+  double cold_temp_c = 2.0, winter_curfew = 1.5;
+};
+
+struct WeatherCond {
+  bool raining = false, heavy_rain = false, cold = false;
+  double rain_mm = 0, temp = 15;
+  std::string season = "summer";
+};
+
+struct Person {
+  int home = -1;       // index into settlement.sites, -1 for a visitor
+  int household = -1;  // household id (matches home site index)
+  int workplace = -1;  // index into settlement.sites, -1 when none
+  std::string age = "adult";         // adult | child | elder
+  std::string occupation = "worker"; // derived from workplace building type
+  double x = 0, z = 0, y = 0, yaw = 0, vx = 0, vz = 0;
+  double hx = 0, hz = 0;  // home door
+  double wx = 0, wz = 0;  // workplace door
+  double gx = 0, gz = 0;  // current walk target
+  double shift = 0;       // personal offset to the day plan, hours
+  double rain_tol = .5;   // 0..1 personal willingness to stay out in heavy rain
+  int look = 0;           // index into the look pool
+  std::string activity = "home";
+  std::string goal;       // where the current walk leads: work | centre | home | wander
+  Intent intent;
+  std::vector<int> path;
+  size_t next = 0;
+  bool use_flow = false;
+  double wait = 0;
+  double down = 0;        // seconds to lie yet
+  double retry = -1e9;    // when to look again for a way that was not there
+};
+
+// A pool of looks: 0..8 adults, 9..12 elders, 13..15 children.
 std::vector<Design> make_looks(uint32_t seed) {
   static const char* kinds[kLooks] = {"man", "man", "man", "strong_man", "heavy_man", "woman", "woman", "woman",
                                       "woman", "old_man", "old_man", "old_woman", "old_woman", "child", "child", "child"};
@@ -67,34 +102,47 @@ std::vector<Design> make_looks(uint32_t seed) {
   return out;
 }
 
-// Motion clip for an activity.
-const char* clip_of(const std::string& activity, double t) {
-  if (activity == "walk") return "walk";
-  if (activity == "work") return "work";
-  if (activity == "leisure") return std::fmod(t, 23) < 2.4 ? "wave" : "idle";
-  return "idle";
+int look_for_age(const std::string& age, Rng& r) {
+  if (age == "child") return 13 + int(r() * 3) % 3;
+  if (age == "elder") return 9 + int(r() * 4) % 4;
+  return int(r() * 9) % 9;
+}
+
+// Present-time mapping from behaviour Intent to skeletal clip.
+const char* clip_of(const Intent& in, double t) {
+  switch (in.posture) {
+    case Posture::kWalk: return "walk";
+    case Posture::kWork: return "work";
+    case Posture::kLie: return "lie";
+    case Posture::kGreet: return std::fmod(t, 23) < 2.4 ? "wave" : "idle";
+    default: return "idle";
+  }
 }
 
 class People : public Engine {
  public:
+  People() { load_schedules(); }
+
   std::string name() const override { return "people"; }
 
   Json describe() const override {
     Json d = Json::object();
     d["name"] = "people";
     d["version"] = kVersion;
-    d["summary"] = "Villagers living in the settlement: sleep, work, evening gathering and walks on paths.";
-    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "hydro.depth", "settlement.sites", "stone.instances", "game clock"});
-    d["writes"] = Json::list(std::vector<std::string>{"people.agents"});
+    d["summary"] = "Households living in the settlement: age-based schedules, occupations from settlement buildings, weather-adapted outdoor activity and shared local avoidance.";
+    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "hydro.depth", "sand.depth", "settlement.sites", "settlement.edge", "settlement.bridges", "stone.instances", "stone.face", "weather.state", "fire.fires", "physics.bodies", "physics.contacts", "fauna.animals", "game clock"});
+    declare(d, R"J({
+      "people.agents":{"kind":"rows","for":"engines","holds":["x, m","y, m","z, m","yaw, radians","what the person does; home means indoors and out of sight, fallen lying on the back",
+        "index of the home in settlement.sites, -1 without one","height, m"],"when":"every 0.2 s while they move, each tick while there are bodies"}})J");
     d["presents"] = true;
     Json& o = d["ops"];
     o["reset"] = op_spec("Remove everyone.", Json::object());
-    o["populate"] = op_spec("Give every home its residents.", Json::parse(R"({"per_home":"people per home, default 2","max":"cap, default 400","seed":"default world seed"})"));
+    o["populate"] = op_spec("Give every home its household: adults with reachable workplaces and occupations, plus children and elders in larger homes.", Json::parse(R"({"per_home":"people per home, default 2","max":"cap, default 400","seed":"default world seed"})"));
     o["spawn"] = op_spec("Add visitors without a home who wander around a point.", Json::parse(R"({"x":"metres","z":"metres","count":"default 1"})"));
-    o["stats"] = op_spec("Counts by activity.", Json::object());
+    o["stats"] = op_spec("Counts by activity, household, age group, occupation and outdoor share.", Json::object());
     o["looks"] = op_spec("Read or replace the pool of looks people are drawn from (biped bodies). Returns the pool and the biped catalogue.",
                          Json::parse(R"J({"bodies":"list of preset names or {preset|archetype:\"biped\", params, colors}","reset":"bool: back to the pool made from the world seed"})J"));
-    o["schedule"] = op_spec("The day plan in hours.", Json::object());
+    o["schedule"] = op_spec("The data-driven day plan by age group, occupation map and current weather/season adjustments.", Json::object());
     o["joints"] = op_spec("The biped joint table: every joint's degrees of freedom about anatomical axes in degrees from the default pose, with range, comfort angle and stiffness (null where not yet set), the couplings between them and the counts still unset.",
                           Json::object());
     o["passive"] = op_spec("Passive mechanics of the biped at a pose: each degree of freedom's stiffness (N*m/rad, changing with the pose where the table has passive terms), the passive torque (N*m) where defined, coupled stiffness between degrees of freedom that share a two-joint term, and those still unset.",
@@ -117,23 +165,65 @@ class People : public Engine {
       int per = std::clamp(a.integer("per_home", 2), 1, 12);
       size_t cap = size_t(std::clamp(a.integer("max", 400), 1, int(kMax)));
       Rng r(uint32_t(a.num("seed", ctx.seed * 17 + 3)));
-      std::vector<int> works;
-      for (size_t i = 0; i < sites.size(); ++i)
-        if (in(kWork, std::size(kWork), sites[i].text("type", ""))) works.push_back(int(i));
       mask(ctx, true);
+      // Label walkable connected components so every assigned workplace is guaranteed reachable.
+      std::vector<int> comp = components();
+      struct WorkSpot {
+        int site;
+        double x, z;
+        int cid;
+        std::string occ;
+      };
+      std::vector<WorkSpot> works;
+      for (size_t i = 0; i < sites.size(); ++i) {
+        std::string t = sites[i].text("type", "");
+        auto oit = occupations_.find(t);
+        if (oit == occupations_.end()) continue;  // nobody works there
+        double wx = 0, wz = 0;
+        door(ctx, sites[i], wx, wz);
+        int cid = comp[size_t(ctx.index(wx, wz))];
+        works.push_back({int(i), wx, wz, cid, oit->second});
+      }
       int made = 0;
       for (size_t i = 0; i < sites.size() && people_.size() < cap; ++i) {
         if (!in(kHomes, std::size(kHomes), sites[i].text("type", ""))) continue;
+        double hx = 0, hz = 0;
+        door(ctx, sites[i], hx, hz);
+        int hcid = comp[size_t(ctx.index(hx, hz))];
+        // Reachable workplaces for this household.
+        std::vector<size_t> reach;
+        for (size_t w = 0; w < works.size(); ++w)
+          if (works[w].cid >= 0 && works[w].cid == hcid) reach.push_back(w);
         for (int p = 0; p < per && people_.size() < cap; ++p) {
           Person e;
-          e.home = int(i);
-          door(ctx, sites[i], e.hx, e.hz);
-          if (!works.empty()) {
-            const Json& w = sites[size_t(works[size_t(r() * works.size()) % works.size()])];
-            door(ctx, w, e.wx, e.wz);
-          } else free_spot(ctx, e.hx + (r() - .5) * 40, e.hz + (r() - .5) * 40, e.wx, e.wz);
-          e.x = e.hx, e.z = e.hz, e.y = ctx.height(e.x, e.z);
-          e.shift = (r() - .5) * 1.6, e.look = int(r() * kLooks) % kLooks;
+          e.home = int(i), e.household = int(i);
+          e.hx = hx, e.hz = hz;
+          // Household age composition: first two residents are working adults, additional members are children/elders.
+          if (p < 2) e.age = "adult";
+          else if (p == 2) e.age = r() < .7 ? "child" : "elder";
+          else e.age = r() < .6 ? "child" : (r() < .5 ? "elder" : "adult");
+          if (e.age == "adult") {
+            if (!reach.empty()) {
+              const WorkSpot& ws = works[reach[size_t(r() * reach.size()) % reach.size()]];
+              e.workplace = ws.site, e.wx = ws.x, e.wz = ws.z, e.occupation = ws.occ;
+            } else {
+              // Nothing within reach: work on the land around the home.
+              e.wx = e.hx, e.wz = e.hz, e.occupation = "laborer";
+              for (int t = 0; t < 8; ++t) {
+                double x = 0, z = 0;
+                if (!free_spot(ctx, e.hx + (r() - .5) * 40, e.hz + (r() - .5) * 40, x, z)) continue;
+                if (hcid < 0 || comp[size_t(ctx.index(x, z))] != hcid) continue;
+                e.wx = x, e.wz = z;
+                break;
+              }
+            }
+          } else {
+            e.wx = cx_, e.wz = cz_;
+            e.occupation = e.age == "child" ? "child" : "retired";
+          }
+          e.x = e.hx, e.z = e.hz, e.y = nav::walk_height(ctx, e.x, e.z);
+          e.shift = (r() - .5) * 1.4, e.rain_tol = r();
+          e.look = look_for_age(e.age, r);
           people_.push_back(e);
           ++made;
         }
@@ -153,8 +243,9 @@ class People : public Engine {
       for (int i = 0; i < count && people_.size() < kMax; ++i) {
         Person e;
         if (!free_spot(ctx, x + (r() - .5) * 6, z + (r() - .5) * 6, e.x, e.z)) break;
-        e.hx = e.wx = e.x, e.hz = e.wz = e.z, e.y = ctx.height(e.x, e.z);
-        e.activity = "idle", e.shift = (r() - .5) * 1.6, e.look = int(r() * kLooks) % kLooks;
+        e.hx = e.wx = e.x, e.hz = e.wz = e.z, e.y = nav::walk_height(ctx, e.x, e.z);
+        e.activity = "idle", e.age = "adult", e.occupation = "visitor";
+        e.shift = (r() - .5) * 1.4, e.rain_tol = r(), e.look = look_for_age(e.age, r);
         people_.push_back(e);
         ++made;
       }
@@ -186,10 +277,12 @@ class People : public Engine {
       return r;
     }
     if (op == "schedule") {
-      Json r = Json::object();
-      r["sleep"] = "22:00-06:00 at home", r["work"] = "07:00-17:00 at the workplace";
-      r["evening"] = "17:00-20:00 at the village centre", r["home"] = "20:00-22:00 walking home";
-      r["note"] = "each person shifts the plan by up to 0.8 h; visitors wander all day";
+      Json r = schedule_json_;
+      WeatherCond wc = read_weather(ctx);
+      Json active = Json::object();
+      active["raining"] = wc.raining, active["heavy_rain"] = wc.heavy_rain, active["cold"] = wc.cold;
+      active["season"] = wc.season, active["rain_mm_per_hour"] = wc.rain_mm, active["temperature"] = wc.temp;
+      r["active_weather"] = active;
       return r;
     }
     throw Error("people has no op '" + op + "'");
@@ -202,10 +295,84 @@ class People : public Engine {
     clock_ += dt;
     double hour = ctx.clock.hour(), scale = ctx.clock.scale;
     if (clock_ - built_ > 10) mask(ctx, true);
+    else if (clock_ - built_ > .5 && nav::lying(ctx) != lying_) {
+      mask(ctx, true);
+      for (Person& e : people_) {  // whoever has something in the way now looks for another
+        if (e.activity != "walk" || e.use_flow) continue;
+        if (std::any_of(e.path.begin() + long(std::min(e.next, e.path.size())), e.path.end(), [&](int k) { return field_.blocked[size_t(k)]; })) walk_to(ctx, e, e.gx, e.gz, std::string(e.goal));
+      }
+    }
+    struck(ctx);
+    const std::vector<nav::Rover> rovers = nav::rovers(ctx, true);
+    WeatherCond wc = read_weather(ctx);
     Rng r(uint32_t(clock_ * 977) + 13);
-    for (auto& e : people_) step(ctx, e, hour, scale, dt, r);
-    if (clock_ - published_ >= .2) publish(ctx);
-    return false;  // people never settle; they do not hold bake open
+    std::vector<nav::Agent> agents(people_.size());
+    const double radius = nav::mover_of("foot")->radius;
+    std::vector<std::array<double, 3>> fires;
+    if (auto fi = ctx.records.find("fire.fires"); fi != ctx.records.end())
+      for (const auto& f : fi->second.items())
+        if (f.num("out", -1) < 0 && f.num("kw", 0) >= 20)
+          fires.push_back({f.num("x", 0), f.num("z", 0), f.num("radius", 0.5) + 8.0});
+    for (size_t i = 0; i < people_.size(); ++i) {
+      Person& e = people_[i];
+      double px = 0, pz = 0;
+      nav::Agent& ag = agents[i];
+      if (e.down > 0) {
+        e.down -= dt, e.vx = e.vz = 0;
+        if (e.down <= 0) e.down = 0, e.activity = "idle";
+        else {
+          ag.active = false;
+          continue;
+        }
+      }
+      plan_step(ctx, e, hour, scale, dt, wc, r, px, pz);
+      bool fleeing = false;
+      for (const auto& fl : fires) {
+        const double dx = e.x - fl[0], dz = e.z - fl[1], d = std::hypot(dx, dz);
+        if (d < fl[2]) {
+          const double inv = 1.0 / std::max(d, 0.1);
+          px = dx * inv * 2.2, pz = dz * inv * 2.2;
+          e.activity = "flee";
+          fleeing = true;
+          break;
+        }
+      }
+      ag.y = e.y, ag.dash = e.age == "elder" ? 2 : 3.2;
+      ag.x = e.x, ag.z = e.z, ag.vx = e.vx, ag.vz = e.vz;
+      ag.pref_x = px, ag.pref_z = pz;
+      ag.radius = radius, ag.max_speed = fleeing ? 2.2 : 1.35;
+      ag.active = e.activity != "home";
+    }
+    nav::avoid(agents, dt, &field_, 2.5, rovers);
+    for (size_t i = 0; i < people_.size(); ++i) {
+      Person& e = people_[i];
+      if (!agents[i].active) {
+        e.vx = e.vz = 0;
+        e.y = nav::walk_height(ctx, e.x, e.z);
+        e.intent = {e.hx, e.hz, 0, e.down > 0 ? Posture::kLie : Posture::kShelter};
+        continue;
+      }
+      e.x = agents[i].x, e.z = agents[i].z, e.vx = agents[i].vx, e.vz = agents[i].vz;
+      e.y = nav::walk_height(ctx, e.x, e.z);
+      double spd = std::hypot(e.vx, e.vz);
+      if (spd > .15) e.yaw = std::atan2(e.vx, e.vz);
+      else if (e.activity == "leisure") {
+        // Face nearest outdoor neighbour within 5 m when socializing.
+        double best = 25.0;
+        for (size_t j = 0; j < people_.size(); ++j) {
+          if (j == i || people_[j].activity == "home") continue;
+          const double dx = people_[j].x - e.x, dz = people_[j].z - e.z, d2 = dx * dx + dz * dz;
+          if (d2 > .04 && d2 < best) best = d2, e.yaw = std::atan2(dx, dz);
+        }
+      }
+      Posture pos = spd > .12 ? Posture::kWalk
+                  : e.activity == "work" ? Posture::kWork
+                  : e.activity == "leisure" ? Posture::kGreet
+                  : Posture::kStand;
+      e.intent = {e.gx, e.gz, spd, pos};
+    }
+    if (clock_ - published_ >= .2 || ctx.records.count("physics.bodies")) publish(ctx);
+    return false;
   }
 
   void present(Context& ctx, Scene& scene) override {
@@ -220,14 +387,20 @@ class People : public Engine {
       if (!used[k]) continue;
       Mesh m = *body::cached(looks_[k]);
       m.name = "person_" + std::to_string(k);
+      m.material = {.85f, 0, .55f, .15f};  // cloth sheen
       auto& list = scene.instances[m.name];
       for (size_t i = 0; i < people_.size(); ++i) {
         const Person& e = people_[i];
         if (e.activity == "home" || size_t(e.look) % looks_.size() != k) continue;
         Instance in;
+        // Sample ground under left (+X local) and right (-X local) feet for two-bone leg IK.
+        const double lx = std::cos(e.yaw) * .13, lz = -std::sin(e.yaw) * .13;
+        const double y_l = nav::walk_height(ctx, e.x + lx, e.z + lz);
+        const double y_r = nav::walk_height(ctx, e.x - lx, e.z - lz);
         in.x = float(e.x), in.y = float(e.y), in.z = float(e.z), in.yaw = float(e.yaw);
+        if (e.down <= 0) in.foot_l = float(clamp(y_l - e.y, -.45, .45)), in.foot_r = float(clamp(y_r - e.y, -.45, .45));
         double t = clock_ + i * 1.37;
-        in.clip = m.skin->clip(clip_of(e.activity, t));
+        in.clip = m.skin->clip(clip_of(e.intent, t));
         in.time = float(t);
         list.push_back(in);
       }
@@ -239,7 +412,10 @@ class People : public Engine {
     Json s = Json::object(), list = Json::array();
     for (const auto& e : people_) {
       Json o = Json::list(std::vector<double>{double(e.home), e.x, e.z, e.yaw, e.hx, e.hz, e.wx, e.wz, e.shift, double(e.look), e.wait});
-      o.push(e.activity), o.push(e.goal);
+      o.push(e.activity), o.push(e.goal), o.push(double(e.household)), o.push(double(e.workplace));
+      o.push(e.age), o.push(e.occupation), o.push(e.rain_tol), o.push(e.down);
+      for (double v : {e.vx, e.vz, e.gx, e.gz, std::max(-1.0, e.retry), double(e.next)}) o.push(v);
+      o.push(e.use_flow), o.push(Json::list(e.path));
       list.push(o);
     }
     s["people"] = list, s["clock"] = clock_;
@@ -259,7 +435,18 @@ class People : public Engine {
       e.hx = o[4].number(), e.hz = o[5].number(), e.wx = o[6].number(), e.wz = o[7].number();
       e.shift = o[8].number(), e.look = std::max(0, int(o[9].number())), e.wait = o[10].number();
       e.activity = o[11].string(), e.goal = o[12].string();
-      e.y = ctx.height(e.x, e.z);
+      if (o.size() >= 18) {
+        e.household = int(o[13].number()), e.workplace = int(o[14].number());
+        e.age = o[15].string(), e.occupation = o[16].string(), e.rain_tol = o[17].number();
+        if (o.size() >= 27) {
+          e.down = o[18].number(), e.vx = o[19].number(), e.vz = o[20].number(), e.gx = o[21].number(), e.gz = o[22].number(), e.retry = o[23].number();
+          for (const Json& k : o[26].items()) e.path.push_back(std::clamp(int(k.number()), 0, ctx.n * ctx.n - 1));
+          e.next = std::min(size_t(std::max(0., o[24].number())), e.path.size()), e.use_flow = o[25].boolean();
+        }
+      } else {
+        e.household = e.home;
+      }
+      e.y = nav::walk_height(ctx, e.x, e.z);
       people_.push_back(e);
     }
     clock_ = s.num("clock", 0);
@@ -269,11 +456,108 @@ class People : public Engine {
   }
 
  private:
+  Json schedule_json_;
+  std::map<std::string, std::string> occupations_;
+  std::map<std::string, std::vector<ScheduleSlot>> schedules_;
+  WeatherRules wrule_;
   std::vector<Person> people_;
-  std::vector<Design> looks_;  // empty: made from the world seed
+  std::vector<Design> looks_;
   bool custom_ = false;
-  std::vector<uint8_t> blocked_;
+  nav::CostField field_;
+  nav::FlowField centre_flow_;
+  double cx_ = 0, cz_ = 0;
   double clock_ = 0, built_ = -1e9, published_ = -1;
+  uint64_t lying_ = 0;  // bodies that lay about when the field was built
+
+  void load_schedules() {
+    schedule_json_ = Json::parse(reinterpret_cast<const char*>(kPeopleSchedulesJson));
+    occupations_.clear(), schedules_.clear();
+    if (schedule_json_.has("occupations"))
+      for (const auto& [k, v] : schedule_json_.get("occupations").members()) occupations_[k] = v.string();
+    if (schedule_json_.has("weather")) {
+      const Json& w = schedule_json_.get("weather");
+      wrule_.rain_mm_shelter = w.num("rain_mm_shelter", 1.0);
+      wrule_.rain_shelter = w.num("rain_shelter", .15);
+      wrule_.heavy_rain_mm = w.num("heavy_rain_mm", 5.0);
+      wrule_.heavy_rain = w.num("heavy_rain", .5);
+      wrule_.cold_temp_c = w.num("cold_temp_c", 2.0);
+      wrule_.winter_curfew = w.num("winter_curfew_hours", 1.5);
+    }
+    if (schedule_json_.has("schedules"))
+      for (const auto& [age, list] : schedule_json_.get("schedules").members()) {
+        std::vector<ScheduleSlot> slots;
+        for (const auto& row : list.items())
+          slots.push_back({row.num("from", 0), row.num("to", 24), row.text("goal", "home")});
+        schedules_[age] = std::move(slots);
+      }
+  }
+
+  WeatherCond read_weather(const Context& ctx) const {
+    WeatherCond c;
+    auto it = ctx.records.find("weather.state");
+    if (it == ctx.records.end() || !it->second.is_object()) return c;
+    const Json& ws = it->second;
+    double rain = ws.num("rain", 0);
+    double mm = std::max(ws.num("rain_mm_per_hour", 0), ws.num("mm_per_hour", 0));
+    bool snow = ws.flag("snowing", false);
+    c.rain_mm = mm, c.temp = ws.num("temperature", 15), c.season = ws.text("season", "summer");
+    c.raining = rain >= wrule_.rain_shelter || mm >= wrule_.rain_mm_shelter || snow;
+    c.heavy_rain = rain >= wrule_.heavy_rain || mm >= wrule_.heavy_rain_mm;
+    c.cold = c.season == "winter" || c.temp <= wrule_.cold_temp_c;
+    return c;
+  }
+
+  std::string scheduled_goal(const Person& e, double h, const WeatherCond& wc) const {
+    if (e.home < 0) return "wander";
+    auto it = schedules_.find(e.age);
+    if (it == schedules_.end()) it = schedules_.find("adult");
+    std::string goal = "home";
+    if (it != schedules_.end()) {
+      for (const ScheduleSlot& s : it->second) {
+        double to = s.to;
+        if (wc.cold && s.goal == "centre" && to > 17.5) to = std::max(s.from + .5, to - wrule_.winter_curfew);
+        if (h >= s.from && h < to) {
+          goal = s.goal;
+          break;
+        }
+      }
+    }
+    // Weather shelter: in rain/snow, leisure and children/elders stay indoors; in heavy rain some workers shelter too.
+    if (wc.raining) {
+      if (goal == "centre" || e.age == "child" || e.age == "elder") return "home";
+      if (wc.heavy_rain && goal == "work" && e.rain_tol < .55) return "home";
+    }
+    return goal;
+  }
+
+  std::vector<int> components() const {
+    const int n = field_.n;
+    std::vector<int> comp(size_t(n) * n, -1);
+    const int mv[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+    std::queue<int> q;
+    int next_id = 0;
+    for (int k = 0; k < n * n; ++k) {
+      if (field_.blocked[size_t(k)] || comp[size_t(k)] >= 0) continue;
+      int id = next_id++;
+      comp[size_t(k)] = id;
+      q.push(k);
+      while (!q.empty()) {
+        int u = q.front();
+        q.pop();
+        int x = u % n, z = u / n;
+        for (auto& d : mv) {
+          int jx = x + d[0], jz = z + d[1];
+          if (jx < 0 || jz < 0 || jx >= n || jz >= n) continue;
+          int v = jz * n + jx;
+          if (field_.blocked[size_t(v)] || comp[size_t(v)] >= 0) continue;
+          if (!field_.climbable(size_t(u), size_t(v), field_.max_step)) continue;
+          comp[size_t(v)] = id;
+          q.push(v);
+        }
+      }
+    }
+    return comp;
+  }
 
   void sync(Context& ctx) {
     auto it = ctx.records.find("people.agents");
@@ -286,16 +570,17 @@ class People : public Engine {
       e.x = o[0].number(), e.y = o[1].number(), e.z = o[2].number(), e.yaw = o[3].number();
       e.activity = o.size() > 4 ? o[4].string() : "idle";
       e.home = o.size() > 5 ? int(o[5].number()) : -1;
-      e.hx = e.wx = e.x, e.hz = e.wz = e.z;
+      e.household = e.home, e.hx = e.wx = e.x, e.hz = e.wz = e.z;
       people_.push_back(e);
     }
   }
 
   void publish(Context& ctx) {
     Json list = Json::array();
+    if (looks_.empty()) looks_ = make_looks(uint32_t(ctx.seed));
     for (const auto& e : people_) {
       Json o = Json::list(std::vector<double>{e.x, e.y, e.z, e.yaw});
-      o.push(e.activity), o.push(e.home);
+      o.push(e.activity), o.push(e.home), o.push(looks_[size_t(e.look) % looks_.size()].get("height"));
       list.push(o);
     }
     ctx.records["people.agents"] = list;
@@ -303,40 +588,53 @@ class People : public Engine {
   }
 
   Json stats() const {
-    Json r = Json::object(), by = Json::object();
-    std::map<std::string, int> c;
-    for (const auto& e : people_) ++c[e.activity];
+    Json r = Json::object(), by = Json::object(), ages = Json::object(), occs = Json::object();
+    std::map<std::string, int> c, ag, oc;
+    std::set<int> homes, works;
+    int outdoors = 0;
+    for (const auto& e : people_) {
+      ++c[e.activity], ++ag[e.age], ++oc[e.occupation];
+      if (e.household >= 0) homes.insert(e.household);
+      if (e.workplace >= 0) works.insert(e.workplace);
+      if (e.activity != "home") ++outdoors;
+    }
     for (const auto& [k, v] : c) by[k] = v;
-    r["total"] = int(people_.size()), r["activities"] = by;
+    for (const auto& [k, v] : ag) ages[k] = v;
+    for (const auto& [k, v] : oc) occs[k] = v;
+    r["total"] = int(people_.size()), r["outdoors"] = outdoors;
+    r["households"] = int(homes.size()), r["workplaces"] = int(works.size());
+    r["activities"] = by, r["ages"] = ages, r["occupations"] = occs;
     return r;
   }
 
+  // Whoever is hit hard enough falls: from the push, in m/s for a grown person.
+  void struck(const Context& ctx) {
+    auto it = ctx.records.find("physics.contacts");
+    if (it == ctx.records.end()) return;
+    for (const Json& c : it->second.items()) {
+      const int id = c.integer("id", -1);
+      if (c.text("with", "") != "person" || id < 0 || size_t(id) >= people_.size()) continue;
+      Person& e = people_[size_t(id)];
+      if (e.activity == "home" || c.num("impulse", 0) < 70 * .8) continue;
+      e.activity = "fallen", e.goal.clear(), e.path.clear(), e.use_flow = false;
+      e.down = std::max(e.down, clamp(2 + c.num("impulse", 0) / 70 * .5, 2, 8));
+      const Json& n = c.get("normal");  // from the person towards what struck
+      if (std::hypot(n[0].number(), n[2].number()) > .3) e.yaw = std::atan2(n[0].number(), n[2].number());
+    }
+  }
+
   void mask(Context& ctx, bool force) {
-    if (!force && !blocked_.empty()) return;
-    blocked_ = walk_mask(ctx, .12);
-    built_ = clock_;
+    if (!force && field_.n == ctx.n && !field_.blocked.empty()) return;
+    const nav::Mover& m = *nav::mover_of("foot");
+    field_ = nav::build_cost(ctx, m);
+    centre(ctx, cx_, cz_);
+    centre_flow_ = nav::build_flow(field_, ctx.index(cx_, cz_), m.max_step, m.slope_cost);
+    built_ = clock_, lying_ = nav::lying(ctx);
   }
-  bool walkable(const Context& ctx, double x, double z) const {
-    if (x < 0 || z < 0 || x > ctx.n - 1 || z > ctx.n - 1) return false;
-    return !blocked_[size_t(ctx.index(x, z))];
+  bool walkable(const Context&, double x, double z) const { return field_.passable_at(x, z); }
+  bool free_spot(const Context&, double x, double z, double& ox, double& oz) const {
+    return nav::nearest_free(field_, x, z, ox, oz);
   }
-  // Nearest walkable cell to a point, searching outwards.
-  bool free_spot(const Context& ctx, double x, double z, double& ox, double& oz) const {
-    x = clamp(x, 0, ctx.n - 1), z = clamp(z, 0, ctx.n - 1);
-    for (int r = 0; r < 24; ++r)
-      for (int dz = -r; dz <= r; ++dz)
-        for (int dx = -r; dx <= r; ++dx) {
-          if (std::max(std::abs(dx), std::abs(dz)) != r) continue;
-          double px = std::round(x) + dx, pz = std::round(z) + dz;
-          if (walkable(ctx, px, pz)) {
-            ox = px, oz = pz;
-            return true;
-          }
-        }
-    ox = x, oz = z;
-    return false;
-  }
-  // A point just outside the front of a building.
   void door(const Context& ctx, const Json& b, double& x, double& z) const {
     double yaw = b.num("yaw", 0), reach = b.num("d", 4) / 2 + 1.2;
     double px = b.num("x", 0) + std::sin(yaw) * reach, pz = b.num("z", 0) + std::cos(yaw) * reach;
@@ -355,67 +653,85 @@ class People : public Engine {
   }
 
   void walk_to(Context& ctx, Person& e, double tx, double tz, const std::string& goal) {
-    e.goal = goal, e.activity = "walk", e.next = 0, e.path.clear();
     int from = ctx.index(e.x, e.z), to = ctx.index(tx, tz);
-    if (blocked_[size_t(from)]) {  // stepped onto a blocked cell: hop off it
+    if (field_.blocked[size_t(from)]) {
       double fx, fz;
       if (free_spot(ctx, e.x, e.z, fx, fz)) e.x = fx, e.z = fz, from = ctx.index(fx, fz);
     }
-    auto prev = grid_search(ctx, blocked_, from, to, 1.65, true, .5);
-    e.path = trace_path(prev, from, to);
-    if (e.path.empty()) e.path = {to};  // unreachable: walk straight, it is v1
+    if (field_.blocked[size_t(to)] && free_spot(ctx, tx, tz, tx, tz)) to = ctx.index(tx, tz);
+    auto set_out = [&](double x, double z) {
+      e.goal = goal, e.activity = "walk", e.next = 0, e.path.clear();
+      e.gx = x, e.gz = z, e.use_flow = false;
+    };
+    // Everyone heading for the middle shares one field; a stroll about it has its own way.
+    if (goal == "centre" && tx == cx_ && tz == cz_ && centre_flow_.valid() && centre_flow_.dist[size_t(from)] < 1e20f) {
+      set_out(cx_, cz_);
+      e.use_flow = true;
+      return;
+    }
+    const nav::Mover& m = *nav::mover_of("foot");
+    auto prev = nav::search_cost(field_, from, to, m.max_step, true, m.slope_cost);
+    auto path = trace_path(prev, from, to);
+    if (path.empty()) {  // no way there: stay, and look again in a while
+      e.retry = clock_ + 5;
+      if (e.activity == "walk" || e.activity == "flee") e.activity = "idle";
+      return;
+    }
+    set_out(tx, tz);
+    e.path = std::move(path);
   }
 
-  void step(Context& ctx, Person& e, double hour, double scale, double dt, Rng& r) {
+  void plan_step(Context& ctx, Person& e, double hour, double scale, double dt, const WeatherCond& wc, Rng& r, double& pref_x, double& pref_z) {
+    pref_x = pref_z = 0;
     double h = std::fmod(hour - e.shift + 24, 24);
-    std::string want;
-    double tx = e.hx, tz = e.hz;
-    if (e.home < 0) {
-      want = "wander";
-    } else if (h >= 22 || h < 6) {
-      want = "home";
-    } else if (h < 7) {
-      want = e.activity == "home" ? "stay" : "home";
-    } else if (h < 17) {
-      want = "work", tx = e.wx, tz = e.wz;
-    } else if (h < 20) {
-      want = "centre";
-      centre(ctx, tx, tz);
-    } else {
+    std::string want = scheduled_goal(e, h, wc);
+    if (want == "stay") {
+      if (e.activity == "home") return;
       want = "home";
     }
-    if (want == "stay") return;
+    double tx = want == "work" ? e.wx : want == "centre" ? cx_ : e.hx;
+    double tz = want == "work" ? e.wz : want == "centre" ? cz_ : e.hz;
     bool arrived = e.activity != "walk";
     if (e.activity == "walk") {
-      // Follow the path at walking pace.
-      double speed = 1.35, left = speed * dt;
-      while (left > 0 && e.next < e.path.size()) {
-        int k = e.path[e.next];
-        double px = k % ctx.n, pz = k / ctx.n, dx = px - e.x, dz = pz - e.z, d = std::hypot(dx, dz);
-        if (d <= left) {
-          e.x = px, e.z = pz, left -= d, ++e.next;
-        } else {
-          e.x += dx / d * left, e.z += dz / d * left, left = 0;
-        }
-        if (d > 1e-6) e.yaw = std::atan2(dx, dz);
-      }
-      if (e.next >= e.path.size()) {
+      constexpr double speed = 1.35;
+      double dist_goal = std::hypot(e.gx - e.x, e.gz - e.z);
+      double arrive_r = e.goal == "centre" ? (std::hypot(e.gx - cx_, e.gz - cz_) < .1 ? 4.5 : 1.2) : e.goal == "work" ? 2.0 : .9;
+      if (dist_goal <= arrive_r) {
         arrived = true;
         e.activity = e.goal == "home" ? "home" : e.goal == "work" ? "work" : e.goal == "centre" ? "leisure" : "idle";
         e.wait = 3 + r() * 9;
+      } else if (e.use_flow && centre_flow_.valid()) {
+        double dx = 0, dz = 0;
+        if (nav::sample_flow(centre_flow_, e.x, e.z, dx, dz)) {
+          pref_x = dx * speed, pref_z = dz * speed;
+        } else {
+          pref_x = (e.gx - e.x) / dist_goal * speed, pref_z = (e.gz - e.z) / dist_goal * speed;
+        }
+      } else {
+        while (e.next + 1 < e.path.size()) {
+          int k = e.path[e.next];
+          if (std::hypot(k % ctx.n - e.x, k / ctx.n - e.z) < .85) ++e.next;
+          else break;
+        }
+        if (e.next >= e.path.size()) {
+          arrived = true;
+          e.activity = e.goal == "home" ? "home" : e.goal == "work" ? "work" : e.goal == "centre" ? "leisure" : "idle";
+          e.wait = 3 + r() * 9;
+        } else {
+          int k = e.path[e.next];
+          double dx = k % ctx.n - e.x, dz = k / ctx.n - e.z, d = std::hypot(dx, dz);
+          if (d > 1e-6) pref_x = dx / d * speed, pref_z = dz / d * speed;
+        }
       }
     }
     if (!arrived) {
-      // A new plan interrupts a walk only when it changes the goal.
       if (want != e.goal && want != "wander") walk_to(ctx, e, tx, tz, want);
-      e.y = ctx.height(e.x, e.z);
       return;
     }
     std::string at = e.activity == "home" ? "home" : e.activity == "work" ? "work" : e.activity == "leisure" ? "centre" : "wander";
     if (want != at && want != "wander") {
-      walk_to(ctx, e, tx, tz, want);
+      if (clock_ >= e.retry) walk_to(ctx, e, tx, tz, want);
     } else if (want == "centre" || want == "wander") {
-      // Mill about: short strolls around the spot.
       e.wait -= dt * std::max(1.0, scale / 60);
       if (e.wait <= 0) {
         double ox = want == "wander" ? e.hx : tx, oz = want == "wander" ? e.hz : tz, fx, fz;
@@ -423,7 +739,6 @@ class People : public Engine {
         e.wait = 4 + r() * 10;
       }
     }
-    e.y = ctx.height(e.x, e.z);
   }
 };
 

@@ -77,8 +77,13 @@ class StoneEngine : public Engine {
     d["name"] = "stone";
     d["version"] = kVersion;
     d["summary"] = "Loose stones: boulders, scree below steep faces and rounded stones in streams, each resting on the ground or on others; cliffs of bedded and jointed rock.";
-    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.drainage", "hydro.depth", "settlement.sites", "settlement.roads", "settlement.edge", "weather.snow", "weather.wet", "everything that colours the ground (display only)"});
-    d["writes"] = Json::list(std::vector<std::string>{"stone.instances", "stone.face", "terrain.height (cliffs and outcrops)"});
+    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.drainage", "hydro.depth", "hydro.current", "settlement.sites", "settlement.roads", "settlement.edge", "weather.temperature", "weather.snow", "weather.wet", "terrain.cover (display only)", "settlement.spill (display only)", "sand.depth (display only)", "sand.moisture (display only)"});
+    declare(d, R"J({
+      "stone.instances":{"kind":"rows","for":"engines","holds":["form, index into forms","x, m","z, m","length, m","yaw, radians","rock, index into rocks",
+        "wear, 0 freshly broken .. 3 rounded","variant of the mesh","metres it stands above the ground around it"],
+        "when":"every operation that lays, moves or wears stones"},
+      "stone.face":{"kind":"channel","for":"engines","holds":["relief of bare rock standing out of the ground, m; 0 where there is none","rock, index into rocks"],
+        "range":[0,null],"when":"stone.cliff, stone.outcrop and stone.expose"}})J", {"terrain.height (cliffs and outcrops)"});
     d["presents"] = true;
     d["forms"] = Json::list(std::vector<std::string>(std::begin(kForms), std::end(kForms)));
     d["rocks"] = Json::list(std::vector<std::string>(std::begin(kRocks), std::end(kRocks)));
@@ -99,6 +104,7 @@ class StoneEngine : public Engine {
     o["natural"] = op_spec("Stones where nature leaves them: scree below steep ground, rounded stones along streams sized by what the water can move, boulders in the open, bare rock on the steepest slopes.",
                            Json::parse(R"({"path":"closed [[x,z],...]","circle":"or {x,z,r}; default the whole map","amount":"0..5, default 1","friction":"as for talus","rock":"as for scatter","seed":"variation"})"));
     o["erase"] = op_spec("Remove stones and bare rock in an area. The ground keeps its height.", Json::parse(R"({"circle":"{x,z,r}","path":"area"})"));
+    o["weather"] = op_spec("Age and round stones over years by stream current abrasion and freeze-thaw spalling.", Json::parse(R"({"years":"0..500, default 10"})"));
     o["list"] = op_spec("How stones lie: position, lean, top and bottom, what carries them.", Json::parse(R"({"circle":"{x,z,r}, optional","limit":"default 200"})"));
     o["look"] = op_spec("Read or change how a form of stone is made. Returns every form and the archetype catalogue.",
                         Json::parse(R"J({"form":"form to change, optional","stone":"{archetype, params, colors}","reset":"bool: back to the default"})J"));
@@ -118,6 +124,33 @@ class StoneEngine : public Engine {
     if (op == "cliff" || op == "outcrop" || op == "expose") return cliff(ctx, op, a);
     std::vector<Stone> stones = read(ctx);
     if (op == "list") return list(ctx, stones, a);
+    if (op == "weather") {
+      const double years = a.num("years", 10);
+      if (!(years >= 0 && years <= 500)) throw Error("years must be 0..500");
+      const Channel *dep = ctx.find("hydro.depth"), *cur = ctx.find("hydro.current"), *temp = ctx.find("weather.temperature");
+      if (cur && cur->comps != 2) cur = nullptr;
+      int changed = 0;
+      for (Stone& s : stones) {
+        const size_t k = size_t(ctx.index(s.x, s.z));
+        const double d = dep ? dep->data[k] : 0;
+        const double v = cur ? std::hypot(cur->data[k * 2], cur->data[k * 2 + 1]) : 0;
+        const double tc = temp ? temp->data[k] : 10.0;
+        // Stream abrasion rounds stones; freeze-thaw near or below 0 C spalls them slightly.
+        const double river_wear = d > .03 ? (.02 + .06 * std::min(v, 3.0)) : 0.0;
+        const double frost = tc < 2.0 ? .004 : .001;
+        const double dw = (river_wear + frost) * years;
+        if (dw > 1e-4) {
+          const double next_wear = clamp(s.wear + (1.0 - s.wear) * (1.0 - std::exp(-dw)), 0.0, 1.0);
+          const double shrink = std::max(.5, 1.0 - .04 * (next_wear - s.wear));
+          s.wear = next_wear, s.size = std::max(.05, s.size * shrink);
+          ++changed;
+        }
+      }
+      if (changed) write(ctx, stones);
+      Json r = stats(ctx);
+      r["changed"] = changed;
+      return r;
+    }
     if (op == "erase") {
       std::vector<uint8_t> chosen(size_t(ctx.n) * ctx.n, 0);
       for (const Area& c : read_area(ctx.n, a, 4)) chosen[size_t(c.k)] = 1;
@@ -170,8 +203,9 @@ class StoneEngine : public Engine {
 
   void present(Context& ctx, Scene& scene) override {
     if (ctx.find("stone.face") && ctx.find("terrain.height")) {
-      const Mesh& face = faces_.mesh(ctx);
-      if (!face.indices.empty()) scene.add(face);
+      Mesh face = faces_.mesh(ctx);
+      face.material = {.82f, 0, 0, .28f};
+      if (!face.indices.empty()) scene.add(std::move(face));
     }
     const std::vector<Stone> stones = read(ctx);
     if (stones.empty()) return;
@@ -180,6 +214,7 @@ class StoneEngine : public Engine {
     std::map<int, std::string> drawn;
     Mesh large;
     large.name = "stone.large";
+    large.material = {.78f, 0, 0, .32f};
     for (const Stone& s : stones) {
       const Rest r = bed.rest(s);
       const auto mesh = mesh_of(s, looks_);
@@ -195,6 +230,7 @@ class StoneEngine : public Engine {
       if (name.empty()) {
         Mesh m = *mesh;
         m.name = name = std::string("stone.") + kForms[s.form] + "." + kRocks[s.rock] + "." + std::to_string(s.wear) + "." + std::to_string(s.variant);
+        m.material = {.78f, 0, 0, .32f};
         scene.add(std::move(m));
       }
       Instance in;

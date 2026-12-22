@@ -1,0 +1,45 @@
+{
+  "occupations": {
+    "farmhouse": "farmer",
+    "barn": "farmer",
+    "shop": "merchant",
+    "inn": "innkeeper",
+    "chapel": "cleric",
+    "mill": "miller",
+    "dock": "sailor",
+    "office": "clerk",
+    "keep": "guard",
+    "tower": "guard",
+    "gate": "guard",
+    "well": "laborer"
+  },
+  "weather": {
+    "rain_mm_shelter": 1.0,
+    "rain_shelter": 0.15,
+    "heavy_rain_mm": 5.0,
+    "heavy_rain": 0.5,
+    "cold_temp_c": 2.0,
+    "winter_curfew_hours": 1.5
+  },
+  "schedules": {
+    "adult": [
+      {"from": 0, "to": 6, "goal": "home"},
+      {"from": 6, "to": 7, "goal": "stay"},
+      {"from": 7, "to": 17, "goal": "work"},
+      {"from": 17, "to": 20, "goal": "centre"},
+      {"from": 20, "to": 24, "goal": "home"}
+    ],
+    "child": [
+      {"from": 0, "to": 7.5, "goal": "home"},
+      {"from": 7.5, "to": 19, "goal": "centre"},
+      {"from": 19, "to": 24, "goal": "home"}
+    ],
+    "elder": [
+      {"from": 0, "to": 8, "goal": "home"},
+      {"from": 8, "to": 12, "goal": "centre"},
+      {"from": 12, "to": 15, "goal": "home"},
+      {"from": 15, "to": 18.5, "goal": "centre"},
+      {"from": 18.5, "to": 24, "goal": "home"}
+    ]
+  }
+}

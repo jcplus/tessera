@@ -53,8 +53,14 @@ def _load(path):
     lib.ts_tick.argtypes = [ctypes.c_void_p, ctypes.c_double]
     lib.ts_channel.restype = ctypes.POINTER(ctypes.c_float)
     lib.ts_channel.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+    lib.ts_view.restype = ctypes.c_int
+    lib.ts_view.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p]
     lib.ts_free.argtypes = [ctypes.c_void_p]
     return lib
+
+
+class _Rows(ctypes.Structure):
+    _fields_ = [("data", ctypes.c_void_p), ("count", ctypes.c_int), ("comps", ctypes.c_int), ("version", ctypes.c_uint)]
 
 
 class Tessera:
@@ -98,6 +104,16 @@ class Tessera:
             raise TesseraError("no channel " + name)
         count = n.value * n.value * comps.value
         return (ctypes.c_float * count).from_address(ctypes.addressof(ptr.contents)), (n.value, comps.value)
+
+    def view(self, name, part=None):
+        """Zero-copy rows of a list that call("present") laid out, e.g. ("water", "positions"),
+        or of a table such as "physics.poses": (ctypes array, (count, comps, version)), None without one."""
+        rows = _Rows()
+        if not self._lib.ts_view(self._host, name.encode(), part.encode() if part else None, ctypes.byref(rows)):
+            return None
+        kind = ctypes.c_uint32 if part in ("indices", "ids") else ctypes.c_float
+        count = rows.count * rows.comps
+        return (kind * count).from_address(rows.data) if count else (kind * 0)(), (rows.count, rows.comps, rows.version)
 
     def describe(self):
         return self.call("describe")

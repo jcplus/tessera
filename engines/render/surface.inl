@@ -142,43 +142,67 @@ static inline float2 rings(device const float* q, float2 p, float foot) {
 }
 
 // Whether a ray from a surface meets something, looked up in the map of the
-// scene from above. 1: free.
-static inline float clear_way(constant float* m, device const float* depth, float3 p, float3 r) {
+// scene from above. x: 1 free .. 0 blocked; y: height of the occluder above the surface.
+static inline float2 clear_way(constant float* m, device const float* depth, float3 p, float3 r) {
   int size = int(m[12]);
-  if (size == 0) return 1;
-  float t = .6f, open = 1;
+  if (size == 0) return float2(1, 0);
+  float t = .6f, open = 1, peak = 0;
   for (int i = 0; i < 20 && open > 0; ++i) {
     float3 w = p + r * t;
     float x = m[0] * w.x + m[1] * w.y + m[2] * w.z + m[3], y = m[4] * w.x + m[5] * w.y + m[6] * w.z + m[7];
     float z = m[8] * w.x + m[9] * w.y + m[10] * w.z + m[11];
-    if (x < 0 || y < 0 || x >= m[12] || y >= m[12] || z < 0) return open;
+    if (x < 0 || y < 0 || x >= m[12] || y >= m[12] || z < 0) return float2(open, peak);
     // The edge of what is far is soft, as ripples blur it.
     float under = (z - depth[int(y) * size + int(x)]) * m[15] - .25f - m[13];
+    if (under > 0) peak = max(peak, (w.y - p.y) + under);
     open = min(open, max(1 - smoothstep(0.f, .12f * t, under), smoothstep(40.f, 80.f, t)));
     t *= 1.3f;
+  }
+  return float2(open, peak);
+}
+
+// Whether a straight line from `p` to `target` clears buildings/walls in the overhead map.
+static inline float lamp_clear(constant float* m, device const float* depth, float3 p, float3 target) {
+  int size = int(m[12]);
+  if (size == 0) return 1;
+  float dx = target.x - p.x, dz = target.z - p.z;
+  if (dx * dx + dz * dz < 3.24f) return 1;  // right beneath the lamp or on its own wall
+  float open = 1;
+  for (int s = 1; s <= 4 && open > .02f; ++s) {
+    float t = .2f + .15f * float(s);  // 0.35, 0.50, 0.65, 0.80 — clears both ends
+    float3 w = p + (target - p) * t;
+    float x = m[0] * w.x + m[1] * w.y + m[2] * w.z + m[3], y = m[4] * w.x + m[5] * w.y + m[6] * w.z + m[7];
+    float z = m[8] * w.x + m[9] * w.y + m[10] * w.z + m[11];
+    if (x < 0 || y < 0 || x >= m[12] || y >= m[12] || z < 0) continue;
+    float under = (z - depth[int(y) * size + int(x)]) * m[15] - .65f - m[13];
+    if (under > 0) open = min(open, 1 - smoothstep(0.f, .6f, under));
   }
   return open;
 }
 
-// Light of the lamps about a point on what lies there.
-static inline float3 lamplight(device const float* q, float3 p, float3 n) {
+// Light of the lamps about a point on what lies there, occluded by walls in the overhead map.
+static inline float3 lamplight(device const float* q, constant float* m, device const float* depth, float3 p, float3 n) {
   float3 sum = float3(0, 0, 0);
   int wide = int(q[29]);
   if (wide == 0) return sum;
   int x = int(floor(p.x / q[30])), z = int(floor(p.z / q[30]));
   if (x < 0 || z < 0 || x >= wide || z >= wide) return sum;
   int cell = int(q[31]) + (z * wide + x) * 16;
+  float3 p0 = p + n * .25f;
   for (int i = 0; i < 16; ++i) {
     int k = int(q[cell + i]);
     if (k == 0) return sum;
-    float3 to = float3(q[k] - p.x, q[k + 1] - p.y, q[k + 2] - p.z);
+    float3 lp = float3(q[k], q[k + 1], q[k + 2]);
+    float3 to = lp - p;
     float d = dot(to, to), reach = q[k + 3] * q[k + 3];
     if (d >= reach) continue;
     float far = sqrt(d + .01f), fade = 1 - d * d / (reach * reach);
     float3 face = float3(q[k + 7], q[k + 8], q[k + 9]);
     float gets = max((dot(n, to) / far + .12f) / 1.12f, 0.f);
     if (dot(face, face) > .5f) gets = gets * max(-dot(face, to) / far, 0.f);
-    sum = sum + float3(q[k + 4], q[k + 5], q[k + 6]) * (gets * fade * fade / (d + .5f));
+    if (gets <= 0) continue;
+    float vis = d > 1.5f ? lamp_clear(m, depth, p0, lp) : 1.f;
+    sum = sum + float3(q[k + 4], q[k + 5], q[k + 6]) * (gets * vis * fade * fade / (d + .5f));
   }
   return sum;
 }
@@ -217,13 +241,43 @@ static inline float4 shine(device const float* q, constant float* m, device cons
   float sees = .4f + .6f * smoothstep(-.14f, .04f, r.y), lift = .02f + .5f * rough;
   r.y = .5f * (r.y + sqrt(r.y * r.y + lift)) + .5f * sqrt(rough);
   r = normalize(r);
-  float open = clear_way(m, depth, p, r) * sees;
-  float3 light = (sky_seen(q, r) * open + dark * (1 - open)) * back;
+  float2 cw = clear_way(m, depth, p, r);
+  float open = cw.x * sees;
+  float3 sky_r = sky_seen(q, r);
+  float3 refl_land = dark * mix(.75f, 1.35f, smoothstep(0.f, 14.f, cw.y)) + sky_r * (.14f * smoothstep(2.f, 18.f, cw.y));
+  float3 light = (sky_r * open + refl_land * (1 - open)) * back;
   float up = dot(w, sun);
   if (up > 0) {
     float3 h = normalize(sun + view);
     float c = clamp(dot(w, h), 0.f, 1.f), a = .0012f + 2 * rough, e = 1 - c * c + a * c * c;
     light = light + beam * (amount * (.02f + .98f * pow(1 - clamp(dot(view, h), 0.f, 1.f), 5.f)) * min(8.f, a / (4 * e * e * max(max(up, dot(w, view)), .1f))));
+  }
+  // Specular reflections of nearby streetlights and lit windows on wet roads and water.
+  int lwide = int(q[29]);
+  if (lwide > 0 && amount > .05f) {
+    int lx = int(floor(p.x / q[30])), lz = int(floor(p.z / q[30]));
+    if (lx >= 0 && lz >= 0 && lx < lwide && lz < lwide) {
+      int lcell = int(q[31]) + (lz * lwide + lx) * 16;
+      float3 p0 = p + n * .2f;
+      for (int i = 0; i < 16; ++i) {
+        int k = int(q[lcell + i]);
+        if (k == 0) break;
+        float3 lp = float3(q[k], q[k + 1], q[k + 2]);
+        float3 to = lp - p;
+        float d = dot(to, to), reach = q[k + 3] * q[k + 3];
+        if (d >= reach || to.y <= .1f) continue;
+        float far = sqrt(d + .01f), fade = 1 - d * d / (reach * reach);
+        float3 ldir = to * (1.f / far);
+        float lup = dot(w, ldir);
+        if (lup <= 0) continue;
+        float3 h = normalize(ldir + view);
+        float c = clamp(dot(w, h), 0.f, 1.f), a = .006f + 2 * rough, e = 1 - c * c + a * c * c;
+        float spec = amount * (.02f + .98f * pow(1 - clamp(dot(view, h), 0.f, 1.f), 5.f)) * min(6.f, a / (4 * e * e * max(max(lup, dot(w, view)), .1f)));
+        if (spec < .002f) continue;
+        float vis = d > 1.5f ? lamp_clear(m, depth, p0, lp) : 1.f;
+        light = light + float3(q[k + 4], q[k + 5], q[k + 6]) * (spec * vis * fade * fade / (d + .5f));
+      }
+    }
   }
   return float4(light.x, light.y, light.z, own * (1 - back));
 }

@@ -1,0 +1,37 @@
+{
+  "archetype": "winged",
+  "units": "degrees",
+  "stiffness_units": "N*m/rad",
+  "default_pose": "Level glide facing +Z with wings extended horizontally.",
+  "joints": [
+    {"name": "body", "parent": null, "sided": false, "free": true, "dof": [
+      {"axis": "translate_x", "negative": "left", "positive": "right", "range": null, "comfort": null, "stiffness": null},
+      {"axis": "translate_y", "negative": "down", "positive": "up", "range": null, "comfort": null, "stiffness": null},
+      {"axis": "translate_z", "negative": "back", "positive": "forward", "range": null, "comfort": null, "stiffness": null},
+      {"axis": "pitch", "negative": "dive", "positive": "climb", "range": null, "comfort": null, "stiffness": null},
+      {"axis": "yaw", "negative": "left", "positive": "right", "range": null, "comfort": null, "stiffness": null},
+      {"axis": "roll", "negative": "left", "positive": "right", "range": null, "comfort": null, "stiffness": null}
+    ]},
+    {"name": "neck", "parent": "body", "sided": false, "dof": [
+      {"axis": "flexion", "negative": "up", "positive": "down", "range": [-40, 50], "comfort": 0, "stiffness": 0.6},
+      {"axis": "lateral", "negative": "left", "positive": "right", "range": [-65, 65], "comfort": 0, "stiffness": 0.5}
+    ]},
+    {"name": "tail", "parent": "body", "sided": false, "dof": [
+      {"axis": "pitch", "negative": "up", "positive": "down", "range": [-35, 40], "comfort": 0, "stiffness": 0.4},
+      {"axis": "spread", "negative": "close", "positive": "fan", "range": [-10, 45], "comfort": 5, "stiffness": 0.3}
+    ]},
+    {"name": "wing_root", "parent": "body", "sided": true, "dof": [
+      {"axis": "flap", "negative": "downstroke", "positive": "upstroke", "range": [-55, 65], "comfort": 0, "stiffness": 2.5},
+      {"axis": "sweep", "negative": "back", "positive": "forward", "range": [-45, 35], "comfort": 0, "stiffness": 2.0},
+      {"axis": "twist", "negative": "pronation", "positive": "supination", "range": [-35, 35], "comfort": 0, "stiffness": 1.5}
+    ]},
+    {"name": "wing_wrist", "parent": "wing_root", "sided": true, "dof": [
+      {"axis": "fold", "negative": "extend", "positive": "fold", "range": [-5, 130], "comfort": 0, "stiffness": 1.2}
+    ]},
+    {"name": "leg", "parent": "body", "sided": true, "dof": [
+      {"axis": "flexion", "negative": "tuck", "positive": "extend", "range": [-60, 45], "comfort": 0, "stiffness": 0.8}
+    ]}
+  ],
+  "couplings": [],
+  "passive": []
+}
