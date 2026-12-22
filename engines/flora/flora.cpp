@@ -75,6 +75,7 @@ struct Options {
   uint32_t seed = 47;
   bool avoid = true, shore = false;
   double slope = 38, min = -1e9, max = 1e9, spacing = 6, offset = 4, percent = 40;
+  double sward = .85;  // least metres between low plants
   bool twin = false;
   int filter = -1;
 };
@@ -133,6 +134,7 @@ Options read_options(const Json& a, uint32_t seed) {
   o.slope = clamp(a.num("slope", o.slope), 1, 89);
   o.min = a.num("min_height", o.min), o.max = a.num("max_height", o.max);
   o.spacing = clamp(a.num("spacing", o.spacing), .5, 100);
+  o.sward = clamp(a.num("sward", o.sward), .25, 4);
   o.twin = a.flag("double", o.twin);
   o.offset = clamp(a.num("offset", o.offset), 0, 100);
   o.percent = clamp(a.num("percent", o.percent), 0, 100);
@@ -168,7 +170,7 @@ class Flora : public Engine {
     std::vector<std::string> styles;
     for (const auto& st : kStyles) styles.push_back(st.id);
     d["styles"] = Json::list(styles);
-    const char* common = R"({"style":"see styles","kind":"one species","weights":"[number per kind] or {kind:weight}","density":"1..10","cluster":"0..10","scale":"percent, default 100","variation":"percent, default 22","seed":"int","avoid_cover":"skip painted ground, default true","shore":"only near water","slope":"max degrees, default 38","min_height":"m","max_height":"m"})";
+    const char* common = R"({"style":"see styles","kind":"one species","weights":"[number per kind] or {kind:weight}","density":"1..10","sward":"least metres between low plants, 0.25..4, default 0.85; less for a closed sward","cluster":"0..10","scale":"percent, default 100","variation":"percent, default 22","seed":"int","avoid_cover":"skip painted ground, default true","shore":"only near water","slope":"max degrees, default 38","min_height":"m","max_height":"m"})";
     Json& o = d["ops"];
     o["reset"] = op_spec("Remove all plants.", Json());
     o["plant"] = op_spec("Plant at given points.", Json::parse(R"({"points":"[[x,z],...]","kind":"species","size":"metres, optional"})"));
@@ -690,18 +692,21 @@ class Flora : public Engine {
     if (shuffle)
       for (size_t i = cells.size(); i > 1; --i) std::swap(cells[i - 1], cells[size_t(random() * i)]);
     bool is_direct = !direct.empty();
-    size_t total = is_direct ? direct.size() : cells.size();
-    for (size_t c = 0; c < total; ++c) {
+    // A sward offers more than one place to a cell.
+    const size_t passes = !is_direct && o.sward < .85 ? size_t(std::ceil(1 / (o.sward * o.sward))) : 1;
+    size_t total = is_direct ? direct.size() : cells.size() * passes;
+    for (size_t i = 0; i < total; ++i) {
+      const size_t c = is_direct ? i : i % cells.size(), pass = is_direct ? 0 : i / cells.size();
       if (trees.size() >= kLimit) {
         ctx.notes.push_back("flora limit reached (" + std::to_string(kLimit) + ")");
         break;
       }
       double x, z;
-      Rng cell_rng(is_direct ? 0 : uint32_t(uint32_t(cells[c].k + 1) * 0x9e3779b1u) ^ (o.seed * 16777619u));
+      Rng cell_rng(is_direct ? 0 : uint32_t(uint32_t(cells[c].k + 1) * 0x9e3779b1u) ^ (o.seed * 16777619u) ^ uint32_t(pass * 0x85ebca6bu));
       Rng& draw_rng = is_direct ? random : cell_rng;
       if (is_direct) x = direct[c].x, z = direct[c].z;
       else {
-        double jitter = std::min(.42, cells[c].d * .65);
+        double jitter = passes > 1 ? .5 : std::min(.42, cells[c].d * .65);
         x = cells[c].x + (draw_rng() * 2 - 1) * jitter, z = cells[c].z + (draw_rng() * 2 - 1) * jitter;
       }
       Tree t = draw(o, draw_rng, x, z);
@@ -725,6 +730,7 @@ class Flora : public Engine {
             double gap = is_direct ? (both ? 1.35 : .45)
                          : both ? clamp((b.size + t.size) * (.53 - .035 * o.density), 2, 9)
                          : (upper(t.kind) || upper(b.kind)) ? 1.3
+                                                                             : o.sward < .85 ? o.sward  // a sward: low plants stand as close as asked
                                                                              : clamp((t.size + b.size) * (.94 - .05 * o.density), .85, 4);
             if ((x - b.x) * (x - b.x) + (z - b.z) * (z - b.z) < gap * gap) { close = true; break; }
           }

@@ -83,7 +83,9 @@ class StoneEngine : public Engine {
         "wear, 0 freshly broken .. 3 rounded","variant of the mesh","metres it stands above the ground around it"],
         "when":"every operation that lays, moves or wears stones"},
       "stone.face":{"kind":"channel","for":"engines","holds":["relief of bare rock standing out of the ground, m; 0 where there is none","rock, index into rocks"],
-        "range":[0,null],"when":"stone.cliff, stone.outcrop and stone.expose"}})J", {"terrain.height (cliffs and outcrops)"});
+        "range":[0,null],"when":"stone.cliff, stone.outcrop, stone.hogback and stone.expose"},
+      "stone.bedding":{"kind":"object","for":"internal","holds":{"dip":"degrees the beds are tilted from level","toward":"degrees in map axes, the way their upper side is tilted"},
+        "when":"stone.bedding"}})J", {"terrain.height (cliffs, outcrops and ridges)"});
     d["presents"] = true;
     d["forms"] = Json::list(std::vector<std::string>(std::begin(kForms), std::end(kForms)));
     d["rocks"] = Json::list(std::vector<std::string>(std::begin(kRocks), std::end(kRocks)));
@@ -96,6 +98,9 @@ class StoneEngine : public Engine {
                          Json::parse(R"({"path":"[[x,z],...]","height":"metres, 1..24, default 6","side":"high side seen along the path, left|right, default left","back":"metres over which the ground behind slopes away, default 4 x height","seed":"variation",)" + face + "}"));
     o["outcrop"] = op_spec("Raise an area into a block of rock with faces all around.", Json::parse(R"({"path":"closed [[x,z],...]","circle":"or {x,z,r}","height":"metres, 1..24, default 4","seed":"variation",)" + face + "}"));
     o["expose"] = op_spec("Lay bare the rock of ground that is already steep.", Json::parse(R"({"path":"closed [[x,z],...]","circle":"or {x,z,r}; default the whole map","steep":"rise per metre from which rock shows, 0.5..5, default 1",)" + face + "}"));
+    o["hogback"] = op_spec("Raise a ridge of tilted beds along a line: hard beds stand up as slabs, soft ones lie back, all bare rock. The tilt is that of stone.bedding.",
+                           Json::parse(R"({"path":"[[x,z],...], the crest","height":"metres, 2..60, default 14","width":"half width of the foot, 4..80 m, default 1.6 x height","teeth":"metres the hard beds stand out, 0..8, default a fifth of the height","bed":"thickness of a bed in metres, 2..20, default 5","rock":"granite|sandstone|limestone, default limestone","seed":"default world seed"})"));
+    o["bedding"] = op_spec("Tilt the layers of rock of the whole region; bare rock shows them so.", Json::parse(R"({"dip":"degrees from level, 0..80, default 0","toward":"degrees in map axes, the way the upper side is tilted, default 0"})"));
     o["place"] = op_spec("Lay stones at given points, one after another; later ones can lie on earlier ones.", Json::parse(R"({"points":"[[x,z],...]","yaw":"degrees, optional",)" + form + common + "}"));
     o["scatter"] = op_spec("Strew an area with stones that keep clear of each other, roads, buildings and deep water.",
                            Json::parse(R"({"path":"closed [[x,z],...]","circle":"or {x,z,r}","radius":"band along path instead of a closed area","count":"default by area",)" + form + common + "}"));
@@ -117,11 +122,21 @@ class StoneEngine : public Engine {
     if (op == "reset") {
       write(ctx, {});
       ctx.channels.erase("stone.face"), ctx.touch("stone.face");
+      ctx.records.erase("stone.bedding");
       return stats(ctx);
     }
     if (op == "stats") return stats(ctx);
     if (op == "look") return look(a);
     if (op == "cliff" || op == "outcrop" || op == "expose") return cliff(ctx, op, a);
+    if (op == "hogback") return hogback(ctx, a);
+    if (op == "bedding") {
+      const double dip = in_range(a, "dip", 0, 0, 80), toward = in_range(a, "toward", 0, -360, 360);
+      Json j = Json::object();
+      j["dip"] = dip, j["toward"] = toward;
+      ctx.records["stone.bedding"] = j;
+      ctx.touch("stone.face");
+      return j;
+    }
     std::vector<Stone> stones = read(ctx);
     if (op == "list") return list(ctx, stones, a);
     if (op == "weather") {
@@ -335,6 +350,68 @@ class StoneEngine : public Engine {
     s.wear = o.wear >= 0 ? o.wear : s.form == kPebble ? kWears - 1 : 0;
     s.variant = int(r() * kVariants) % int(kVariants);
     return s;
+  }
+
+  // A hogback: what is left where tilted beds of unlike hardness wear away.
+  // Across the crest the ground falls to both sides; along it the hard beds
+  // stand out with a steep edge on one side and the tilt of the bed on the other.
+  Json hogback(Context& ctx, const Json& a) {
+    const int n = ctx.n;
+    const int rock = a.has("rock") ? index_of(kRocks, a.text("rock", ""), "rock") : 2;
+    const std::vector<Vec2> path = read_path(a.get("path"));
+    if (path.size() < 2) throw Error("a ridge needs a path of at least two points");
+    const double height = in_range(a, "height", 14, 2, 60), width = in_range(a, "width", std::max(4.0, 1.6 * height), 4, 80);
+    const double teeth = in_range(a, "teeth", height / 5, 0, 8), bed = in_range(a, "bed", 5, 2, 20);
+    const uint32_t seed = uint32_t(a.num("seed", ctx.seed));
+    const V3 up = bed_up(ctx);
+    std::vector<double> along{0};
+    for (size_t i = 1; i < path.size(); ++i) along.push_back(along.back() + std::hypot(path[i].x - path[i - 1].x, path[i].z - path[i - 1].z));
+    if (along.back() < 4) throw Error("the crest is shorter than 4 m");
+    std::vector<float> rise(size_t(n) * n, 0);
+    const double shift = (seed % 997) * 1.7;
+    int raised = 0;
+    for (int z = 0; z < n; ++z)
+      for (int x = 0; x < n; ++x) {
+        double near = 1e18, s = 0;
+        for (size_t i = 1; i < path.size(); ++i) {
+          const double dx = path[i].x - path[i - 1].x, dz = path[i].z - path[i - 1].z, l = dx * dx + dz * dz;
+          const double t = l > 0 ? clamp(((x - path[i - 1].x) * dx + (z - path[i - 1].z) * dz) / l, 0, 1) : 0;
+          const double d = std::hypot(x - path[i - 1].x - t * dx, z - path[i - 1].z - t * dz);
+          if (d < near) near = d, s = along[i - 1] + t * std::sqrt(l);
+        }
+        const double c = near / (width * (.75 + .5 * noise3({x * .045 + shift, 3, z * .045})));
+        if (c >= 1) continue;
+        // The crest climbs and sags, and dies away at its ends.
+        const double ends = eased(std::min(s, along.back() - s) / (width * .8) + .25);
+        const double crest = height * ends * (.55 + .9 * noise3({s / 19 + shift, 7, 1}));
+        const double body = crest * std::pow(1 - c, .8);
+        // Which bed comes to the surface here, and how far into it.
+        const double wander = 1.4 * noise3({x * .11, z * .11, shift}) + .5 * noise3({x * .31, 5, z * .31 + shift});
+        const double depth = (dot({double(x), body, double(z)}, up) + wander * bed * .5) / bed;
+        const double k = std::floor(depth), f = depth - k;
+        const double hard = noise3({k * 7.31 + shift, 11, 2});
+        const double slab = eased(f / .72) * (1 - eased((f - .8) / .2));
+        const double h = body + teeth * (slab - .4) * (.3 + 1.4 * hard) * eased((1 - c) * 2.5);
+        if (h > .05) rise[size_t(z) * n + x] = float(h), ++raised;
+      }
+    if (!raised) throw Error("the ridge is too small or off the map");
+    {
+      std::vector<Stone> none;
+      const Work w(ctx, looks_, none);
+      for (size_t k = 0; k < rise.size(); ++k)
+        if (rise[k] > .05f && w.taken[k]) throw Error("a road or building stands in the way");
+    }
+    std::vector<float>& h = ctx.channel("terrain.height").data;
+    double highest = 0;
+    std::vector<uint8_t> where(size_t(n) * n, 0);
+    for (size_t k = 0; k < rise.size(); ++k) {
+      h[k] += rise[k], highest = std::max(highest, double(rise[k]));
+      if (rise[k] > .6f) where[k] = 1;
+    }
+    ctx.touch("terrain.height");
+    Json r = Json::object();
+    r["rock_cells"] = bare(ctx, where, .25, clamp(.3 + height * .03, .3, .9), rock), r["raised"] = highest;
+    return r;
   }
 
   Json cliff(Context& ctx, const std::string& op, const Json& a) {

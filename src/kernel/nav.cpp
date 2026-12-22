@@ -115,6 +115,8 @@ void lp3(const std::vector<Line>& lines, size_t begin_line, double radius, Vec& 
 constexpr double kRolls = .2;     // m/s from which a body is something to get away from, below it is in the way
 constexpr double kStride = .35;   // what lies lower is stepped over, m
 constexpr double kHeadroom = 2;   // what hangs higher is walked under, m
+constexpr double kDrop = 3;      // m down to the next cell from which it is a fall
+constexpr double kBrinkCost = 6;  // added to a metre along such a brink
 constexpr double kAdrift = 1.2;   // m of water in which a body is nobody's obstacle
 
 // Calls use(solid, speed over the ground) for each body on land.
@@ -123,6 +125,7 @@ void on_land(const Context& ctx, Use use) {
   auto it = ctx.records.find("physics.bodies");
   if (it == ctx.records.end()) return;
   for (const Json& b : it->second.items()) {
+    if (b.flag("upright", false)) continue;  // it goes by itself and is nobody's obstacle
     const Solid s = solid_of(b);
     if (s.p.x < 0 || s.p.z < 0 || s.p.x > ctx.n - 1 || s.p.z > ctx.n - 1 || ctx.depth(s.p.x, s.p.z) > kAdrift) continue;
     const Json& v = b.get("velocity");
@@ -309,6 +312,17 @@ CostField build_cost(Context& ctx, const Mover& mover, double max_depth_override
     if (!swimmer && !road && sand && sand->data[k] > 0.05f) c *= mover.sand_mult;
     if (!swimmer && !on_bridge[k] && dep && dep->data[k] > 0.02f) c += mover.wade_cost * double(dep->data[k]);
     c += double(heat_cost[k]);
+    // The brink of a drop: kept off where there is room, still crossed where there is none.
+    if (!swimmer) {
+      const int x = int(k % size_t(n)), z = int(k / size_t(n));
+      bool brink = false;
+      for (int dz = -1; dz <= 1; ++dz)
+        for (int dx = -1; dx <= 1; ++dx) {
+          const int a = x + dx, b = z + dz;
+          if (a >= 0 && b >= 0 && a < n && b < n) brink = brink || f.level[k] - f.level[size_t(b) * n + a] > kDrop;
+        }
+      if (brink) c += kBrinkCost;
+    }
     f.cost[k] = float(c);
     min_c = std::min(min_c, c);
   }

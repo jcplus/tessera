@@ -3,6 +3,7 @@
 #include <cmath>
 #include <map>
 #include <numbers>
+#include <set>
 #include <tuple>
 #include <vector>
 #include "tessera/kernel.hpp"
@@ -65,6 +66,9 @@ struct Body : Solid {
   With kind = With::Body;
   int of = -1;  // what does not move, or not by itself: its place in the record it comes from
   bool ccd = true;
+  bool upright = false;  // stands, never turns over, and goes by itself
+  bool footing = false;  // something bore it from below in the last step
+  double walk[2] = {0, 0}, grip = 6;  // m/s it makes for along x and z, and m/s2 it gains that with
   Material mat = materials[1];
   V velocity, spin, inverseInertia;
   double volume = 1;
@@ -128,6 +132,7 @@ class Meetings {
   // Ends a step: pairs of which one is awake grow old.
   void step(const Bodies& bodies, double dt);
   Json told();
+  Json held() const;
   Json save() const;
   void load(const Json& j);
   void forget(int body);  // one that is gone

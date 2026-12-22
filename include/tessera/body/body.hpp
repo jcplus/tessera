@@ -25,6 +25,13 @@ const Catalogue& catalogue();
 inline Design preset(const std::string& id) { return catalogue().preset(id); }
 inline Design read(const Json& j) { return catalogue().read(j); }
 std::vector<std::string> clips(const std::string& type);
+
+// The gallop of a quadruped of this height at the shoulders: metres in one
+// loop, the share of it that each foot is down, and when in it each comes
+// down: left hind, right hind, left fore, right fore.
+inline double gallop_stride(double height) { return 3.1 * height; }
+constexpr double kGallopStance = .25;
+constexpr double kGallopStrike[4] = {0, .12, .30, .45};
 // The catalogue with each archetype's motion clips.
 Json describe_archetypes();
 

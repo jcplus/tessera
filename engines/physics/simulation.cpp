@@ -1,5 +1,6 @@
 #include "physics.hpp"
 #include <numeric>
+#include <ranges>
 
 namespace tessera::physics {
 
@@ -197,6 +198,12 @@ bool stirs(const Body& b, V gained, double dt) {
 #ifndef TESSERA_WITH_JOLT
 static void integrate(const Context& ctx, const WaterSurface& top, const Air& air, Body& b, double gravity, double dt) {
   b.velocity.y -= gravity*dt;
+  if (b.upright && b.footing) {
+    const double x = b.walk[0]-b.velocity.x, z = b.walk[1]-b.velocity.z, more = std::hypot(x,z);
+    const double share = more > 1e-9 ? std::min(1.,b.grip*dt/more) : 0;
+    b.velocity.x += x*share, b.velocity.z += z*share;
+  }
+  b.footing = false;
   push(ctx,top,air,b,gravity,dt);
   b.spin = b.spin*std::exp(-.25*dt);
   b.p    = b.p+b.velocity*dt;
@@ -223,12 +230,27 @@ static bool ground(const Context& ctx, Body& b, Meetings& meetings) {
   static thread_local std::vector<Spot> spots;
   spots.clear();
   double deepest = -even;
+  // Of the face of the mesh under the point, so that a drop next to it does not tilt it.
   const auto normal = [&](double x, double z) {
-    const V n{height(x-.5,z)-height(x+.5,z),1,height(x,z-.5)-height(x,z+.5)};
+    const double cx = clamp(x,0,ctx.n-1.00001), cz = clamp(z,0,ctx.n-1.00001);
+    const int i = int(cx), j = int(cz);
+    const bool far = cx-i+cz-j > 1;
+    double gx = 0, gz = 0;
+    if (h) {
+      const float* c = h->data.data()+size_t(j)*size_t(ctx.n)+size_t(i);
+      const int n = ctx.n;
+      gx = far ? c[n+1]-c[n] : c[1]-c[0];
+      gz = far ? c[n+1]-c[1] : c[n]-c[0];
+    }
+    const V n{-gx,1,-gz};
     return n*(1/length(n));
   };
-  const auto stand = [&](V p, V n) {
-    const double depth = (height(p.x,p.z)-p.y)*n.y;
+  // The face is looked up only for points near enough to the ground to count.
+  const auto stand = [&](V p, const V* given = nullptr) {
+    const double over = height(p.x,p.z)-p.y;
+    if (over < -.5 || (over >= 0 && over <= deepest-even)) return;
+    const V n = given ? *given : normal(p.x,p.z);
+    const double depth = over*n.y;
     if (depth <= deepest-even) return;
     deepest = std::max(deepest,depth), spots.push_back({p,n,depth});
   };
@@ -236,22 +258,20 @@ static bool ground(const Context& ctx, Body& b, Meetings& meetings) {
     const V axis = b.shape == Shape::Capsule ? b.q.rotate({0,b.half.y,0}) : V{};
     for (int side = -1; side <= (b.shape == Shape::Capsule ? 1 : -1); side += 2) {
       const V end = b.p+axis*side, n = normal(end.x,end.z);
-      stand(end-n*b.half.x,n);
+      stand(end-n*b.half.x,&n);
     }
   } else {
     const auto corner = [&](V local) {
-      const V p = b.p+b.q.rotate(local);
-      stand(p,normal(p.x,p.z));
+      stand(b.p+b.q.rotate(local));
     };
     if (b.shape == Shape::Convex) for (const V& v : b.hull) corner(v);
     else for (int i = 0; i < 8; ++i) corner({i&1 ? b.half.x : -b.half.x,i&2 ? b.half.y : -b.half.y,i&4 ? b.half.z : -b.half.z});
-    const Columns through(b);
     const int nx = std::clamp(int(hi.x-lo.x),1,8), nz = std::clamp(int(hi.z-lo.z),1,8);
-    for (int j = 1; j < nz; ++j)
+    if (nx > 1 && nz > 1) for (const Columns through(b); int j : std::views::iota(1,nz))
       for (int i = 1; i < nx; ++i) {
         const double x = lo.x+(hi.x-lo.x)*i/nx, z = lo.z+(hi.z-lo.z)*j/nz, y = height(x,z);
         double low, high;
-        if (y > lo.y-even && through.at(x,z,low,high)) stand({x,low,z},normal(x,z));
+        if (y > lo.y-even && through.at(x,z,low,high)) stand({x,low,z});
       }
   }
   if (deepest < -1e-8) return false;
@@ -330,7 +350,7 @@ bool simulate(Context& ctx, const WaterSurface& top, Bodies& bodies, double dt, 
         Body& b = bodies[i];
         for (size_t w = 0; w < walls.size(); ++w)
           if (boxes[i].overlaps(wall_boxes[w])) collide(b, walls[w], meetings);
-        if (ground(ctx,b,meetings) && !pass) {
+        if (ground(ctx,b,meetings) && !pass && !b.upright) {
           b.velocity = b.velocity*std::exp(-b.mat.friction*h);
           b.spin     = b.spin*std::exp(-2*b.mat.friction*h);
         }

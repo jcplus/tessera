@@ -95,7 +95,7 @@ Rig biped_rig(const Design& d) {
 
 std::vector<ClipSpec> biped_clips(const Design& d, const Rig&) {
   double t = std::sqrt(d.get("height") / 1.75) * (1 + .25 * d.get("stoop"));
-  return {{"idle", 4}, {"walk", 1.05 * t}, {"run", .68 * t}, {"work", 1.6}, {"wave", 1.2}, {"sit", 4}, {"lie", 4}};
+  return {{"idle", 4}, {"walk", 1.05 * t}, {"run", .68 * t}, {"work", 1.6}, {"wave", 1.2}, {"sit", 4}, {"lie", 4}, {"ride", 1}};
 }
 
 Frame biped_motion(const Design& d, const Rig& r, const std::string& clip, double p) {
@@ -163,6 +163,25 @@ Frame biped_motion(const Design& d, const Rig& r, const std::string& clip, doubl
       set((std::string("foot") + t).c_str(), pitch(.5));
     }
     f.root = {0, -(r.bones[0].head.y - .13 * s), 0};
+  } else if (clip == "ride") {  // astride at a gallop, weight in the stirrups, hands forward
+    const double beat = std::sin(ph);
+    set("pelvis", pitch(.2 + .05 * beat));
+    set("spine", pitch(.38 + .05 * beat));
+    set("chest", pitch(.18));
+    set("neck", pitch(-.3));
+    set("head", pitch(-.3 - .06 * beat));
+    for (double side : {1.0, -1.0}) {
+      const std::string t = side > 0 ? "_l" : "_r";
+      set(("thigh" + t).c_str(), yaw(side * .86) * pitch(-1.12));
+      // The shin hangs down the flank, not in towards the other: it undoes the
+      // turn of the thigh before it bends.
+      set(("shin" + t).c_str(), pitch(1.12) * yaw(-side * .86) * roll(side * .1) * pitch(.34 - .07 * beat));
+      set(("foot" + t).c_str(), pitch(-.42 + .07 * beat));
+      set(("upperarm" + t).c_str(), pitch(-.85 + .06 * beat) * roll(side * .05));
+      set(("forearm" + t).c_str(), pitch(-.95 - .08 * beat));
+    }
+    // The seat stays at the origin: whoever sets the rider down sets the seat.
+    f.root = {0, -r.bones[0].head.y, 0};
   } else {  // idle: breathing, weight shift, a look around
     double breath = std::sin(ph * 4);
     set("chest", pitch(.02 * breath));

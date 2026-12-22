@@ -70,6 +70,18 @@ Json Meetings::told() {
   return out;
 }
 
+Json Meetings::held() const {
+  Json out = Json::array();
+  for (const auto& [pair, since] : touching_) {
+    const auto& [body, with, id] = pair;
+    if (since > .02) continue;  // ages by a step after each, until met again
+    Json c = Json::object();
+    c["body"] = body, c["with"] = kWith[with], c["id"] = id;
+    out.push(std::move(c));
+  }
+  return out;
+}
+
 Json Meetings::save() const {
   Json out = Json::array();
   for (const auto& [pair, since] : touching_) out.push(Json::list<double>({double(std::get<0>(pair)), double(std::get<1>(pair)), double(std::get<2>(pair)), since}));

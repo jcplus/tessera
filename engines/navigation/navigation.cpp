@@ -63,8 +63,15 @@ class Navigation : public Engine {
       if (!p.is_array() || p.size() < 2) throw Error(std::string(key) + " must be [x,z]");
       return ctx.index(p[0].number(), p[1].number());
     };
+    // A goal inside something is taken as the nearest place to stand.
+    auto goal_of = [&](const char* key) {
+      int k = point(key);
+      double x, z;
+      if (field_.blocked[size_t(k)] && nav::nearest_free(field_, k % ctx.n, k / ctx.n, x, z, 8)) k = ctx.index(x, z);
+      return k;
+    };
     if (op == "path") {
-      int from = point("from"), to = point("to");
+      int from = point("from"), to = goal_of("to");
       auto prev = nav::search_cost(field_, from, to, step, diagonal, slope_cost);
       Json r = Json::object();
       r["mover"] = mover->id;
@@ -108,7 +115,7 @@ class Navigation : public Engine {
       return r;
     }
     if (op == "flow") {
-      int goal = point("to");
+      int goal = goal_of("to");
       nav::FlowField ff = nav::build_flow(field_, goal, step, slope_cost);
       int reached = 0;
       for (float d : ff.dist)

@@ -264,6 +264,8 @@ static bool convex_sat(const Body& a, const Body& b, Contact& c) {
 
 Meetings::Blow resolve(Body& a, Body& b, V n, V point, double depth) {
   V u         = point-a.p, v = point-b.p;
+  if (n.y > .7) a.footing = true;
+  if (n.y < -.7) b.footing = true;
   double mass = a.inverseMass+b.inverseMass;
   a.p         = a.p+n*(depth*a.inverseMass/mass);
   b.p         = b.p-n*(depth*b.inverseMass/mass);
@@ -285,7 +287,8 @@ Meetings::Blow resolve(Body& a, Body& b, V n, V point, double depth) {
   double len = length(slip);
   if (len < 1e-9) return {point,n,normal,-speed};
   V tangent  = slip*(1/len);
-  double cap = normal*std::sqrt(a.mat.friction*b.mat.friction);
+  // What walks holds the ground by its own steps.
+  double cap = a.upright || b.upright ? 0 : normal*std::sqrt(a.mat.friction*b.mat.friction);
   apply(tangent*(-std::min(cap,len/effective(tangent))));
   return {point,n,normal,-speed};
 }

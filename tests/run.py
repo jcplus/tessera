@@ -4785,6 +4785,7 @@ def outputs_are_what_is_declared():
         w.call("terrain.drainage")
         w.call("terrain.paint")
         w.call("hydro.rivers")
+        w.call("stone.bedding", dip=40)
         w.call("stone.cliff", path=[[8, 90], [30, 95], [34, 120], [10, 122]])
         w.call("stone.scatter", path=[[90, 90], [120, 90], [120, 120], [90, 120]], count=20)
         w.call("settlement.develop", density="village", style="temperate")
@@ -4800,6 +4801,9 @@ def outputs_are_what_is_declared():
         w.call("physics.add", position=[60, 40, 60], size=[1, 1, 1])
         w.call("hydro.bed", roughness=.03)
         w.call("hydro.port", x=20, z=20, rate=.1)
+        w.call("simulate", seconds=.5, dt=.05)
+        w.call("weather.set", rain=0)  # dry enough for hooves to raise dust
+        w.call("fauna.ride", path=[[10, 10], [110, 10]])
         w.call("simulate", seconds=.5, dt=.05)
         w.call("render.image", width=48, height=32, exposure="auto")
         look(w)
@@ -5065,6 +5069,208 @@ def rays_find_the_nearest():
             except TesseraError:
                 continue
             raise AssertionError(bad)
+
+
+@test
+def upright_bodies_walk_and_keep_their_feet():
+    with Tessera(size=33) as w:
+        w.call("terrain.reset", height=1.0)
+        tall = dict(size=[.5, 1.8, .5], material="stone", position=[5, 1.9, 8])
+        a = w.call("physics.add", upright=True, **tall)["id"]
+        b = w.call("physics.add", upright=True, **dict(tall, position=[5, 1.9, 12]))["id"]
+        loose = w.call("physics.add", **dict(tall, position=[5, 1.9, 20]))["id"]
+        for bad in (dict(bodies=[loose], velocity=[1, 0]), dict(bodies=[a], velocity=[1]), dict(bodies=[a, b], velocity=[[1, 0]]), dict(bodies=[a], velocity=[1, 0], accel=0)):
+            try:
+                w.call("physics.walk", **bad)
+                raise AssertionError(bad)
+            except TesseraError:
+                pass
+        assert w.call("physics.walk", bodies=[a, b], velocity=[[2, 0], [0, 0]])["walking"] == 2
+        for _ in range(60):
+            w.tick(.05)
+        one, two = record(w, "physics.bodies")[:2]
+        assert abs(one["velocity"][0] - 2) < .05 and 9.5 < one["position"][0] < 11.5, one
+        assert abs(one["position"][1] - 1.9) < .01 and one["rotation"] == [0, 0, 0, 1], "it never tips"
+        assert abs(two["position"][0] - 5) < .01
+        touching = w.call("physics.touching")["pairs"]
+        assert {"body": a, "with": "ground", "id": -1} in touching, touching
+        w.call("physics.walk", bodies=[a], velocity=[0, 0])
+        for _ in range(20):
+            w.tick(.05)
+        assert math.hypot(*record(w, "physics.bodies")[0]["velocity"][::2]) < .05, "it brakes to a halt"
+
+
+@test
+def a_drop_neither_tilts_the_ground_nor_is_walked_along():
+    with Tessera(size=33) as w:
+        w.call("channel", name="terrain.height", values=[12.0 if x <= 16 else 0.0 for z in range(33) for x in range(33)])
+        w.call("physics.add", size=[.2, 1, 2], material="stone", position=[15.7, 12.55, 8])
+        for _ in range(60):
+            w.tick(.05)
+        rail = record(w, "physics.bodies")[0]
+        assert abs(rail["position"][0] - 15.7) < .02 and rail["position"][1] > 12.4, rail
+        path = w.call("navigation.path", **{"from": [16, 4], "to": [16, 28]})
+        assert path["found"] and sum(p[0] < 16 for p in path["points"]) > len(path["points"]) // 2, path["points"]
+
+
+@test
+def walkers_and_blocked_goals_do_not_stop_the_flow():
+    with Tessera(size=33) as w:
+        w.call("terrain.reset", height=1.0)
+        a = w.call("physics.add", upright=True, size=[.6, .8, .6], position=[16, 1.4, 16])["id"]
+        w.tick(.05)
+        assert w.call("navigation.build")["blocked_cells"] == 0, "what goes by itself is no obstacle"
+        w.call("physics.add", size=[3, 2, 3], material="stone", position=[24, 2, 16])
+        w.tick(.05)
+        r = w.call("navigation.flow", to=[24, 16], at=[[4, 16]])
+        assert r["samples"][0]["reachable"] and r["goal"] != [24, 16], r
+
+
+@test
+def cover_takes_the_force_of_a_blast():
+    with Tessera(size=33) as w:
+        w.call("terrain.reset", height=1.0)
+        open_one = w.call("physics.add", position=[12, 1.5, 16], size=[.6, 1, .6])["id"]
+        hidden = w.call("physics.add", position=[20, 1.5, 16], size=[.6, 1, .6])["id"]
+        w.call("physics.add", position=[18, 2.5, 16], size=[.5, 3, 3], material="metal")
+        before = w.call("save")
+        given = {}
+        for cover in (True, False):
+            w.call("load", data=before)
+            assert w.call("physics.blast", center=[16, 1.2, 16], radius=8, strength=100, cover=cover)["affected"] >= 2
+            v = {b["id"]: math.hypot(*b["velocity"]) for b in record(w, "physics.bodies")}
+            given[cover] = v[open_one], v[hidden]
+        assert given[True][1] <= .3 * given[True][0] and abs(given[False][1] - given[False][0]) < 1e-6, given
+
+
+@test
+def fire_hands_its_smoke_to_hosts():
+    with fire_on_a_plain(device="cpu", detail=.25) as w:
+        w.call("fire.simulate", seconds=3)
+        rows, (count, comps, _) = w.view("fire.puffs")
+        assert comps == 7 and count > 0 and any(rows[i * 7 + 5] > 0 for i in range(count)), (count, comps)
+
+
+def ride_rows(w, name, part="positions"):
+    rows, (count, comps, _) = w.view(name, part)
+    return [tuple(rows[i * comps:i * comps + comps]) for i in range(count)]
+
+
+@test
+def a_mount_keeps_its_route_and_takes_the_gait_of_its_speed():
+    with Tessera(size=129) as w:
+        ride = w.call("fauna.ride", path=[[10, 64], [118, 64]], speed=9)["id"]
+        for _ in range(20):
+            w.tick(0.05)
+        r = record(w, "fauna.riders")[0]
+        assert r["clip"] == "gallop" and abs(r["x"] - 19) < 0.3 and abs(r["z"] - 64) < 0.01 and abs(r["yaw"] - math.pi / 2) < 0.01, r
+        for speed, gait in ((4.5, "trot"), (1.5, "walk"), (0, "idle")):
+            w.call("fauna.pace", id=ride, speed=speed)
+            for _ in range(80):
+                w.tick(0.05)
+            r = record(w, "fauna.riders")[0]
+            assert r["clip"] == gait and abs(r["speed"] - speed) < 0.01, (speed, r)
+        for bad in (lambda: w.call("fauna.ride", path=[[10, 64]]), lambda: w.call("fauna.pace", id=99, speed=1),
+                    lambda: w.call("fauna.ride", path=[[10, 64], [20, 64]], speed=50)):
+            try:
+                bad()
+                raise AssertionError("accepted")
+            except TesseraError:
+                pass
+        saved = w.call("save")
+        with Tessera(size=129) as v:
+            v.call("load", data=saved.get("state", saved))
+            assert abs(record(v, "fauna.riders")[0]["x"] - record(w, "fauna.riders")[0]["x"]) < 0.01
+        assert w.call("fauna.dismiss", id=ride)["removed"] == 1
+
+
+@test
+def a_galloping_hoof_stays_where_it_was_set_down():
+    with Tessera(size=129) as w:
+        w.call("fauna.ride", path=[[10, 64], [118, 64]], speed=9, rider=False, mane=False)
+        for _ in range(20):
+            w.tick(0.01)
+        planted, moved, sunk = 0, [], 0.0
+        before = None
+        for _ in range(45):  # more than one stride
+            w.tick(0.01)
+            w.call("present", engines=["fauna"])
+            at = "mount_1"
+            row = ride_rows(w, at, "instances")[0]
+            c, s = math.cos(row[3]), math.sin(row[3])
+            now = [(row[0] + c * x + s * z, row[1] + y, row[2] - s * x + c * z) for x, y, z in ride_rows(w, at, "posed")]
+            sunk = min(sunk, min(p[1] for p in now))
+            if before:
+                down = [i for i, p in enumerate(before) if p[1] < 0.02 and now[i][1] < 0.02]
+                if down:
+                    planted += 1
+                    moved.append(min(abs(now[i][0] - before[i][0]) for i in down))
+            before = now
+        # The body goes 9 cm a step; a foot on the ground stays within 2.
+        moved.sort()
+        assert planted >= 12 and moved[len(moved) // 2] < 0.02 and sunk > -0.15, (planted, moved[len(moved) // 2], sunk)
+
+
+@test
+def hair_and_cloth_stream_behind_and_dust_rises_from_dry_ground():
+    def run(speed, rain):
+        with Tessera(size=129) as w:
+            w.call("weather.set", wind_speed=0, rain=rain)
+            w.call("fauna.ride", path=[[10, 64], [118, 64]], speed=speed)
+            for _ in range(40):
+                w.tick(0.05)
+            w.call("present", engines=["fauna"])
+            x = record(w, "fauna.riders")[0]["x"]
+            points = ride_rows(w, "fauna.drape")
+            dust = w.view("fauna.dust")
+            back = sorted(x - p[0] for p in points)
+            return back[len(back) // 2], min(p[1] for p in points), dust[1][0] if dust else 0
+
+    still, fast, wet = run(0, 0), run(9, 0), run(9, 1)
+    # Standing, the long hair hangs; at a gallop the air holds it up and back.
+    assert fast[1] > still[1] + 0.3 and fast[0] > still[0] + 0.05, ("streaming", still, fast)
+    assert still[2] == 0 and fast[2] > 30 and wet[2] < fast[2] / 5, ("dust", still[2], fast[2], wet[2])
+
+
+@test
+def a_hogback_of_tilted_beds_and_a_close_sward():
+    with Tessera(size=97) as w:
+        w.call("stone.bedding", dip=50, toward=0)
+        r = w.call("stone.hogback", path=[[20, 30], [75, 30]], height=14, width=18, teeth=3)
+        assert r["raised"] > 9 and r["rock_cells"] > 300, r
+        heights = w.call("terrain.sample", points=[[x, 30] for x in range(32, 66)])
+        heights = heights.get("heights", heights.get("values"))
+        drops = sum(1 for a, b in zip(heights, heights[1:]) if a - b > 0.6)
+        assert drops >= 2, ("beds stand out", heights)
+        for bad in (lambda: w.call("stone.hogback", path=[[20, 30]]), lambda: w.call("stone.bedding", dip=95)):
+            try:
+                bad()
+                raise AssertionError("accepted")
+            except TesseraError:
+                pass
+        area = [[10, 60], [60, 60], [60, 85], [10, 85]]
+        thin = w.call("flora.scatter", path=area, kind="grass", density=10, seed=2)["total"]
+        w.call("flora.reset")
+        close = w.call("flora.scatter", path=area, kind="grass", density=10, sward=0.4, seed=2)["total"]
+        assert close > 2.5 * thin, (thin, close)
+
+
+@test
+def bodies_are_made_and_removed_many_at_once():
+    with Tessera(size=33) as w:
+        made = w.call("physics.add", bodies=[dict(position=[5 + 3 * i, 9, 8]) for i in range(4)])["bodies"]
+        ids = [b["id"] for b in made]
+        assert len(set(ids)) == 4
+        for bad in (lambda: w.call("physics.add", bodies=[dict(position=[20, 9, 8]), dict(position=[20, 9, 8], material="air")]),
+                    lambda: w.call("physics.remove", ids=[ids[0], 999]), lambda: w.call("physics.remove", ids=[])):
+            try:
+                bad()
+                raise AssertionError("invalid batch accepted")
+            except TesseraError:
+                assert [b["id"] for b in record(w, "physics.bodies")] == ids
+        assert w.call("physics.remove", ids=ids[:3])["removed"] == 3
+        assert [b["id"] for b in record(w, "physics.bodies")] == ids[3:]
+        assert w.call("physics.add", position=[5, 9, 8])["id"] > ids[-1], "numbers do not come back"
 
 
 @test

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>风原 · 实时演算</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0c0d; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; font: 13px/1.6 system-ui, "PingFang SC", sans-serif; color: #fff; }
+  #stage { position: relative; height: 100vh; aspect-ratio: 9 / 16; max-width: 100vw; }
+  canvas { display: block; width: 100%; height: 100%; }
+  #title { position: absolute; top: 9%; width: 100%; text-align: center; color: #22262a; letter-spacing: .6em; text-indent: .6em; font-size: 26px; font-weight: 600; }
+  #hud, #keys { position: absolute; left: 12px; right: 12px; text-shadow: 0 1px 3px #000c; pointer-events: none; }
+  #hud { bottom: 34px; white-space: pre-line; }
+  #keys { bottom: 10px; opacity: .8; }
+  #fade { position: absolute; inset: 0; background: #0b0c0d; opacity: 1; transition: opacity .6s; pointer-events: none; }
+</style>
+<div id="stage">
+  <canvas id="view"></canvas>
+  <div id="title">风原</div>
+  <div id="fade"></div>
+  <div id="hud">载入引擎…</div>
+  <div id="keys">1 慢步 · 2 快步 · 3 疾驰 · 空格 暂停 · B 运动模糊</div>
+</div>
+<script type="importmap">{"imports": {"three": "./vendor/three.module.js"}}</script>
+<script type="module" src="main.mjs"></script>

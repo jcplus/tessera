@@ -108,7 +108,7 @@ class Carver {
           if (relief <= 0 || std::fabs(q) > band_) continue;
           double back = 0;
           for (int r = 0; r < 3; ++r)
-            if (share[r] > 0) back += share[r] * recess(r, b_.seed, p);
+            if (share[r] > 0) back += share[r] * recess(r, b_.seed, p, b_.up);
           q += float(back * relief);
         }
       }
@@ -262,13 +262,14 @@ class Carver {
 
 }  // namespace
 
-double recess(int rock, uint32_t seed, V3 p) {
+double recess(int rock, uint32_t seed, V3 p, V3 up) {
+  const V3 laid{p.x, dot(p, up), p.z};  // as the beds lie
   const double o = (seed % 997) * 1.7;
   const V3 q = p + V3{o, 0, -o};
   const double broad = fbm(q * .22, 2), rough = fbm(q * .9, 3);
   const double warp = fbm(q * .16 + V3{31, 5, 9}, 2) * 1.6;
   if (rock == 1) {  // sandstone: beds of all thicknesses, few cracks
-    const Strata beds(seed, p, kBeds[1]);
+    const Strata beds(seed, laid, kBeds[1]);
     const double joint = crack(.83 * q.x + .56 * q.z + .1 * p.y + warp, 4.2, .22, 5);
     const double out = .52 * beds.hard(0) + .5 * beds.hard(1) + .2 * beds.hard(2);
     return clamp(.5 * beds.undercut(0) + .4 * beds.undercut(1) - out + broad * .6 + rough * .35 + joint * .55, -1, 1);
@@ -277,7 +278,7 @@ double recess(int rock, uint32_t seed, V3 p) {
     const double u = .91 * q.x + .41 * q.z + .05 * p.y + warp, v = -.41 * q.x + .91 * q.z - .04 * p.y + warp * .7;
     const double joint = std::max(crack(u, 2.3, .3, 17), crack(v, 2.7, .3, 23));
     const double back = block(u, 2.3, 17) + block(v, 2.7, 23) - 1;
-    const Strata beds(seed, p, kBeds[2]);
+    const Strata beds(seed, laid, kBeds[2]);
     const double pit = std::max(0.0, noise3(q * .85) - .6) * 2;
     return clamp(back * .55 * (1 - joint) + joint * .6 - .2 * beds.hard(0) - .16 * beds.hard(1) + .45 * beds.undercut(0) + .3 * beds.undercut(1) + pit * .7 + broad * .6 + rough * .3, -1, 1);
   }
@@ -288,7 +289,7 @@ double recess(int rock, uint32_t seed, V3 p) {
   return clamp(back * .65 * (1 - joint) + joint * joint * .75 + broad * .9 + rough * .22, -1, 1);
 }
 
-void face_color(int rock, uint32_t seed, V3 p, double out[3]) {
+void face_color(int rock, uint32_t seed, V3 p, double out[3], V3 up) {
   rock = std::clamp(rock, 0, 2);
   const double o = (seed % 997) * 1.7;
   const V3 q = p + V3{o, 0, -o};
@@ -297,7 +298,7 @@ void face_color(int rock, uint32_t seed, V3 p, double out[3]) {
   double tone = k.grain * (noise3(q * 3) - .5), rust;
   if (k.bedding > 0) {
     // Layers show where the rock was laid bare lately and drown in dust elsewhere.
-    const Strata beds(seed, p, kBeds[rock]);
+    const Strata beds(seed, {p.x, dot(p, up), p.z}, kBeds[rock]);
     const double bare = .45 + .55 * step(-.4, .3, blotch);
     tone += k.banding * bare * (beds.hard(0) + .85 * beds.hard(1) + .7 * beds.hard(2)) + .12 * blotch;
     rust = beds.rust();
@@ -305,7 +306,7 @@ void face_color(int rock, uint32_t seed, V3 p, double out[3]) {
     tone += .2 * blotch, rust = 1.1 * blotch - .35;
   }
   // Cracks and hollows hold shadow and dirt; water leaves dark streaks.
-  tone -= .22 * std::max(0.0, recess(rock, seed, p));
+  tone -= .22 * std::max(0.0, recess(rock, seed, p, up));
   tone -= .25 * std::max(0.0, noise3({q.x * 1.6, q.y * .12, q.z * 1.6}) - .62);
   static const double kRust[3] = {.10, -.02, -.17};  // from grey to rust in linear light, about the mean
   MeshBuilder::rgb(k.color, 1 + tone, out);

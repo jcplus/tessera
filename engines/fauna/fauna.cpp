@@ -10,6 +10,7 @@
 #include <cmath>
 #include <map>
 
+#include "fauna.hpp"
 #include "species_table.inc"
 #include "tessera/body/body.hpp"
 #include "tessera/kernel.hpp"
@@ -132,10 +133,14 @@ class Fauna : public Engine {
     d["name"] = "fauna";
     d["version"] = kVersion;
     d["summary"] = "Animals: herds, flocks and schools driven by a species table, Froude-number gaits, distance-driven animation and needs (hunger, thirst, fatigue, fear).";
-    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "sand.depth", "stone.instances", "stone.face", "settlement.edge", "settlement.bridges", "hydro.depth", "hydro.sea", "hydro.current", "flora.instances", "settlement.sites", "people.agents", "fire.fires", "physics.bodies", "physics.contacts", "planet.state", "game clock"});
+    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "sand.depth", "stone.instances", "stone.face", "settlement.edge", "settlement.bridges", "hydro.depth", "hydro.sea", "hydro.current", "flora.instances", "settlement.sites", "people.agents", "fire.fires", "physics.bodies", "physics.contacts", "planet.state", "weather.state", "game clock"});
     declare(d, R"J({
       "fauna.animals":{"kind":"rows","for":"engines","holds":["species, id from kinds","x, m","y, m","z, m","yaw, radians","what it does","length, m","width without wings, m","height, m","middle of that above y, m","speed ahead, m/s"],
-        "when":"every 0.2 s while they move, each tick while there are bodies"}})J");
+        "when":"every 0.2 s while they move, each tick while there are bodies"},
+      "fauna.riders":{"kind":"rows","for":"host","holds":{"id":"from fauna.ride","x":"m","y":"m","z":"m","yaw":"radians","speed":"m/s","clip":"the gait","along":"m of its path gone"},
+        "when":"each tick while there is a mount"},
+      "fauna.dust":{"kind":"table","for":"host","holds":["x, m","y, m","z, m","radius, m","thickness 0..0.5"],
+        "when":"each tick while dust hangs in the air"}})J");
     d["presents"] = true;
     std::vector<std::string> kinds;
     for (const auto& s : species_) kinds.push_back(s.name);
@@ -148,6 +153,10 @@ class Fauna : public Engine {
                             Json::parse(R"({"density":"herds per hectare of suitable ground, default 0.4","species":"list, default all","seed":"default world seed"})"));
     o["spawn"] = op_spec("Place one group near a point.", Json::parse(R"({"kind":"species name from fauna.species","count":"default herd size","x":"metres","z":"metres","radius":"default 8"})"));
     o["remove"] = op_spec("Remove animals by species and/or area.", Json::parse(R"({"kind":"species, default all","circle":"{x,z,r}"})"));
+    o["ride"] = op_spec("Set a mount, with or without a rider, going along a route: it walks, trots or gallops by its speed, its hair and the rider's hair and cloth stream in the air that passes them, and its feet raise dust on dry ground.",
+                        Json::parse(R"J({"path":"[[x,z],...], at least two points","speed":"m/s, 0..20, default 9","loop":"bool: start again at the end, default it stops there","at":"metres of the path already gone","running":"bool: start at speed, default true","horse":"quadruped preset or {preset|archetype, params, colors}, default horse","rider":"biped preset or design, default man; false for none","cloth":"sRGB colour of cloak and scarf, false for none","mane":"bool, default true"})J"));
+    o["pace"] = op_spec("Change the speed of a mount; it walks, trots or gallops as that speed asks.", Json::parse(R"({"id":"from fauna.ride, default the first","speed":"m/s, 0..20"})"));
+    o["dismiss"] = op_spec("Take a mount away.", Json::parse(R"({"id":"from fauna.ride, default all"})"));
     o["ocean"] = op_spec("Exchange of sea fish schools with the virtual ocean through the sea edges.",
                          Json::parse(R"J({"schools":"schools to keep in the map, or \"auto\" (sea area x density x planet.state ocean.fish)","stay":"mean seconds a school stays, 10..36000, default 120","exchange":"bool, default true"})J"));
     o["stats"] = op_spec("Counts by species, state, gait and average needs, plus ocean exchange.", Json::object());
@@ -160,9 +169,9 @@ class Fauna : public Engine {
     ctx.ensure_size();
     sync(ctx);
     if (op == "reset") {
-      animals_.clear();
+      animals_.clear(), riding_.clear();
       next_group_ = 0;
-      publish(ctx);
+      publish(ctx), riding_.publish(ctx);
       return stats();
     }
     if (op == "species") {
@@ -257,6 +266,11 @@ class Fauna : public Engine {
       return stats();
     }
     if (op == "stats") return stats();
+    if (op == "ride" || op == "pace" || op == "dismiss") {
+      Json out = op == "ride" ? riding_.add(ctx, a) : op == "pace" ? riding_.pace(a) : riding_.dismiss(a);
+      riding_.publish(ctx);
+      return out;
+    }
     if (op == "look") {
       Json out = Json::object();
       if (a.has("kind")) {
@@ -279,8 +293,9 @@ class Fauna : public Engine {
 
   bool tick(Context& ctx, double dt) override {
     sync(ctx);
-    if (animals_.empty() && !sea_open(ctx)) return false;
     dt = std::min(dt, .25);
+    if (!riding_.empty()) riding_.step(ctx, dt), riding_.publish(ctx);
+    if (animals_.empty() && !sea_open(ctx)) return false;
     exchange(ctx, dt);
     if (animals_.empty()) return false;
     step(ctx, dt);
@@ -291,6 +306,7 @@ class Fauna : public Engine {
 
   void present(Context& ctx, Scene& scene) override {
     sync(ctx);
+    riding_.present(scene);
     std::vector<bool> used(species_.size());
     for (const auto& e : animals_)
       if (e.kind >= 0 && size_t(e.kind) < used.size()) used[size_t(e.kind)] = true;
@@ -349,6 +365,7 @@ class Fauna : public Engine {
       looks[species_[k].name] = looks_[k].describe();
     }
     s["species"] = sp_list, s["looks"] = looks;
+    if (!riding_.empty()) s["rides"] = riding_.save();
     return s;
   }
   void load(Context& ctx, const Json& s) override {
@@ -382,9 +399,12 @@ class Fauna : public Engine {
       looks_[k] = l.is_object() ? body::read(l) : body::preset(species_[k].body);
     }
     publish(ctx);
+    riding_.load(ctx, s.has("rides") ? s.get("rides") : Json::array());
+    riding_.publish(ctx);
   }
 
  private:
+  fauna::Riding riding_;
   std::vector<Species> species_;
   std::vector<Design> looks_;
   std::vector<Animal> animals_;

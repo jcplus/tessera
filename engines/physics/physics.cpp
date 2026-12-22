@@ -15,6 +15,36 @@ V vectorArg(const Json& j) {
   return v;
 }
 
+// The share of a body that a blast at `from` sees: land, buildings, boulders and
+// bodies at least twice as heavy are in the way.
+static double open_to(const Context& ctx, const Bodies& walls, const Bodies& bodies, V from, const Body& b) {
+  from.y = std::max(from.y,ctx.height(from.x,from.z)+.2);
+  const V flat{b.p.z-from.z,0,from.x-b.p.x};
+  const V side = length(flat) > 1e-9 ? flat*(1/length(flat)) : V{1,0,0};
+  const double wide = .8*b.extent(side), tall = .8*b.extent({0,1,0});
+  int seen = 0;
+  for (const V at : {b.p, b.p+side*wide, b.p-side*wide, b.p+V{0,tall,0}, b.p-V{0,.5*tall,0}}) {
+    const double far = length(at-from);
+    if (far < 1e-6) { ++seen; continue; }
+    const V way = (at-from)*(1/far);
+    bool open = true;
+    for (double s = .5; open && s < far-.5; s += .5) {
+      const V q = from+way*s;
+      open = q.y >= ctx.height(q.x,q.z);
+    }
+    const auto stops = [&](const Body& o) {
+      V n;
+      const double t = ray(o,from,way,&n);
+      return t > 1e-6 && t < far-1e-6;
+    };
+    for (size_t i = 0; open && i < walls.size(); ++i) open = !stops(walls[i]);
+    for (size_t i = 0; open && i < bodies.size(); ++i)
+      if (const Body& o = bodies[i]; o.id != b.id && o.inverseMass <= .5*b.inverseMass) open = !stops(o);
+    seen += open;
+  }
+  return seen/5.;
+}
+
 static const char* shapeName(Shape s) {
   switch (s) {
     case Shape::Sphere: return "sphere";
@@ -167,6 +197,14 @@ static Body makeBody(const Json& a, int id) {
     b.inverseMass    = 1/(b.volume*b.mat.density);
     b.inverseInertia = V{3/(y*y+z*z),3/(x*x+z*z),3/(x*x+y*y)}*b.inverseMass;
   }
+  if ((b.upright = a.flag("upright",false))) {
+#ifdef TESSERA_WITH_JOLT
+    throw Error("upright bodies require the built-in solver");
+#endif
+    b.inverseInertia = {}, b.spin = {};
+    b.footing = a.flag("footing",false);
+    if (const Json& w = a.get("walk"); w.is_array() && w.size() == 3) b.walk[0] = w[0].number(), b.walk[1] = w[1].number(), b.grip = w[2].number();
+  }
   b.keel = a.num("keel",0), b.streamline = a.num("streamline",0);
   if (!(b.keel >= 0 && b.keel <= 1e5)) throw Error("keel must be 0..100000 square metres");
   b.ballast = a.num("ballast",0);
@@ -189,6 +227,7 @@ static Json encode(const Body& b) {
   j["shape"]    = shapeName(b.shape);
   j["material"] = b.mat.name;
   j["ccd"]      = b.ccd;
+  if (b.upright) j["upright"] = true, j["footing"] = b.footing, j["walk"] = Json::list<double>({b.walk[0],b.walk[1],b.grip});
   j["mass"]     = 1/b.inverseMass;
   if (b.shape == Shape::Sphere) j["radius"] = b.half.x;
   else if (b.shape == Shape::Capsule) j["radius"] = b.half.x, j["height"] = b.half.y*2;
@@ -350,14 +389,16 @@ class Physics : public Engine {
     d["dynamics"] = "builtin";
 #endif
     Json& o       = d["ops"];
-    o["add"]      = op_spec("Create a body and return its state.",Json::parse(R"J({
+    o["add"]      = op_spec("Create a body and return its state, or many at once.",Json::parse(R"J({
+      "bodies":"list of what add takes, to make many in one go; returns {bodies:[...]}",
+      "upright":"true for one that stands, never turns over, is no obstacle to navigation and goes where walk sends it, default false",
       "position":"centre [x,y,z] in metres","shape":"box (default), sphere, capsule or convex","size":"full box [x,y,z], each 0.05..1000, default [1,1,1]",
       "radius":"sphere or capsule radius 0.025..500, default 0.5 (sphere) / 0.35 (capsule)","height":"capsule cylinder height 0.01..1000, default 1.0",
       "points":"convex local vertices [[x,y,z],...], 4..256 non-coplanar points","material":"wood (default), stone, metal, rubber or ice",
       "ccd":"Jolt linear cast + adaptive rotational substeps, default true; builtin always takes what is fast in small steps of its own","velocity":"[x,y,z] m/s","spin":"[x,y,z] rad/s","rotation":"unit quaternion [x,y,z,w]",
       "keel":"square metres of fin under a hull that keep it from slipping sideways, default 0","streamline":"share of the end-on drag that a fine bow and stern take away, 0..1, default 0","ballast":"metres the weight hangs below the middle while afloat, which rights a hull that leans, default 0",
       "sail":"as for the operation sail, without id","rudder":"as for the operation rudder, without id","forces":"list of what the operation force takes, without id","lamps":"list of what the operation lamp takes, without id"})J"));
-    o["remove"]   = op_spec("Remove one body.",Json::parse(R"({"id":"body id"})"));
+    o["remove"]   = op_spec("Remove bodies.",Json::parse(R"({"id":"body id","ids":"or [id,...] to remove many in one go"})"));
     o["impulse"]  = op_spec("Apply an impulse and wake a body.",Json::parse(R"({"id":"body id","impulse":"[x,y,z] N s","point":"world [x,y,z], default centre"})"));
     o["force"]    = op_spec("A force that lasts until it is set again; [0,0,0] ends it.",Json::parse(R"({"id":"body id","force":"[x,y,z] N","at":"where it acts, [x,y,z] m from the centre, default the centre",
       "turns":"true when force and place turn with the body, default false: along the axes of the map","name":"to tell it from others on the same body, up to 16, default empty"})"));
@@ -368,7 +409,9 @@ class Physics : public Engine {
     o["sail"]     = op_spec("Give a body a sail, or trim it. It draws from the wind of weather, pushes and heels the body, and cannot drive it into the wind.",Json::parse(R"({"id":"body id","area":"m2, 0 takes it down","at":"where the wind acts on it, [x,y,z] m in the axes of the body from its centre, default over the middle",
       "trim":"radians from fore and aft to the boom, 0..pi/2, or \"auto\" for the best at each moment (default); the bow is the end of the longer level side in + direction"})"));
     o["rudder"]   = op_spec("Give a body a rudder, or turn it. It steers by the water that runs past it.",Json::parse(R"({"id":"body id","angle":"radians, -pi/2..pi/2; above 0 turns the bow to port","area":"m2, 0 takes it off","at":"[x,y,z] m in the axes of the body from its centre, default low at the stern"})"));
-    o["blast"]    = op_spec("Radial impulse with linear falloff.",Json::parse(R"({"center":"[x,y,z]","radius":"positive metres","strength":"peak impulse in N s"})"));
+    o["blast"]    = op_spec("Radial impulse with linear falloff; what stands in the way takes most of it away.",Json::parse(R"({"center":"[x,y,z]","radius":"positive metres","strength":"peak impulse in N s","cover":"false to reach through walls, default true"})"));
+    o["walk"]     = op_spec("Set the level velocity that upright bodies make for; they gain it while something bears them, and brake to it as well.",Json::parse(R"({"bodies":"[id,...]","velocity":"[x,z] for all, or [[x,z],...]","accel":"m/s2, default 6"})"));
+    o["touching"] = op_spec("Every pair of body and thing that touches now.",Json::object());
     o["raycast"]  = op_spec("Nearest rigid body on a ray.",Json::parse(R"({"origin":"[x,y,z]","direction":"nonzero [x,y,z]","max_distance":"positive metres, default 10000"})"));
     o["stats"]    = op_spec("Count total, active and sleeping bodies.",Json::object());
     o["constrain"] = op_spec("Jolt: attach two bodies or pin one to the world.",Json::parse(R"({
@@ -411,6 +454,10 @@ class Physics : public Engine {
       throw Error("constraints require a Jolt build");
 #endif
     }
+    if (op == "touching") {
+      out["pairs"] = meetings.held();
+      return out;
+    }
     if (op == "stats") {
       size_t asleep   = std::count_if(bodies.begin(),bodies.end(),[](const Body& b) { return b.sleeping(); });
       out["total"]    = bodies.size();
@@ -445,11 +492,60 @@ class Physics : public Engine {
 #endif
       b.quiet = 0;
     };
-    if (op == "add") {
-      const int id = std::max(next,bodies.empty() ? 1 : bodies.back().id+1);
-      bodies.push_back(makeBody(a,id));
-      next = id+1;
-      out = encode(bodies.back());
+    if (op == "walk") {
+      const Json& ids = a.get("bodies");
+      const Json& to  = a.get("velocity");
+      if (!ids.is_array() || !to.is_array()) throw Error("walk needs bodies and velocity");
+      const bool same = to.size() == 2 && to[0].is_number();
+      if (!same && to.size() != ids.size()) throw Error("velocity must be [x,z] or one [x,z] for each body");
+      const double grip = a.num("accel",6);
+      if (!(grip > 0 && grip <= 100)) throw Error("accel must be in (0,100] m/s2");
+      std::map<int,Body*> by;
+      for (Body& b : bodies) by[b.id] = &b;
+      std::vector<std::pair<Body*,std::pair<double,double>>> set;
+      for (size_t i = 0; i < ids.size(); ++i) {
+        const auto it = by.find(int(ids[i].number()));
+        if (it == by.end()) throw Error("unknown body id");
+        if (!it->second->upright) throw Error("only upright bodies walk");
+        const Json& v = same ? to : to[i];
+        if (!v.is_array() || v.size() != 2 || !(std::hypot(v[0].number(),v[1].number()) <= 100)) throw Error("velocity must be [x,z] of at most 100 m/s");
+        set.push_back({it->second,{v[0].number(),v[1].number()}});
+      }
+      for (auto& [b,v] : set) {
+        if (b->walk[0] != v.first || b->walk[1] != v.second) b->quiet = 0;
+        b->walk[0] = v.first, b->walk[1] = v.second, b->grip = grip;
+      }
+      out["walking"] = set.size();
+    } else if (op == "add") {
+      int id = std::max(next,bodies.empty() ? 1 : bodies.back().id+1);
+      if (a.has("bodies")) {
+        const Json& many = a.get("bodies");
+        if (!many.is_array() || !many.size()) throw Error("bodies must be a list of what add takes");
+        Json made = Json::array();
+        for (const Json& one : many.items()) {
+          bodies.push_back(makeBody(one,id++));
+          made.push(encode(bodies.back()));
+        }
+        out["bodies"] = std::move(made);
+      } else {
+        bodies.push_back(makeBody(a,id++));
+        out = encode(bodies.back());
+      }
+      next = id;
+    } else if (op == "remove" && a.has("ids")) {
+      std::set<int> gone;
+      for (const Json& i : a.get("ids").items()) gone.insert(int(i.number()));
+      const size_t found = std::count_if(bodies.begin(),bodies.end(),[&](const Body& b) { return gone.count(b.id) > 0; });
+      if (gone.empty() || found != gone.size()) throw Error("unknown body id");
+      for (const int id : gone) {
+#ifdef TESSERA_WITH_JOLT
+        detach(ctx,id,true);
+#endif
+        meetings.forget(id);
+      }
+      std::erase_if(bodies,[&](const Body& b) { return gone.count(b.id) > 0; });
+      for (auto& b : bodies) b.quiet = 0;
+      out["removed"] = found;
     } else if (op == "remove" || op == "impulse" || op == "force" || op == "sail" || op == "rudder" || op == "lamp") {
       double id = a.num("id",-1);
       auto it   = std::find_if(bodies.begin(),bodies.end(),[&](const Body& b) { return b.id == id; });
@@ -481,11 +577,21 @@ class Physics : public Engine {
       double r = a.num("radius",0), strength = a.num("strength",0);
       if (!(r > 0 && strength > 0 && strength <= 1e12)) throw Error("invalid blast");
       int count = 0;
+      const bool cover = a.flag("cover",true);
+      Bodies walls;
+      if (cover) {
+        walls = standing(buildings(ctx));
+        for (Body& b : standing(boulders(ctx))) walls.push_back(std::move(b));
+      }
+      std::vector<std::pair<Body*,double>> hit;
       for (Body& b : bodies) {
-        double d = length(b.p-p);
-        if (d >= r) continue;
-        V dir = d > 0 ? (b.p-p)*(1/d) : V{0,1,0};
-        kick(b,dir*(strength*(1-d/r)),{});
+        const double d = length(b.p-p);
+        if (d < r) hit.push_back({&b,cover ? open_to(ctx,walls,bodies,p,b) : 1});
+      }
+      for (auto& [b,open] : hit) {
+        const double d = length(b->p-p);
+        V dir = d > 0 ? (b->p-p)*(1/d) : V{0,1,0};
+        kick(*b,dir*(strength*(1-d/r)*(.1+.9*open)),{});
         ++count;
       }
       out["affected"] = count;

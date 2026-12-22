@@ -85,6 +85,9 @@ std::vector<float> step_around(int n, const std::vector<Area>& cells, double hei
 int bare(Context& ctx, const std::vector<uint8_t>& where, double steep, double relief, int rock);
 
 // The mesh of all rock faces, kept until the ground or the rock changes.
+// The way across the beds of the region, from stone.bedding; upright without.
+V3 bed_up(const Context& ctx);
+
 class Faces {
  public:
   const Mesh& mesh(const Context& ctx);

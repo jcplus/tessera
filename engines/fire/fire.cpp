@@ -187,6 +187,8 @@ class Fire : public Engine {
         "radius":"m","smoke":"times that of its kind","detail":"fineness of the flow","seconds":"how long it burns, 0 for good","age":"s since it caught",
         "out":"s since it went out, -1 while it burns","points?":"[[x,y,z],...] where it burns, for fires of many places"},
         "when":"every operation, and each tick while one burns"},
+      "fire.puffs":{"kind":"table","for":"host","holds":["x, m","y, m","z, m","edge of the cube of air, m","smoke, g/m3","glow of flame, 0 for none","kelvin above the air"],
+        "when":"each tick while a fire or its smoke is there; for hosts that draw them on their own"},
       "fire.hearths":{"kind":"object","for":"internal","holds":{"most":"chimneys that smoke at most",
         "share?":"share of the houses with a fire lit; without it by the cold and the hour"},"when":"fire.hearths"}})J");
     d["presents"] = true;
@@ -201,7 +203,7 @@ class Fire : public Engine {
       "site":"or the zero-based settlement.sites index of a building to set on fire","mesh":"or {positions[], indices[]} in world metres",
       "kw":"rate of heat, 0.5..50000; default by kind, for a building 250 for each square metre of floor","radius":"metres, 0.05..20, default by kind",
       "smoke":"times the usual smoke of its kind, 0..20, default 1","seconds":"how long it burns, default 0 for ever",
-      "detail":"finer cells, 0.5..2, default 1; twice the detail costs about sixteen times as much"})J"));
+      "detail":"finer cells, 0.25..2, default 1; twice the detail costs about sixteen times as much, a quarter suits many fires or a weak processor"})J"));
     o["hearths"] = op_spec("Keep fires on the hearths of homes: smoke rises from settlement.flues. Which homes have one follows the hour and the cold, or a fixed share.",
                            Json::parse(R"J({"on":"default true","share":"of the homes, 0..1, or auto (default)","most":"fires at a time, 1..64, default 10; each costs as much as a campfire"})J"));
     o["out"] = op_spec("Put fires out. Their smoke drifts off within half a minute.", Json::parse(R"J({"id":"one fire; default all but the hearths"})J"));
@@ -215,7 +217,7 @@ class Fire : public Engine {
   Json call(Context& ctx, const std::string& op, const Json& a) override {
     ctx.ensure_size();
     if (op == "reset") {
-      live_.clear(), ctx.records.erase("fire.fires"), ctx.records.erase("fire.hearths");
+      live_.clear(), ctx.tables.erase("fire.puffs"), ctx.records.erase("fire.fires"), ctx.records.erase("fire.hearths");
       return state(ctx);
     }
     if (op == "state") return state(ctx);
@@ -421,7 +423,7 @@ class Fire : public Engine {
       b.y = a.num("y", ctx.height(b.x, b.z));
       if (!a.has("y") && ctx.depth(b.x, b.z) > .05) throw Error("there is water where the fire should be");
     }
-    b.kw = share_of(a, "kw", b.kw, .5, 50000), b.smoke = share_of(a, "smoke", 1, 0, 20), b.detail = share_of(a, "detail", 1, .5, 2), b.lasts = share_of(a, "seconds", 0, 0, 1e6);
+    b.kw = share_of(a, "kw", b.kw, .5, 50000), b.smoke = share_of(a, "smoke", 1, 0, 20), b.detail = share_of(a, "detail", 1, .25, 2), b.lasts = share_of(a, "seconds", 0, 0, 1e6);
     fires.push_back(b);
     write(ctx, fires);
     Json r = Json::object();
@@ -487,7 +489,7 @@ class Fire : public Engine {
     auto fires = read(ctx);
     const bool tended = ctx.records.count("fire.hearths");
     if (fires.empty() && !tended) {
-      live_.clear();
+      live_.clear(), ctx.tables.erase("fire.puffs");
       return;
     }
     tend(ctx, fires);
@@ -496,7 +498,31 @@ class Fire : public Engine {
     std::set<int> ids;
     for (const Blaze& b : fires) ids.insert(b.id);
     std::erase_if(live_, [&](const auto& l) { return !ids.count(l.first); });
+    puffs(ctx);
     write(ctx, fires);
+  }
+
+  // The air that shows, in cubes of two cells a side.
+  void puffs(Context& ctx) const {
+    Table& t = ctx.tables["fire.puffs"];
+    t.comps = 7, t.data.clear();
+    for (const auto& [id, l] : live_) {
+      const Plume& plume = *l.plume;
+      const auto& plan = plume.plan();
+      const float* a = plume.state();
+      for (int z = 0; z + 1 < plan.n[2]; z += 2)
+        for (int y = 0; y + 1 < plan.n[1]; y += 2)
+          for (int x = 0; x + 1 < plan.n[0]; x += 2) {
+            double smoke = 0, flame = 0, warm = 0;
+            for (int e = 0; e < 8; ++e) {
+              const float* c = a + (size_t((z + (e >> 2)) * plan.n[1] + y + (e >> 1 & 1)) * plan.n[0] + size_t(x + (e & 1))) * 8;
+              const double heat = std::clamp<double>(c[5], 0, .95);
+              smoke += std::max(0.f, c[4]) / 8, flame += std::max(0.f, c[7]) / 8, warm += kAir * heat / (1 - heat) / 8;
+            }
+            if (smoke < .02 && warm < 40) continue;
+            for (double v : {plan.at[0] + (x + 1) * plan.cell, plan.at[1] + (y + 1) * plan.cell, plan.at[2] + (z + 1) * plan.cell, 2 * plan.cell, smoke, flame, warm}) t.data.push_back(float(v));
+          }
+    }
   }
 
   Json measure(Context& ctx, const Json& a) {

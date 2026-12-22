@@ -18,13 +18,14 @@ struct Bluff {
   std::vector<float> relief;      // n x n
   std::vector<uint8_t> rock;      // n x n: 0 granite, 1 sandstone, 2 limestone
   uint32_t seed = 1;
+  V3 up{0, 1, 0};  // across the beds: the whole region's rock lies this way
 };
 
 // How far the rock stands back from its mean surface at a point, -1..1:
 // beds and their soft seams, joints, hollows.
-double recess(int rock, uint32_t seed, V3 p);
+double recess(int rock, uint32_t seed, V3 p, V3 up = {0, 1, 0});
 // Colour of bare rock at a point, in linear light.
-void face_color(int rock, uint32_t seed, V3 p, double out[3]);
+void face_color(int rock, uint32_t seed, V3 p, double out[3], V3 up = {0, 1, 0});
 
 // The surface of all rock cells. It is open where they meet plain ground and
 // there follows the straight sides of the cells exactly.

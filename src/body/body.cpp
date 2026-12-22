@@ -42,7 +42,7 @@ const Catalogue& catalogue() {
        {{"base", 0x9a6b3f}, {"belly", 0xdcc6a2}, {"accent", 0xefe7d8}}, "patches"},
       {"cat", "quadruped", {{"length", .4}, {"height", .27}, {"girth", .23}, {"legs", .055}, {"neck", .26}, {"neck_raise", .52}, {"head", .4}, {"snout", .18}, {"ears", .32}, {"tail", 1}, {"tail_bush", .05}},
        {{"base", 0x8c8984}, {"belly", 0xc9c5be}, {"accent", 0x45423f}}, "stripes"},
-      {"horse", "quadruped", {{"length", 1.25}, {"height", 1.6}, {"girth", .24}, {"legs", .045}, {"neck", .7}, {"neck_raise", .74}, {"head", .52}, {"snout", .9}, {"ears", .2}, {"tail", .72}, {"tail_bush", .07}, {"hooves", 1}},
+      {"horse", "quadruped", {{"length", 1.25}, {"height", 1.6}, {"girth", .28}, {"legs", .06}, {"neck", .6}, {"neck_raise", .66}, {"neck_girth", 1.55}, {"head", .5}, {"snout", .9}, {"ears", .34}, {"tail", .5}, {"tail_bush", .075}, {"hooves", 1}},
        {{"base", 0x6b4128}, {"belly", 0x5d3822}, {"legs", 0x2a1d16}}, "none"},
       {"cow", "quadruped", {{"length", 1.4}, {"height", 1.42}, {"girth", .3}, {"legs", .062}, {"neck", .32}, {"neck_raise", .35}, {"head", .42}, {"snout", .55}, {"ears", .26}, {"ear_droop", .55}, {"tail", .6}, {"tail_bush", .025}, {"horns", .14}, {"hooves", 1}},
        {{"base", 0xf0ece4}, {"belly", 0xe6e0d6}, {"accent", 0x231f1d}}, "patches"},
@@ -84,9 +84,10 @@ Mesh build(const Design& d, const std::string& name) {
   constexpr int kFrames = 16;
   for (const ClipSpec& spec : k.clips(d, rig)) {
     Clip c;
-    c.name = spec.name, c.duration = float(spec.duration), c.frames = kFrames;
-    for (int f = 0; f < kFrames; ++f) {
-      Frame fr = k.motion(d, rig, spec.name, double(f) / kFrames);
+    const int frames = spec.name == "gallop" ? 3 * kFrames : kFrames;  // feet come and go fast
+    c.name = spec.name, c.duration = float(spec.duration), c.frames = frames;
+    for (int f = 0; f < frames; ++f) {
+      Frame fr = k.motion(d, rig, spec.name, double(f) / frames);
       for (size_t j = 0; j < n; ++j) {
         Q q = j < fr.rot.size() ? fr.rot[j] : Q{};
         c.rotations.insert(c.rotations.end(), {float(q.x), float(q.y), float(q.z), float(q.w)});

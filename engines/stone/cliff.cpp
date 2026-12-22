@@ -76,16 +76,25 @@ int bare(Context& ctx, const std::vector<uint8_t>& where, double steep, double r
   return cells;
 }
 
+V3 bed_up(const Context& ctx) {
+  const auto it = ctx.records.find("stone.bedding");
+  if (it == ctx.records.end()) return {0, 1, 0};
+  const double dip = it->second.num("dip", 0) * M_PI / 180, to = it->second.num("toward", 0) * M_PI / 180;
+  return {std::sin(dip) * std::cos(to), std::cos(dip), std::sin(dip) * std::sin(to)};
+}
+
 const Mesh& Faces::mesh(const Context& ctx) {
   const Channel* face = ctx.find("stone.face");
   const std::vector<float>& h = ctx.find("terrain.height")->data;
   rock::Bluff b;
   b.n = ctx.n, b.height = h.data(), b.relief = face_relief(ctx), b.seed = ctx.seed;
+  b.up = bed_up(ctx);
   b.rock.resize(h.size());
   for (size_t k = 0; k < h.size(); ++k) b.rock[k] = uint8_t(clamp(face->data[k * 2 + 1], 0, 2));
   const int n = ctx.n;
   // The shape only depends on the rock cells and the ground around them.
   uint64_t key = 1469598103934665603ull ^ ctx.seed;
+  for (double v : {b.up.x, b.up.z}) key = (key ^ uint64_t(int64_t(v * 1e6))) * 1099511628211ull;
   auto feed = [&](float v) {
     uint32_t bits;
     std::memcpy(&bits, &v, 4);
@@ -144,7 +153,7 @@ const Mesh& Faces::mesh(const Context& ctx) {
     const size_t near = size_t(std::lround(p.z)) * n + size_t(std::lround(p.x));
     const int rock = kind_at(p);
     double base[3];
-    rock::face_color(rock, b.seed, p, base);
+    rock::face_color(rock, b.seed, p, base, b.up);
     // Soil and grass hold on ledges, in patches.
     const double ledge = eased((nn.y - .72 - .3 * (noise3(p * .9) - .5)) / .18);
     const double patch = eased((relief / .2 - .35 + 1.2 * (noise3(p * 1.7 + V3{3, 8, 1}) - .5)) / .4);
