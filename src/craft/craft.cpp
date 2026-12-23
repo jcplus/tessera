@@ -84,13 +84,25 @@ Part plate(double wide, double thick, double z0, double z1, double turn, int reg
   return l.part();
 }
 
+enum { kSkin, kPanel, kGlass, kMark, kMetal, kDark };
+
 struct Shape {
   std::vector<Part> parts;
   std::vector<Mount> mounts;
   double scale = 1;
 };
 
-enum { kSkin, kPanel, kGlass, kMark, kMetal, kDark };
+// A leg from inside the hull down to a wheel, `low` the height of its lowest point.
+void leg(Shape& out, double x, double z, double top, double low, double radius, double wide) {
+  const double axle = low + radius;
+  Part strut = hull({{-top, 0, .1, .1}, {-axle, 0, .07, .07}}, kMetal, 0, 12, 1);
+  move(strut, [&](V3 v) { return V3{x + v.x, -v.z, z + v.y}; });
+  out.parts.push_back(std::move(strut));
+  Part wheel = hull({{-wide / 2, 0, radius * .8, radius * .8}, {-wide * .3, 0, radius, radius}, {wide * .3, 0, radius, radius}, {wide / 2, 0, radius * .8, radius * .8}}, kDark, 0, 24, 1);
+  move(wheel, [&](V3 v) { return V3{x + v.z, axle + v.x, z + v.y}; });
+  out.parts.push_back(std::move(wheel));
+  out.mounts.push_back({"wheel", {x, low, z}, {0, -1, 0}, radius});
+}
 
 constexpr double kFighterLong = 17.62, kFighterRoot = 1.9, kFighterTip = 6.42;
 
@@ -155,6 +167,10 @@ Shape fighter(const Design& d) {
     out.mounts.push_back({"wingtip", {s * tip, .02, 4.75}, {0, 0, 1}, .09});
     out.mounts.push_back({"launch", {s * 2.6, -.35, 1}, {0, 0, -1}, .25});
   }
+  if (d.get("gear") >= .5) {
+    leg(out, 0, -5.4, -.3, -2.35, .3, .3);
+    for (double s : {-1.0, 1.0}) leg(out, s * 1.5, 2, -.6, -2.35, .38, .28);
+  }
   return out;
 }
 
@@ -192,6 +208,10 @@ Shape flying_wing(const Design& d) {
   for (double s : {-1.0, 1.0}) {
     out.mounts.push_back({"wingtip", {s * kWingTip * reach, 0, 7}, {0, 0, 1}, .03});
     out.mounts.push_back({"launch", {s * 1.2, -.7, 0}, {0, 0, -1}, .25});
+  }
+  if (d.get("gear") >= .5) {
+    leg(out, 0, -4, -.3, -2, .3, .3);
+    for (double s : {-1.0, 1.0}) leg(out, s * 1.9, 1.4, -.2, -2, .4, .3);
   }
   return out;
 }
@@ -244,12 +264,14 @@ Catalogue make_catalogue() {
       {{"length", 17.6, 8, 30, "nose to tail without the probe, metres; all but the span goes with it"},
        {"span", 12.8, 6, 30, "wing tip to wing tip, metres"},
        {"cant", 22.4, 0, 45, "degrees the fins lean outwards"},
-       {"fins", 1, .5, 1.5, "height of the fins as a share of the usual"}},
+       {"fins", 1, .5, 1.5, "height of the fins as a share of the usual"},
+       {"gear", 0, 0, 1, "1 with the wheels down, 0 with them drawn up"}},
       {{"skin", 0x8d969e}, {"panel", 0x6d767f}, {"glass", 0x7d6a48}, {"mark", 0x7d1d18}, {"metal", 0x5a5650}, {"dark", 0x0c0a09}});
   add("flying_wing",
       {{"length", 17.9, 3, 30, "nose to the rearmost tip, metres; all but the span goes with it"},
        {"span", 24.2, 6, 50, "wing tip to wing tip, metres"},
-       {"hump", 1, .6, 1.4, "height of the body over the engine as a share of the usual"}},
+       {"hump", 1, .6, 1.4, "height of the body over the engine as a share of the usual"},
+       {"gear", 0, 0, 1, "1 with the wheels down, 0 with them drawn up"}},
       {{"skin", 0x33383d}, {"panel", 0x2b3035}, {"glass", 0x160606}, {"mark", 0x7d1d18}, {"metal", 0x5a5650}, {"dark", 0x040405}});
   add("missile",
       {{"length", 3.75, .8, 12, "nose to nozzle, metres; the caliber does not go with it"},

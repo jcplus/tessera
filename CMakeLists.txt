@@ -18,7 +18,7 @@ endif()
 include(cmake/Backends.cmake)
 
 # Every builtin engine: one directory each under engines/.
-set(TESSERA_ENGINES world planet terrain weather hydro sand stone flora settlement fire navigation fauna people physics render)
+set(TESSERA_ENGINES world planet terrain weather hydro sand stone flora settlement fire navigation fauna people physics flight render)
 
 # Kernel: protocol, JSON, host, C ABI, file formats, device layer, bodies.
 file(GLOB KERNEL_SOURCES CONFIGURE_DEPENDS src/kernel/*.cpp src/kernel/io/*.cpp src/body/*.cpp src/plant/*.cpp src/rock/*.cpp src/craft/*.cpp)

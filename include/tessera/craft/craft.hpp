@@ -24,7 +24,7 @@ Json describe_archetypes();
 
 // A place on a craft that something is fixed to or comes out of.
 struct Mount {
-  std::string name;  // nozzle, wingtip, launch
+  std::string name;  // nozzle, wingtip, launch, wheel (its lowest point)
   V3 at, way;        // metres; the direction in which things leave
   double radius = 0;
 };

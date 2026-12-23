@@ -4998,6 +4998,164 @@ def work_shared_by_threads():
 
 
 @test
+def aircraft_keep_the_laws_of_flight():
+    """Turns, climbs, speeds and the run against closed forms, worked out here from the airframe alone."""
+    g, rho0 = 9.81, 1.225
+
+    def rho(h):  # standard atmosphere
+        return rho0 * (1 - 2.25577e-5 * h) ** 4.2559
+
+    def run(w, seconds, dt=.025):
+        for _ in range(round(seconds / dt)):
+            w.tick(dt)
+        return record(w, "flight.aircraft")[0]
+    for craft, bank in (("fighter", 60), ("fighter", 30), ("flying_wing", 40)):
+        with Tessera(size=33) as w:
+            a = w.call("flight.add", craft=craft, x=0, z=0, y=1000, bank=bank)["airframe"]
+            run(w, 5)
+            w.call("flight.steer", id=1, heading=-170)  # to the right, towards -x
+            c = run(w, 5)
+            v, turned = c["airspeed"], 0
+            before = math.atan2(c["velocity"][0], c["velocity"][2])
+            c = run(w, 2)
+            turned = math.remainder(math.atan2(c["velocity"][0], c["velocity"][2]) - before, math.tau) / 2
+            phi = math.radians(bank)
+            assert c["roll"] > 0 and turned < 0, (craft, c["roll"], turned)
+            assert abs(c["load"] * math.cos(phi) - 1) < .02, (craft, bank, c["load"])
+            assert abs(-turned / (g * math.tan(phi) / v) - 1) < .02, (craft, bank, turned)
+            assert abs(c["position"][1] - 1000) < 3, c["position"]
+            # Thrust makes up for the drag: that of the shape and that of the lift.
+            q = .5 * rho(1000) * v * v
+            cl = c["load"] * a["mass"] * g / (q * a["wing_area"])
+            drag = q * a["wing_area"] * (a["drag"] + cl * cl / (math.pi * a["efficiency"] * a["span"] ** 2 / a["wing_area"]))
+            assert abs(c["throttle"] * a["thrust"] * (rho(1000) / rho0) ** .8 / drag - 1) < .03, (craft, c["throttle"])
+    with Tessera(size=33) as w:  # a climb at full thrust takes all that the drag leaves
+        a = w.call("flight.add", craft="flying_wing", x=0, z=0, y=1000, height=6000, speed=140)["airframe"]
+        run(w, 20)
+        one = record(w, "flight.aircraft")[0]
+        two = run(w, 2)
+        energy = [c["position"][1] + c["airspeed"] ** 2 / 2 / g for c in (one, two)]
+        v, r = (one["airspeed"] + two["airspeed"]) / 2, rho((one["position"][1] + two["position"][1]) / 2)
+        q = .5 * r * v * v
+        cl = two["load"] * a["mass"] * g / (q * a["wing_area"])
+        drag = q * a["wing_area"] * (a["drag"] + cl * cl / (math.pi * a["efficiency"] * a["span"] ** 2 / a["wing_area"]))
+        spare = (a["thrust"] * (r / rho0) ** .8 * two["throttle"] - drag) * v / (a["mass"] * g)
+        assert spare > 5 and abs((energy[1] - energy[0]) / 2 / spare - 1) < .05, (energy, spare)
+    with Tessera(size=33) as w:  # the run
+        told = w.call("flight.add", craft="fighter", x=0, z=0)
+        a, k = told["airframe"], 0
+        while record(w, "flight.aircraft")[0]["state"] == "rolling" and k < 2000:
+            w.tick(.025)
+            k += 1
+        c = record(w, "flight.aircraft")[0]
+        assert told["stall_flaps"] < told["stall"]
+        assert abs(told["stall"] / math.sqrt(2 * a["mass"] * g / (rho0 * a["wing_area"] * a["lift"])) - 1) < .01
+        assert 1.1 < c["airspeed"] / told["stall_flaps"] < 1.35, c
+        # Between no resistance at all and a quarter of the thrust lost to it.
+        least = c["airspeed"] ** 2 * a["mass"] / 2 / a["burner"]
+        assert least < c["position"][2] < least / .75, (least, c["position"])
+        c = run(w, 45)
+        assert c["state"] == "flying" and c["gear"] == 0 and abs(c["position"][1] - 300) < 5, c
+
+
+@test
+def aircraft_follow_their_orders():
+    def at(w, k=0):
+        return record(w, "flight.aircraft")[k]
+    wind = dict(wind_speed=20, wind_dir=0, rain=0, cloud=0)  # blows along +x
+    path = [[0, 9000], [9000, 700, 9000], [9000, 0]]
+    with Tessera(size=33) as w:
+        w.call("weather.set", **wind)
+        w.call("flight.add", x=0, z=0, y=500, speed=150, path=path)
+        nearest, crab, lost = [1e9] * 3, 0, 0
+        for k in range(9600):
+            w.tick(.025)
+            if k % 10:
+                continue
+            c = at(w)
+            x, y, z = c["position"]
+            nearest = [min(n, math.hypot(x - p[0], z - p[-1])) for n, p in zip(nearest, path)]
+            if 20 < k * .025 < 30:  # straight on to the first point: the nose stands into the wind
+                crab, lost = c["yaw"], abs(math.atan2(-x, 9000 - z) - math.atan2(c["velocity"][0], c["velocity"][2]))
+        assert crab < -.12 and lost < .02, (crab, lost)
+        c = at(w)
+        assert c["holding"] and c["leg"] == 2 and abs(c["position"][1] - 700) < 10, c
+        assert max(nearest[:2]) < 185 ** 2 / (9.81 * math.tan(math.radians(60))), nearest  # it cuts the corners by less than the radius of its turn
+        # A circle about the last point, round over the ground whatever the wind.
+        far = []
+        for k in range(2400):
+            w.tick(.025)
+            far.append(math.hypot(at(w)["position"][0] - 9000, at(w)["position"][2])) if k % 40 == 0 else None
+        assert max(far) / min(far) < 1.1, (min(far), max(far))
+        saved = w.call("save")
+        [w.tick(.025) for _ in range(100)]
+        want = at(w)
+        w.call("load", data=saved)
+        [w.tick(.025) for _ in range(100)]
+        assert math.dist(at(w)["position"], want["position"]) < .5, (at(w), want)
+    n = 257  # a ridge across the way, higher than the height asked for
+    with flat_world(n, lambda x, z: max(0, 200 - 4 * abs(z - 200))) as w:
+        w.call("flight.add", x=128, z=-2500, y=100, heading=0, clearance=50)
+        w.call("flight.add", x=128, z=20, y=60, yaw=0, craft="flying_wing")
+        low = 1e9
+        for _ in range(1000):
+            w.tick(.025)
+            x, y, z = at(w)["position"]
+            if 100 < z < 256:
+                low = min(low, y - max(0, 200 - 4 * abs(z - 200)))
+        assert 30 < low < 200 and at(w)["state"] == "flying", (low, at(w))
+        assert at(w, 1)["state"] == "down" and at(w, 1)["airspeed"] == 0, at(w, 1)
+    with flat_world(129, lambda x, z: 0) as w:  # a house on the runway
+        w.call("settlement.place", type="house", x=64, z=90)
+        try:
+            w.call("flight.add", x=60, z=90)
+            raise AssertionError("an aircraft stands in a house")
+        except TesseraError:
+            pass
+        w.call("flight.add", x=60, z=20)  # it is the wing that meets it
+        for _ in range(400):
+            w.tick(.025)
+        assert at(w)["state"] == "down" and 70 < at(w)["position"][2] < 100, at(w)
+    with Tessera("flight", size=33) as f:  # alone, and what it refuses
+        f.call("add", y=200)
+        for op, bad in (("add", dict(craft="missile")), ("add", dict(y=-50)), ("add", dict(airframe=dict(mass=-1))), ("steer", dict(id=9)), ("steer", dict(id=1, path=[[0]])),
+                        ("steer", dict(id=1, loop=True, path=[[0, 0]])), ("steer", dict(id=1, speed=9999)), ("land", {})):
+            try:
+                f.call(op, **bad)
+                raise AssertionError("taken: %s %s" % (op, bad))
+            except TesseraError:
+                pass
+        assert len(record(f, "flight.aircraft")) == 1
+        f.call("remove", id=1)
+        assert not f.call("record", name="flight.aircraft")["value"]
+
+
+def rows_of(w, mesh):
+    w.call("present", engines=["flight"])
+    data, (count, comps, _) = w.view(mesh, "instances")
+    return [data[i * comps:(i + 1) * comps] for i in range(count)]
+
+
+@test
+def aircraft_are_drawn_as_they_fly():
+    with Tessera(size=65) as w:
+        w.call("weather.set", hour=23, wind_speed=0)
+        for k in range(2):
+            w.call("flight.add", x=20 + 30 * k, z=0)
+        w.call("flight.add", x=0, z=0, y=300, heading=-90)
+        assert abs(rows_of(w, "aircraft_fighter_wheels")[0][1] - record(w, "flight.aircraft")[0]["position"][1]) < 1e-3
+        meshes = {m["name"]: m for m in w.call("present", engines=["flight"])["meshes"]}
+        pos, (count, _, _) = w.view("aircraft_fighter_wheels", "positions")
+        y = record(w, "flight.aircraft")[0]["position"][1]
+        assert abs(min(pos[1:count * 3:3]) + y) < .02, "the wheels stand on the ground"
+        for _ in range(120):
+            w.tick(.025)
+        c, r = record(w, "flight.aircraft")[2], rows_of(w, "aircraft_fighter")[0]
+        assert set(meshes) == {"aircraft_fighter", "aircraft_fighter_wheels"} and len(r) == 21
+        assert c["roll"] > .5 and max(abs(a - b) for a, b in zip([r[3], r[19], r[20]], [c["yaw"], c["pitch"], c["roll"]])) < 1e-4, (r, c)
+
+
+@test
 def outputs_are_what_is_declared():
     seen, found = set(), []
 
@@ -5055,6 +5213,7 @@ def outputs_are_what_is_declared():
         w.call("simulate", seconds=.5, dt=.05)
         w.call("weather.set", rain=0)  # dry enough for hooves to raise dust
         w.call("fauna.ride", path=[[10, 10], [110, 10]])
+        w.call("flight.add", x=60, z=60, y=200)
         w.call("simulate", seconds=.5, dt=.05)
         w.call("render.image", width=48, height=32, exposure="auto")
         look(w)

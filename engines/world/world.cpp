@@ -20,7 +20,7 @@ namespace tessera {
 namespace {
 
 // Dependency order: producers before consumers.
-const char* kOrder[] = {"planet", "terrain", "weather", "hydro", "sand", "stone", "flora", "settlement", "fire", "navigation", "fauna", "people", "physics", "render"};
+const char* kOrder[] = {"planet", "terrain", "weather", "hydro", "sand", "stone", "flora", "settlement", "fire", "navigation", "fauna", "people", "physics", "flight", "render"};
 
 class World : public Engine {
  public:
