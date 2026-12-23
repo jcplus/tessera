@@ -61,8 +61,8 @@ file(WRITE "${joint_tables}.new" "${joint_text}")
 configure_file("${joint_tables}.new" "${joint_tables}" COPYONLY)
 target_include_directories(tessera_kernel PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 
-# The standard human and the standard horse: compiled in as byte arrays.
-foreach(who human horse)
+# The standard human, how its face moves, and the standard horse: compiled in as byte arrays.
+foreach(who human face horse)
   set(base_out "${CMAKE_CURRENT_BINARY_DIR}/${who}_base.inc")
   set(base_file "${CMAKE_CURRENT_SOURCE_DIR}/src/body/${who}.bin")
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${base_file}")

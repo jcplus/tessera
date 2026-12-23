@@ -196,6 +196,97 @@ void grow_hair(Painter& out, const Design& d, const Human& h, const Shell& all, 
   }
 }
 
+// Behind the lips: a pocket that goes on from their rims, the teeth and the
+// tongue.
+void fill_mouth(Painter& out, const Human& h, double age, int level) {
+  const double s = h.scale;
+  const auto& P = h.points[size_t(level)];
+  std::map<std::pair<uint32_t, uint32_t>, bool> edges;
+  for (const Tri& t : h.tris[size_t(level)])
+    for (size_t k = 0; k < 3; ++k) edges[{t[k], t[(k + 1) % 3]}] = true;
+  V3 middle{};
+  std::vector<std::pair<uint32_t, uint32_t>> rim;
+  for (const auto& [e, yes] : edges) {
+    const Point &a = P[e.first], &b = P[e.second];
+    if (edges.count({e.second, e.first}) || a.eye > 0 || std::fabs(a.rest.x) > .03 || std::fabs(a.rest.y - 1.533) > .01 || b.eye > 0) continue;
+    rim.push_back(e), middle = middle + a.p;
+  }
+  if (rim.empty()) return;
+  middle = middle * (1.0 / double(rim.size()));
+  const Material moist{.6f, 0, 0, .25f};
+  // How far each place of the rim is on the lower lip: 0..1, by how it goes
+  // with the jaw.
+  const FaceMove* jaw = nullptr;
+  for (const FaceMove& f : face_moves())
+    if (f.name == "jaw_open") jaw = &f;
+  double most = 1e-6;
+  auto down = [&](uint32_t i) { return jaw && P[i].from[0] != kStill ? std::max(0.0, -jaw->move[P[i].from[0]].y) : 0.0; };
+  for (const auto& [a, b] : rim) most = std::max(most, down(a));
+  // The pocket widens round the teeth and closes behind them.
+  auto at = [&](uint32_t i, int row) {
+    Point p = P[i];
+    const double low = down(i) / most;
+    const V3 out_ = V3{(P[i].p.x - middle.x) * .4, (1 - 2 * low) * .013 * s, 0};
+    if (row == 1) p.p = P[i].p + out_ * .7 + V3{0, 0, -.009 * s};
+    if (row == 2) p.p = P[i].p + out_ + V3{0, 0, -.045 * s};
+    if (row == 3) p.p = middle + V3{0, -.004, -.075} * s;
+    if (row == 3)
+      for (float& w : p.share) w = 0;
+    constexpr double shade[4] = {1, .45, .14, .05};
+    return out.vertex(p, p.p, unit(V3{0, 0, .5} + (middle + V3{0, 0, -.04} * s - p.p) * (1 / (.02 * s))), Colour{.26, .06, .05} * shade[row], moist);
+  };
+  for (const auto& [a, b] : rim)
+    for (int row = 0; row < 3; ++row) {
+      const uint32_t i = at(b, row), j = at(a, row), k = at(a, row + 1), l = at(b, row + 1);
+      out.m.indices.insert(out.m.indices.end(), {i, j, k, i, k, l});
+    }
+  grow_teeth(out, h, age, level);
+  // Little light gets in: it falls off behind the lips.
+  double front = -1e9;
+  for (const Point& p : h.inner[0]) front = std::max(front, p.p.z);
+  out.add(Shell{h.inner[2], h.inner_tris[2]}, [](const Point& p) { return p.p; },
+          [&](const Point& p, const V3&) { return Colour{.34, .10, .09} * std::exp(-std::max(0.0, front - p.p.z) / (.022 * s)); }, moist, false);
+}
+
+// The movements of the face as shifts of the vertices painted so far.
+void move_face(Painter& out, const Human& h, int level) {
+  const auto& P = h.points[size_t(level)];
+  std::vector<uint32_t> moving;  // vertices of the mesh
+  for (uint32_t v = 0; v < out.from.size(); ++v)
+    if (out.from[v][0] != kStill) moving.push_back(v);
+  std::vector<Tri> near;
+  for (const Tri& t : h.tris[size_t(level)])
+    if (P[t[0]].from[0] != kStill || P[t[1]].from[0] != kStill || P[t[2]].from[0] != kStill) near.push_back(t);
+  auto here = [&](const std::vector<V3>& d, uint16_t k) { return h.face[k][0] * d[k].x + h.face[k][1] * d[k].y + h.face[k][2] * d[k].z; };
+  for (const FaceMove& f : face_moves()) {
+    // How the normals turn.
+    std::vector<V3> was(h.face.size()), now(h.face.size());
+    auto moved = [&](const Point& p) { return p.from[0] == kStill ? p.p : p.p + here(f.move, p.from[0]); };
+    for (const Tri& t : near) {
+      const V3 a = cross(P[t[1]].p - P[t[0]].p, P[t[2]].p - P[t[0]].p), b0 = moved(P[t[0]]), b = cross(moved(P[t[1]]) - b0, moved(P[t[2]]) - b0);
+      for (uint32_t i : t)
+        if (const uint16_t k = P[i].from[0]; k != kStill) was[k] = was[k] + a, now[k] = now[k] + b;
+    }
+    Morph m;
+    m.name = f.name;
+    for (uint32_t v : moving) {
+      V3 d{}, n{}, arc{};
+      for (size_t k = 0; k < 3; ++k) {
+        const uint16_t i = out.from[v][k];
+        if (i == kStill) continue;
+        const double w = out.share[v][k];
+        d = d + here(f.move, i) * w, n = n + (unit(now[i]) - unit(was[i])) * w;
+        if (!f.arc.empty()) arc = arc + here(f.arc, i) * w;
+      }
+      if (len(d) < 2e-5 && len(arc) < 2e-5 && len(n) < .01) continue;
+      m.at.push_back(v);
+      m.move.insert(m.move.end(), {float(d.x), float(d.y), float(d.z)}), m.turn.insert(m.turn.end(), {float(n.x), float(n.y), float(n.z)});
+      if (!f.arc.empty()) m.arc.insert(m.arc.end(), {float(arc.x), float(arc.y), float(arc.z)});
+    }
+    out.skin->morphs.push_back(std::move(m));
+  }
+}
+
 }  // namespace
 
 Mesh dress(const Design& d, const Human& h, int level) {
@@ -315,6 +406,8 @@ Mesh dress(const Design& d, const Human& h, int level) {
   }
 
   if (hair > .04) grow_hair(out, d, h, all, level, locks, strand);
+  if (level < 2) fill_mouth(out, h, age, level);
+  if (level < 2) move_face(out, h, level);
   Mesh& m = out.m;
   for (const Bone& b : h.rig.bones) {
     Joint j;

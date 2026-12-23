@@ -18,6 +18,7 @@ namespace tessera::body {
 namespace {
 
 #include "human_base.inc"
+#include "face_base.inc"
 
 struct Tape {
   std::string name;
@@ -171,6 +172,76 @@ const Base& base() {
   return b;
 }
 
+// How the face moves: shifts of points of the left half, and the inside of the
+// mouth, which is stored whole. Places are numbered left, right, inside.
+struct FaceBase {
+  std::vector<uint16_t> at;
+  std::vector<V3> inner;
+  struct Part {
+    int first, count;
+    std::vector<Tri> tris;
+  };
+  std::vector<Part> parts;
+  std::vector<FaceMove> moves;
+  std::vector<int> slot;  // of each vertex of the left half, -1 for most
+
+  FaceBase() {
+    const uint8_t* p = k_face_base + 4;
+    auto get = [&](auto v) {
+      std::memcpy(&v, p, sizeof v), p += sizeof v;
+      return v;
+    };
+    auto u16 = [&] { return size_t(get(uint16_t{})); };
+    const size_t units = u16(), pairs = u16(), n = u16(), in = u16(), sheets = u16();
+    for (size_t i = 0; i < n; ++i) at.push_back(uint16_t(u16()));
+    for (size_t i = 0; i < in; ++i) {
+      V3 q;
+      q.x = get(0.f), q.y = get(0.f), q.z = get(0.f);
+      inner.push_back(q);
+    }
+    for (size_t i = 0; i < sheets; ++i) {
+      Part s;
+      s.first = int(u16()), s.count = int(u16());
+      for (size_t k = u16(); k > 0; --k) {
+        const uint32_t a = uint32_t(u16()), b = uint32_t(u16()), c = uint32_t(u16());
+        s.tris.push_back({a, b, c});
+      }
+      parts.push_back(std::move(s));
+    }
+    const Base& b = base();
+    for (size_t u = 0; u < units; ++u) {
+      const std::string name(reinterpret_cast<const char*>(p), strnlen(reinterpret_cast<const char*>(p), 16));
+      p += 16;
+      const double step = get(0.f);
+      std::vector<V3> d(n + in);
+      for (V3& v : d) v.x = get(int8_t{}) * step, v.y = get(int8_t{}) * step, v.z = get(int8_t{}) * step;
+      const bool arc = name == "lid_arc";
+      for (size_t side = 0; side < (u < pairs || arc ? 2u : 1u); ++side) {
+        const bool both = u >= pairs && !arc;
+        std::vector<V3> all(n * 2 + in);
+        for (size_t i = 0; i < n; ++i) {
+          const bool mid = b.middle(at[i]);
+          if (mid) all[i] = side ? mirror(d[i]) : d[i];
+          else if (both) all[i] = d[i], all[n + i] = mirror(d[i]);
+          else all[side * n + i] = side ? mirror(d[i]) : d[i];
+        }
+        for (size_t i = 0; i < in; ++i) all[2 * n + i] = d[n + i];
+        const char* tail = side ? "_r" : "_l";
+        if (arc) {
+          for (FaceMove& m : moves)
+            if (m.name == std::string("lid_close") + tail) m.arc = all;
+        } else moves.push_back({both ? name : name + tail, all, {}});
+      }
+    }
+    slot.assign(size_t(b.count[2]), -1);
+    for (size_t i = 0; i < n; ++i) slot[at[i]] = int(i);
+  }
+};
+const FaceBase& face_base() {
+  static const FaceBase f;
+  return f;
+}
+
 // The numbers that make a body.
 struct Shape {
   std::vector<double> bones;  // change of each bone's length, as a share of it
@@ -199,7 +270,7 @@ struct Frames {
   V3 head, hand, foot;
 };
 
-V3 vertex(const Base& b, const Shape& s, const Frames& at, int v) {
+V3 flesh(const Base& b, const Shape& s, int v) {
   const size_t i = size_t(v), H = size_t(b.count[2]);
   V3 p = b.rest[i];
   for (int k = 0; k < b.bones; ++k)
@@ -216,14 +287,17 @@ V3 vertex(const Base& b, const Shape& s, const Frames& at, int v) {
       const double k = s.face[size_t(m)] * double(b.face_step[size_t(m)]);
       p.x += q[0] * k, p.y += q[1] * k, p.z += q[2] * k;
     }
-  const auto& z = b.zone[i];
+  return p;
+}
+// Then the sizes of the head, the hands and the feet, and the face of a child.
+// `rest` is the place on the standard body.
+V3 settle(const Base& b, const Shape& s, const Frames& at, V3 rest, bool ball, const std::array<double, 3>& z, V3 p) {
   if (z[0] > 0) {
     if (s.young != 0) {
       // A small child: big eyes, a short nose and jaw under a full forehead. A
       // little of it softens a face, less than none hardens it.
-      const V3 rest = b.rest[i], up = at.head - b.joint[size_t(b.head)].at;
+      const V3 up = at.head - b.joint[size_t(b.head)].at;
       const V3 eye = b.joint[size_t(b.find("eye_l"))].at, tip = b.rest[size_t(b.nose)];
-      const bool ball = b.mark[i] & 1;
       const double y = s.young, front = std::clamp((rest.z - .01) / .06, 0.0, 1.0);
       const double low = std::clamp((eye.y - .012 - rest.y) / .07, 0.0, 1.2) * front;
       p.y += low * y * .014, p.x *= 1 - .07 * y * low, p.z -= y * low * .007;
@@ -241,6 +315,10 @@ V3 vertex(const Base& b, const Shape& s, const Frames& at, int v) {
   if (z[1] > 0) p = scaled_about(p, at.hand, V3{1, 1, 1} * s.hand, z[1]);
   if (z[2] > 0) p = scaled_about(p, at.foot, V3{1, 1, 1} * s.foot, z[2]);
   return p;
+}
+V3 vertex(const Base& b, const Shape& s, const Frames& at, int v) {
+  const size_t i = size_t(v);
+  return settle(b, s, at, b.rest[i], b.mark[i] & 1, b.zone[i], flesh(b, s, v));
 }
 Frames frames_of(const Base& b, const Shape& s) { return {joint_at(b, s.bones, b.head), joint_at(b, s.bones, b.hand_joint), joint_at(b, s.bones, b.foot)}; }
 
@@ -493,6 +571,10 @@ std::shared_ptr<const Human> make(const Figure& f) {
   // Each side on its own, then set beside each other.
   std::vector<V3> joints(size_t(b.joints));
   std::array<std::vector<Point>, 2> half;
+  const FaceBase& moving = face_base();
+  const size_t K = moving.at.size();
+  h.face.resize(K * 2 + moving.inner.size());
+  std::vector<Point> inner(moving.inner.size());
   for (size_t side = 0; side < 2; ++side) {
     Shape t = s;
     for (size_t l = 0; l < 4; ++l) {
@@ -545,6 +627,38 @@ std::shared_ptr<const Human> make(const Figure& f) {
       p.eye = m & 1 ? 1 : 0, p.lip = m & 2 ? 1 : 0, p.ear = m & 8 ? 1 : 0;
       p.p = p.p * h.scale;
     }
+    // What a small shift on the standard face comes to.
+    auto slopes = [&](V3 rest, const std::array<double, 3>& z, V3 p) {
+      constexpr double e = 1e-4;
+      const V3 o = settle(b, t, at, rest, false, z, p), step[3] = {{e, 0, 0}, {0, e, 0}, {0, 0, e}};
+      std::array<V3, 3> m;
+      for (size_t a = 0; a < 3; ++a) m[a] = (settle(b, t, at, rest, false, z, p + step[a]) - o) * (h.scale / e);
+      return m;
+    };
+    for (size_t i = 0; i < K; ++i) {
+      const size_t v = moving.at[i];
+      auto m = slopes(b.rest[v], b.zone[v], flesh(b, t, int(v)));
+      if (side) m = {mirror(m[0]) * -1, mirror(m[1]), mirror(m[2])};
+      h.face[side * K + i] = m;
+      half[side][v].from[0] = uint16_t(b.middle(int(v)) ? i : side * K + i), half[side][v].share[0] = 1;
+    }
+    if (side == 0) {
+      // The inside of the mouth goes with the lips where they meet.
+      size_t lip = 0;
+      const V3 meet{0, 1.534, .143};
+      for (size_t v = 0; v < H; ++v)
+        if (len(b.rest[v] - meet) < len(b.rest[lip] - meet)) lip = v;
+      const V3 along = flesh(b, t, int(lip)) - b.rest[lip];
+      for (size_t i = 0; i < inner.size(); ++i) {
+        const V3 rest = moving.inner[i];
+        const std::array<double, 3> z{1, 0, 0};
+        Point& p = inner[i];
+        p.p = settle(b, t, at, rest, false, z, rest + along) * h.scale, p.rest = rest;
+        p.joint[0] = uint8_t(b.head), p.weight[0] = 1;
+        p.from[0] = uint16_t(2 * K + i), p.share[0] = 1;
+        h.face[2 * K + i] = slopes(rest, z, rest + along);
+      }
+    }
     for (int j = 0; j < b.joints; ++j) {
       const auto& J = b.joint[size_t(j)];
       if (J.other < 0 && side == 0) joints[size_t(j)] = js[size_t(j)] * h.scale;
@@ -592,16 +706,34 @@ std::shared_ptr<const Human> make(const Figure& f) {
     stood[size_t(j)] = J.parent < 0 ? joints[size_t(j)] : stood[size_t(J.parent)] + turn(bent[size_t(J.parent)], joints[size_t(j)] - joints[size_t(J.parent)]);
   }
   double ground = 1e9;
-  for (auto& side : half)
-    for (Point& p : side) {
+  for (auto* side : {&half[0], &half[1], &inner})
+    for (Point& p : *side) {
+      if (p.from[0] != kStill && (side != &half[1] || p.from[0] >= K))
+        for (V3& m : h.face[p.from[0]]) {
+          V3 q{};
+          for (size_t k = 0; k < 4; ++k)
+            if (p.weight[k] > 0) q = q + turn(bent[p.joint[k]], m) * double(p.weight[k]);
+          m = q;
+        }
       V3 q{};
       for (size_t k = 0; k < 4; ++k)
         if (p.weight[k] > 0) q = q + (stood[p.joint[k]] + turn(bent[p.joint[k]], p.p - joints[p.joint[k]])) * double(p.weight[k]);
       p.p = q;
       ground = std::min(ground, q.y);
     }
-  for (auto& side : half)
-    for (Point& p : side) p.p.y -= ground;
+  for (auto* side : {&half[0], &half[1], &inner})
+    for (Point& p : *side) p.p.y -= ground;
+  for (size_t k = 0; k < moving.parts.size() && k < h.inner.size(); ++k) {
+    const auto& part = moving.parts[k];
+    h.inner[k].assign(inner.begin() + part.first, inner.begin() + part.first + part.count);
+    for (Tri f : part.tris) {
+      for (uint32_t& i : f) i -= uint32_t(part.first);
+      h.inner_tris[k].push_back(f);
+      const V3 c = cross(h.inner[k][f[1]].p - h.inner[k][f[0]].p, h.inner[k][f[2]].p - h.inner[k][f[0]].p);
+      for (uint32_t i : f) h.inner[k][i].n = h.inner[k][i].n + c;
+    }
+    for (Point& p : h.inner[k]) p.n = unit(p.n);
+  }
   for (V3& j : stood) j.y -= ground;
 
   // Levels: each takes the first vertices of the finest, left then right.
@@ -676,6 +808,8 @@ std::shared_ptr<const Human> make(const Figure& f) {
 }
 
 }  // namespace
+
+const std::vector<FaceMove>& face_moves() { return face_base().moves; }
 
 std::shared_ptr<const Human> human_of(const Design& d) {
   static std::mutex lock;

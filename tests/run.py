@@ -3427,6 +3427,12 @@ def bodies_follow_archetypes():
             weights = glb_accessor(data, doc, attrs["WEIGHTS_0"])
             joints = glb_accessor(data, doc, attrs["JOINTS_0"])
             assert max(joints) < len(skin["joints"])
+            if m["name"].startswith("person_"):  # the movements of the face as shape keys
+                keys = m["extras"]["targetNames"]
+                assert "jaw_open" in keys and len(keys) == len(m["primitives"][0]["targets"]) == len(m["weights"])
+                for t in m["primitives"][0]["targets"]:
+                    a = doc["accessors"][t["POSITION"]]
+                    assert 0 < a["sparse"]["count"] < a["count"] == len(joints) // 4 and doc["bufferViews"][a["sparse"]["values"]["bufferView"]]["byteLength"] == 12 * a["sparse"]["count"]
             for i in range(0, len(weights), 4):
                 assert abs(sum(weights[i:i + 4]) - 1) < 1e-3
         clips = {p.get("clip") for p in placed if p["mesh"].startswith(("person_", "animal_"))}
@@ -5017,6 +5023,11 @@ def scene_flood():
 
 
 @test
+def scene_shore():
+    scene("shore")
+
+
+@test
 def scene_rollers():
     scene("rollers")
 
@@ -5486,6 +5497,260 @@ def dressed(garments, wind=0, clip="idle", seconds=1.5, body="man", then=None):
         at = record(w, "people.agents")[0]
         w.call("present", engines=["people"])
         return at, ride_rows(w, "people.cloth")
+
+
+@test
+def an_open_mouth_has_a_back():
+    """What stands behind the head is not seen through the mouth, and nothing in there is as light as the sky."""
+    for body in ("man", "woman", "child"):
+        for face in ({"jaw_open": 1}, {"jaw_open": 0.35}, {"corners_up": 1, "lips_apart_wide": 0.8}):
+            with Tessera(size=17) as w:
+                w.call("render.submit", bodies=[{"body": body, "x": 8, "z": 8, "face": face}],
+                       meshes=[{"name": "wall", "positions": [0, -2, 7, 16, -2, 7, 16, 5, 7, 0, 5, 7], "indices": [0, 1, 2, 0, 2, 3], "colors": [0.9, 0, 0.9] * 4}])
+                name = next(m["name"] for m in w.call("present", engines=["render"])["meshes"] if m["moves"])
+                rim = [p for p, c in zip(ride_rows(w, name, "posed"), ride_rows(w, name, "colors")) if abs(c[0] - 0.26) < 1e-3 and abs(c[1] - 0.06) < 1e-3]
+                lo, hi = ([f(p[k] for p in rim) for k in range(3)] for f in (min, max))
+                mid = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, hi[2]]
+                half = (hi[0] - lo[0]) * 0.6
+                for yaw, pitch in ((0, 0), (0, 25), (0, -25), (25, 0), (-25, 10)):
+                    r = w.call("render.image", width=90, height=90, supersample=1, target=[8 + mid[0], mid[1], 8 + mid[2]], distance=0.8, yaw=yaw, pitch=pitch,
+                               fov=math.degrees(2 * math.atan(half / 0.8)), encode="base64")
+                    raw = png_ok(base64.b64decode(r["png_base64"]), pixels=True)
+                    # The rim as it is seen, about the middle of the image.
+                    a, b, seen = math.radians(yaw), math.radians(pitch), []
+                    for p in rim:
+                        x, y, z = (p[k] - mid[k] for k in range(3))
+                        out, side = x * math.sin(a) + z * math.cos(a), x * math.cos(a) - z * math.sin(a)
+                        near = 0.8 / (0.8 - out * math.cos(b) - y * math.sin(b)) * 45 / half
+                        seen.append((45 + side * near, 45 - (y * math.cos(b) - out * math.sin(b)) * near))
+                    ring = []  # hull, one way round
+                    for order in (sorted(set(seen)), sorted(set(seen), reverse=True)):
+                        part = []
+                        for q in order:
+                            while len(part) > 1 and (part[-1][0] - part[-2][0]) * (q[1] - part[-2][1]) <= (part[-1][1] - part[-2][1]) * (q[0] - part[-2][0]):
+                                part.pop()
+                            part.append(q)
+                        ring += part[:-1]
+                    within = [raw[y * 271 + 1 + x * 3:y * 271 + 4 + x * 3] for y in range(90) for x in range(90)
+                              if all((q[0] - p[0]) * (y + 0.5 - p[1]) >= (q[1] - p[1]) * (x + 0.5 - p[0]) for p, q in zip(ring, ring[1:] + ring[:1]))]
+                    assert len(within) > 150, (body, face, yaw, pitch, len(within))
+                    through = sum(min(c[0], c[2]) - c[1] > 60 for c in within)
+                    assert through == 0, (body, face, yaw, pitch, through, len(within))
+                    if yaw and face == {"jaw_open": 1}:
+                        blue = sum(c[2] > 110 for c in within) / len(within)
+                        assert blue < 0.15, (body, yaw, blue)
+
+
+@test
+def teeth_come_in_with_age():
+    """Milk teeth, then the grown ones one after another, each of its own width; the gums stay behind the chin."""
+    for age, count in ((3, 20), (7, 24), (9, 24), (11, 24), (14, 28), (30, 28), (80, 28)):
+        with Tessera(size=17) as w:
+            w.call("render.submit", bodies=[{"body": {"archetype": "biped", "params": {"age": age}}, "x": 8, "z": 8, "face": {"jaw_open": 1}}])
+            name = next(m["name"] for m in w.call("present", engines=["render"])["meshes"] if m["moves"])
+            flat, colours = ride_rows(w, name, "positions"), ride_rows(w, name, "colors")
+            idx, (n, _, _) = w.view(name, "indices")
+            root = list(range(len(flat)))
+
+            def find(i):
+                while root[i] != i:
+                    root[i] = i = root[root[i]]
+                return i
+            for i in range(0, n, 3):
+                a = find(idx[i])
+                root[find(idx[i + 1])] = a
+                root[find(idx[i + 2])] = a
+            parts = {}
+            for i in range(len(flat)):
+                parts.setdefault(find(i), []).append(i)
+            crowns = [[flat[i] for i in part] for part in parts.values() if len(part) == 6 * 14 + 1]
+            assert len(crowns) == count, (age, len(crowns))
+            middle = [tuple(sum(p[k] for p in c) / len(c) for k in range(3)) for c in crowns]
+            assert all(any(math.dist((-m[0], m[1], m[2]), o) < 1e-3 for o in middle) for m in middle), (age, "alike on both sides")
+            split = (max(m[1] for m in middle) + min(m[1] for m in middle)) / 2
+            front = min((c for c, m in zip(crowns, middle) if m[0] > 0 and m[1] > split), key=lambda c: min(p[0] for p in c))
+            wide = max(p[0] for p in front) - min(p[0] for p in front)
+            assert abs(wide - (0.0085 if age > 7.5 else 0.0065)) < 0.0008, (age, wide)
+
+            # Nothing of the dark of the mouth shows on the chin.
+            posed = ride_rows(w, name, "posed")
+            rim = [p for p, c in zip(posed, colours) if abs(c[0] - 0.26) < 1e-3 and abs(c[1] - 0.06) < 1e-3]
+            low, deep, half = min(p[1] for p in rim), max(p[2] for p in rim), max(p[0] for p in rim)
+            r = w.call("render.image", width=100, height=60, supersample=1, target=[8, low - 0.45 * half - 0.004, 8 + deep], distance=0.8, pitch=0, yaw=0,
+                       fov=math.degrees(2 * math.atan(0.45 * half / 0.8)), encode="base64")
+            raw = png_ok(base64.b64decode(r["png_base64"]), pixels=True)
+            dark = sum(raw[y * 301 + 1 + x * 3] < 75 for y in range(60) for x in range(100))
+            assert dark == 0, (age, dark)
+
+
+@test
+def faces_move_and_blink():
+    """Each movement moves its own part of the face, the lids meet over the ball without touching it, and people blink by themselves."""
+    def shapes(body, faces):
+        with Tessera(size=33) as w:
+            w.call("render.submit", bodies=[{"body": body, "x": 8, "z": 8, "face": f} for f in faces])
+            m = next(m for m in w.call("present", engines=["render"])["meshes"] if m["moves"])
+            flat = ride_rows(w, m["name"], "posed")
+            n = len(flat) // len(faces)
+            return [flat[i * n:i * n + n] for i in range(len(faces))]
+
+    with Tessera(size=33) as w:
+        names = w.call("people.looks")["biped"]["face"]
+        assert len(names) == 34 and {"lid_close_l", "lid_close_r", "jaw_open", "corners_up"} <= set(names), names
+        refused(lambda: w.call("people.face", face={"grin": 1}))
+        w.call("people.spawn", x=16, z=16, count=1)
+        refused(lambda: w.call("people.face", face={"grin": 1}), lambda: w.call("people.face", face={"jaw_open": 2}), lambda: w.call("people.face", face={"jaw_open": "wide"}),
+                lambda: w.call("render.submit", bodies=[{"body": "horse", "face": {"jaw_open": 1}}]))
+    for body in ("man", "child"):
+        got = shapes(body, [{}] + [{n: 1} for n in names])
+        rest, moved = got[0], dict(zip(names, got[1:]))
+        tall = max(p[1] for p in rest)
+        for n, shape in moved.items():
+            far = [(math.dist(p, q), q) for p, q in zip(rest, shape)]
+            most = max(d for d, _ in far)
+            assert 0.0004 < most < 0.06, (body, n, most)
+            for d, q in far:  # only the face, and of a pair only its own side
+                assert d < 1e-5 or q[1] > 0.7 * tall, (body, n, q)
+                assert d < 2e-3 or n[-2:] not in ("_l", "_r") or (q[0] > -0.004) == (n[-1] == "l") or abs(q[0]) < 0.004, (body, n, q, d)
+        left, right = ({round(q[1], 3) for p, q in zip(rest, moved["lid_close" + s]) if math.dist(p, q) > 0.002} for s in ("_l", "_r"))
+        assert left and len(left ^ right) <= 0.2 * len(left | right), "both eyes shut alike"
+    with Tessera(size=33) as w:
+        w.call("people.spawn", x=16, z=16, count=1)
+        w.call("people.hold", clip="idle", yaw=180)
+        w.call("people.face", face={"corners_up": 0.75})
+
+        def weights():
+            name = next(m["name"] for m in w.call("present", engines=["people"])["meshes"] if m["moves"])
+            return dict(zip(names, ride_rows(w, name, "mix")[0]))
+        shut = []
+        for _ in range(400):
+            w.tick(0.03)
+            mix = weights()
+            assert abs(mix["corners_up"] - 0.75) < 1e-6 and mix["lid_close_l"] == mix["lid_close_r"]
+            shut.append(mix["lid_close_l"])
+        starts = sum(a == 0 and b > 0 for a, b in zip([0] + shut, shut))
+        assert max(shut) > 0.9 and 2 <= starts <= 4 and sum(v > 0 for v in shut) < 50, (starts, max(shut))
+        saved = w.call("save")
+        before = weights()
+        with Tessera(size=33) as v:
+            v.call("load", data=saved)
+            name = next(m["name"] for m in v.call("present", engines=["people"])["meshes"] if m["moves"])
+            assert dict(zip(names, ride_rows(v, name, "mix")[0])) == before
+        w.call("people.face", face={})
+
+
+def lagoon(device="auto", deep=6, **weather):
+    w = Tessera(size=65, seed=3, device=device)
+    w.call("channel", name="terrain.height", fill=0)
+    w.call("channel", name="hydro.depth", fill=deep)
+    if weather:
+        w.call("weather.set", **weather)
+    return w
+
+
+@test
+def under_water_the_sky_is_a_window_and_red_goes_first():
+    def look(w, **k):
+        r = w.call("render.image", width=120, height=120, encode="base64", **k)
+        raw = png_ok(base64.b64decode(r["png_base64"]), pixels=True)
+        return r, [[tuple((raw[y * 361 + 1 + x * 3 + c] / 255) ** 2.2 for c in range(3)) for x in range(120)] for y in range(120)]
+
+    with lagoon(hour=12, cloud=0, wind_speed=0) as w:
+        r, up = look(w, target=[32, 5, 32], distance=2, pitch=-89, yaw=0, fov=130)
+        assert abs(r["under_water"] - 3) < 0.02, r["under_water"]
+        # Light from the whole sky comes in within 48.6 degrees of straight up.
+        rim = []
+        for turn in range(24):
+            ray = []
+            for r in range(5, 59):
+                x, y = 60 + r * math.cos(turn * math.pi / 12), 60 + r * math.sin(turn * math.pi / 12)
+                ray.append(sum(up[int(y)][int(x)]))
+            r = max(range(3, len(ray) - 3), key=lambda i: ray[i - 3] - ray[i + 3]) + 5.5
+            rim.append(math.degrees(math.atan(r / 60 * math.tan(math.radians(65)))))
+        rim.sort()
+        assert abs(rim[12] - 48.6) < 3, rim
+        r, _ = look(w, target=[32, 7, 32], distance=3, pitch=10, yaw=0)
+        assert "under_water" not in r, "the eye is in the air"
+    with lagoon(hour=12, cloud=0, wind_speed=0) as w:  # a white board 2 m and 8 m off
+        seen = []
+        for far in (2, 8):
+            w.call("render.clear")
+            z = 40 - far
+            w.call("render.submit", meshes=[{"name": "board", "positions": [28, 1, z, 36, 1, z, 36, 5, z, 28, 5, z], "indices": [0, 1, 2, 0, 2, 3], "colors": [0.8] * 12}])
+            seen.append(look(w, target=[32, 3, 38], distance=2, pitch=0, yaw=0, fov=20)[1][60][60])
+        near, away = seen
+        assert away[0] / near[0] < 0.6 * away[2] / near[2] and near[0] < near[2], seen
+
+
+@test
+def gpu_under_water_matches_cpu():
+    with Tessera(size=33, device="auto") as probe:
+        if probe.call("devices")["in_use"] != "gpu":
+            return
+    shots = []
+    for device in ("cpu", "gpu"):
+        with lagoon(device, hour=11, cloud=0.1, wind_speed=3) as w:
+            w.call("render.submit", bodies=[{"body": "man", "x": 32, "z": 30, "y": 1}])
+            shots.append([])
+            for view in ({"pitch": 5, "target": [32, 2, 30]}, {"pitch": -50, "target": [32, 4, 30]}):
+                r = w.call("render.image", width=160, height=100, distance=4, yaw=20, fov=70, encode="base64", **view)
+                assert r["device"] == device and r["under_water"] > 0
+                shots[-1] += png_ok(base64.b64decode(r["png_base64"]), pixels=True)
+    off = [abs(a - b) for a, b in zip(*shots)]
+    assert sum(off) / len(off) < 1.5 and sum(v > 24 for v in off) < 0.02 * len(off), (sum(off) / len(off), max(off))
+
+
+@test
+def a_narrow_view_leaves_no_one_out():
+    """A body whose feet are far outside a long lens is drawn all the same."""
+    with Tessera(size=33) as w:
+        w.call("render.submit", bodies=[{"body": "man", "x": 16, "z": 16}])
+        for fov in (4, 10, 40):
+            assert w.call("render.image", width=64, height=64, target=[16, 1.6, 16], distance=6, pitch=0, yaw=0, fov=fov)["instances"] == 2, fov  # the ground and the body
+        assert w.call("render.image", width=64, height=64, target=[16, 9, 16], distance=3, pitch=0, yaw=0, fov=10)["instances"] == 1
+
+
+@test
+def waves_leave_wet_sand_and_foam():
+    """Ground that a wave has left stays dark, shines for a while and keeps threads of foam; ground it never reached stays as it was, and rock takes in nothing."""
+    n = 97
+    with Tessera(size=n, seed=4) as w:
+        w.call("planet.configure", tide=0, ocean_current=[0, 0])
+        w.call("channel", name="terrain.height", values=[max(-2.5, (x - 60) / 14) for z in range(n) for x in range(n)])
+        w.call("channel", name="sand.depth", values=[1.0] * (n * n))
+        w.call("channel", name="stone.face", comps=2, values=[v for z in range(n) for x in range(n) for v in ((0.5, 0) if z < 20 else (0, 0))])
+        w.call("hydro.edge", side="west", kind="sea", level=0)
+        w.call("hydro.fill", x=5, z=48, level=0)
+        w.call("hydro.simulate", seconds=1)
+        shore = lambda x, z=60: w.channel("hydro.shore")[0][3 * (z * n + x):3 * (z * n + x) + 3]  # noqa: E731
+        assert tuple(shore(66)) == (0, 0, 0) and shore(40)[0] == 1
+        w.call("hydro.swell", height=2, period=7)
+        reach, laced = 0, 0
+        for _ in range(60):
+            w.call("hydro.simulate", seconds=0.5)
+            d = w.channel("hydro.depth")[0]
+            reach = max([reach] + [x for x in range(60, n) if d[60 * n + x] > 0.015])
+            laced = max(laced, max(shore(x)[2] for x in range(60, n)))
+        assert 63 <= reach < 85 and laced > 0.3, (reach, laced)
+        lace = next(m for m in w.call("present", engines=["hydro"])["meshes"] if m["name"] == "water.suds")
+        assert all(58 < p[0] < reach + 2 for p in ride_rows(w, lace["name"]) if 40 < p[2] < 60), "foam lies along the edge"
+
+        def dark(x):
+            at = ride_rows(w, "terrain")
+            return ride_rows(w, "terrain", "colors")[min(range(len(at)), key=lambda i: math.dist((x, 60), at[i][::2]))][0]
+        w.call("hydro.swell", height=0)
+        w.call("hydro.simulate", seconds=30)
+        w.call("present", engines=["terrain"])
+        assert tuple(shore(reach + 3)) == (0, 0, 0) and shore(reach - 1)[1] > 0.4 > shore(reach - 1)[0] and shore(reach - 1)[2] == 0
+        assert max(shore(x, 10)[1] for x in range(62, n)) == 0, "rock takes in no water"
+        assert dark(reach - 1) < 0.75 * dark(reach + 3) and w.channel("hydro.wetness")[0][60 * n + reach - 1] > 0.4
+        damp = shore(reach - 1)[1]
+        saved = w.call("save")
+        w.call("hydro.simulate", seconds=120)
+        assert 0.6 * damp < shore(reach - 1)[1] < damp, "it dries over minutes"
+        with Tessera(size=n) as v:
+            v.call("load", data=saved)
+            assert abs(v.channel("hydro.shore")[0][3 * (60 * n + reach - 1) + 1] - damp) < 1e-6
 
 
 @test

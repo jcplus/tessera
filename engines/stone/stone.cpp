@@ -80,7 +80,7 @@ class StoneEngine : public Engine {
     d["name"] = "stone";
     d["version"] = kVersion;
     d["summary"] = "Loose stones: boulders, scree below steep faces and rounded stones in streams, each resting on the ground or on others; cliffs of bedded and jointed rock.";
-    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.drainage", "hydro.depth", "hydro.current", "settlement.sites", "settlement.roads", "settlement.edge", "weather.temperature", "weather.snow", "weather.wet", "terrain.cover (display only)", "flora.turf (display only)", "flora.moss (display only)", "flora.climbers (display only)", "weather.state (display only)", "settlement.spill (display only)", "sand.depth (display only)", "sand.moisture (display only)"});
+    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.drainage", "hydro.depth", "hydro.current", "settlement.sites", "settlement.roads", "settlement.edge", "weather.temperature", "weather.snow", "weather.wet", "terrain.cover (display only)", "flora.turf (display only)", "flora.moss (display only)", "flora.climbers (display only)", "weather.state (display only)", "settlement.spill (display only)", "sand.depth (display only)", "sand.moisture (display only)", "hydro.shore (display only)"});
     declare(d, R"J({
       "stone.instances":{"kind":"rows","for":"engines","holds":["form, index into forms","x, m","z, m","length, m","yaw, radians","rock, index into rocks",
         "wear, 0 freshly broken .. 3 rounded","variant of the mesh","metres it stands above the ground around it"],

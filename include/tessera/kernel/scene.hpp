@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "tessera/kernel/json.hpp"
 #include "tessera/kernel/math.hpp"
 
 namespace tessera {
@@ -31,13 +32,24 @@ struct Clip {
   std::vector<float> rotations;  // frames x joints x quaternion (x y z w)
   std::vector<float> root;       // frames x 3: offset added to the first joint
 };
+// A change of shape that is mixed in by a weight, 0..1, before the joints bend
+// the mesh. `arc` is added on top half way, for what has to pass round
+// something: 4 w (1 - w) of it.
+struct Morph {
+  std::string name;
+  std::vector<uint32_t> at;                // the vertices it moves
+  std::vector<float> move, turn, arc;      // 3 each: metres, change of the normal, metres or none
+};
 struct Skin {
   std::vector<Joint> joints;
   std::vector<uint16_t> joint_ids;  // 4 per vertex
   std::vector<float> weights;       // 4 per vertex, summing to 1
   std::vector<Clip> clips;
+  std::vector<Morph> morphs;
   float give = 0;  // how far it bends in the wind; 0 for what does not
   int clip(const std::string& name) const;  // -1 when missing
+  // Weights in the order of `morphs` from {name: 0..1}; empty for none.
+  std::vector<float> mix(const Json& weights) const;
 };
 
 constexpr float kOpenWater = 2;
@@ -89,6 +101,7 @@ struct Instance {
   float lean_x = 0, lean_z = 0;  // metres by which wind pushes the top aside
   float foot_l = 0, foot_r = 0;  // ground height offset (m) under left/right feet for biped IK
   float rise_x = 0, rise_z = 0;  // slope it lies on: metres up for each metre along x and z
+  std::shared_ptr<const std::vector<float>> mix;  // weights of the morphs, or none
 };
 
 // Something that shines at night: a lit pane or a lamp. `color` is what the eye
@@ -160,7 +173,7 @@ Pose pose_of(const Skin& skin, int clip, double time);
 // thighs, shins and ankles so each foot meets its ground offset.
 void solve_foot_ik(const Skin& skin, Pose& pose, float foot_l, float foot_r);
 // Skinned positions and normals of a rigged mesh in a pose.
-void posed(const Mesh& m, const Pose& pose, std::vector<float>& positions, std::vector<float>& normals);
+void posed(const Mesh& m, const Pose& pose, std::vector<float>& positions, std::vector<float>& normals, const std::vector<float>* mix = nullptr);
 
 // Procedural mesh builder shared by engines that model their own props.
 // Colours are given in sRGB hex and stored linear.

@@ -96,7 +96,13 @@ std::vector<std::string> clips(const std::string& type) {
 }
 
 Json describe_archetypes() {
-  return catalogue().describe([](const std::string& type, Json& e) { e["clips"] = Json::list(clips(type)); });
+  return catalogue().describe([](const std::string& type, Json& e) {
+    e["clips"] = Json::list(clips(type));
+    if (type != "biped") return;
+    std::vector<std::string> face;
+    for (const FaceMove& m : face_moves()) face.push_back(m.name);
+    e["face"] = Json::list(face);
+  });
 }
 
 Mesh build(const Design& d, const std::string& name, int level) {

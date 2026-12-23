@@ -169,10 +169,12 @@ class Hydro : public Engine {
         "when":"every tick while water moves"},
       "hydro.current":{"kind":"channel","for":"engines","holds":["speed along x, m/s","speed along z, m/s"],"when":"with hydro.depth"},
       "hydro.sea":{"kind":"channel","for":"engines","holds":["1 where the water joins an open sea border, else 0"],"range":[0,1],"when":"with hydro.depth"},
-      "hydro.wetness":{"kind":"channel","for":"engines","holds":["1 under water, less with distance and rise along the banks"],"range":[0,1],"when":"with hydro.depth"},
+      "hydro.wetness":{"kind":"channel","for":"engines","holds":["1 under water, less with distance and rise along the banks; on ground the water has left, at least how full its pores are"],"range":[0,1],"when":"with hydro.depth"},
+      "hydro.shore":{"kind":"channel","for":"engines","holds":["film of water that still shines on ground just left, 1 under water","how full the pores of the uppermost grains are","foam left lying, 1 covers the ground"],"range":[0,1],
+        "when":"while water moves and until the film and the foam are gone"},
       "hydro.edges":{"kind":"list","for":"engines","holds":{"side":"north (z=0) | south | west (x=0) | east","kind":"outflow | sea | lake | inflow | wall",
         "from":"first cell along the side","to":"last cell","level?":"height of the water beyond, m","rate?":"m3/s that comes in"},"when":"hydro.edge and hydro.rivers"},
-      "hydro.foam":{"kind":"channel","for":"host","holds":["foam on the surface, 1 covers it, more lies thick","air mixed into the water below"],"range":[0,null],
+      "hydro.foam":{"kind":"channel","for":"engines","holds":["foam on the surface, 1 covers it, more lies thick","air mixed into the water below"],"range":[0,null],
         "when":"with hydro.depth"},
       "hydro.surface":{"kind":"channel","for":"engines","holds":["shift of the surface along x, m","up, m, from terrain.height plus hydro.depth","along z, m","white of whitecaps, 0..1"],
         "when":"with hydro.depth and with the wind; only while something shifts it: crests that go over, the wind sea, hulls, over which it closes"},
@@ -231,7 +233,7 @@ class Hydro : public Engine {
       ctx.records.erase("hydro.swell");
       ctx.records.erase("hydro.falls");
       sprays_.clear(), falls_seen_.clear();
-      ctx.channels.erase("hydro.spring"), ctx.channels.erase("hydro.foam"), ctx.channels.erase("hydro.surface");
+      ctx.channels.erase("hydro.spring"), ctx.channels.erase("hydro.foam"), ctx.channels.erase("hydro.shore"), ctx.channels.erase("hydro.surface");
       ctx.records.erase("hydro.breakers"), ctx.records.erase("hydro.washes");
       sea_time_ = 0;
       drops_.clear();
@@ -365,6 +367,7 @@ class Hydro : public Engine {
     if (std::as_const(ctx).record("physics.splash").size()) prepare(ctx), awake_ |= splash(ctx);
     if (!awake_) awake_ = pressed(ctx) != hull_ || solid(ctx) != walls_;  // a hull has moved, come or gone; walls went up or down
     if (!awake_) {
+      dry(ctx, dt);
       surface(ctx);
       return false;
     }
@@ -388,6 +391,12 @@ class Hydro : public Engine {
     if (!hc) zero.assign(d.size(), 0.f);
     const auto& h = hc ? hc->data : zero;
     surface(ctx);
+    if (const Channel* shore = ctx.find("hydro.shore"); shore && scene.wants("water.suds")) {
+      Mesh suds;
+      suds.name = "water.suds";
+      hydro::lace(suds, n, h.data(), *shore, d.data(), scene.has_eye ? scene.eye : nullptr);
+      if (!suds.indices.empty()) scene.add(std::move(suds));
+    }
     const WaterSurface top = water_surface(ctx);
     if (!top.any()) return;
     const Channel *foam = ctx.find("hydro.foam"), *lay = ctx.find("hydro.surface"), *cover = ctx.find("terrain.cover"), *sand = ctx.find("sand.depth");
@@ -412,6 +421,8 @@ class Hydro : public Engine {
         const double a = clamp(double(cv[3]), 0.0, 1.0);
         bed_c[0] += (cv[0] - bed_c[0]) * a, bed_c[1] += (cv[1] - bed_c[1]) * a, bed_c[2] += (cv[2] - bed_c[2]) * a;
       }
+      const double soaked = 1 - .32 * std::exp(-dp / .3);  // as dark at the edge as the wet ground beside it
+      for (double& v : bed_c) v *= soaked;
       const double deep_c[3] = {.055, .445, .655}, absorb[3] = {1.45, .55, .28};
       double c[3];
       for (int ch = 0; ch < 3; ++ch) {
@@ -1311,6 +1322,8 @@ class Hydro : public Engine {
         if (cand > w[nk] + 1e-3f) w[nk] = cand, surf[nk] = sk, q.push_back(int(nk));
       }
     }
+    if (const Channel* shore = ctx.find("hydro.shore"))
+      for (size_t i = 0; i < count; ++i) w[i] = std::max(w[i], shore->data[i * 3 + 1]);
     ctx.touch("hydro.wetness");
   }
 
@@ -1716,9 +1729,19 @@ class Hydro : public Engine {
     else ctx.records.erase("hydro.washes");
   }
 
+  // Goes on after the water has come to rest.
+  void dry(Context& ctx, double dt, const float* h = nullptr, const float* d = nullptr) {
+    if (!d && !drying_) return;
+    if (!d) h = ctx.channel("terrain.height").data.data(), d = ctx.channel("hydro.depth").data.data();
+    auto& foam = ctx.channel("hydro.foam", 2).data;
+    drying_ = hydro::drain(ctx.n, h, d, foam.data(), ctx.find("stone.face"), dt, ctx.channel("hydro.shore", 3).data);
+  }
+
+  bool drying_ = true;
   double foam_time_ = 0;
   void whiten(Context& ctx, const float* h, const float* d, const Pair* flow) {
     Channel& foam = ctx.channel("hydro.foam", 2);
+    dry(ctx, foam_time_, h, d);
     const bool left = hydro::whiten(ctx.n, h, d, flow, g_, foam_time_, foam.data);
     foam_time_ = 0;
     if (!left && !awake_) std::fill(foam.data.begin(), foam.data.end(), 0.f);

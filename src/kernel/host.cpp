@@ -42,7 +42,7 @@ static Json host_ops() {
     "pack":"dir|zip; default follows the out extension",
     "incremental":"directory only; skip identical files and return their paths in skipped, default false",
     "preview":"{width,height,yaw,pitch,distance} when preview is included"})"));
-  o["present"] = op_spec("Bring what the engines draw up to date and list it. ts_view then gives each list as it lies in memory: positions, normals, colors, film, materials, indices, ids, instances, and for what moves at its joints posed and posed_normals; of the empty name, lamps. A list keeps its number in parts until it changes.", Json::parse(R"({
+  o["present"] = op_spec("Bring what the engines draw up to date and list it. ts_view then gives each list as it lies in memory: positions, normals, colors, film, materials, indices, ids, instances, and for what moves at its joints posed and posed_normals, with mix, the weights of the movements of each face, where there are any; of the empty name, lamps. A list keeps its number in parts until it changes.", Json::parse(R"({
     "engines":"only from these, e.g. [\"hydro\"]; default all","meshes":"only these; a name that ends in * stands for all that begin so; default all","eye":"[x,y,z] the picture is taken from: turf stands as blades about it, finer the nearer; without it only the ground shows turf"})"));
   o["save"] = op_spec("Snapshot the full state as JSON (lossless, for hybrid runtime).", Json::parse(R"({"path":"optional file path"})"));
   o["channel"] = op_spec("Create or overwrite a grid channel, e.g. inputs for a branch engine used alone.", Json::parse(R"J({

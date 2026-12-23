@@ -93,12 +93,13 @@ Mesh ground_mesh(const Context& ctx, bool level) {
   const Channel* sand = ctx.find("sand.depth");          // metres of loose sand
   const Channel* damp = ctx.find("sand.moisture");
   const Channel* wet = ctx.find("weather.wet");
+  const Channel* shore = ctx.find("hydro.shore");      // what waves leave on it
   const Channel* turf = ctx.find("flora.turf");
   Mesh m;
   m.name = "terrain";
   m.positions.resize(size_t(n) * n * 3);
   m.colors.resize(m.positions.size());
-  if (wet || damp) m.film.assign(size_t(n) * n, 0.f);
+  if (wet || damp || shore) m.film.assign(size_t(n) * n, 0.f);
   for (int z = 0; z < n; ++z)
     for (int x = 0; x < n; ++x) {
       int k = z * n + x;
@@ -120,7 +121,7 @@ Mesh ground_mesh(const Context& ctx, bool level) {
     bare_ground(x, z, level ? 1 : ny, tone, rgb);
     // Sand darkens as its pores fill.
     static const double kSand[3] = {0xec / 255.0, 0xc7 / 255.0, 0x80 / 255.0};
-    const double beach = sand ? clamp(sand->data[k] * 8, 0, 1) : 0, soaked = damp ? eased(damp->data[k]) : 0;
+    const double beach = sand ? clamp(sand->data[k] * 8, 0, 1) : 0, left = shore ? shore->cell(k)[1] : 0, soaked = std::max(damp ? eased(damp->data[k]) : 0, eased(left));
     const double tint[3] = {1, 1 - .2 * bank, 1};
     if (!m.film.empty()) {
       // Grass and soil hide most of the water they hold; soaked sand shines.
@@ -136,14 +137,17 @@ Mesh ground_mesh(const Context& ctx, bool level) {
       const double share = t[3] > 0 ? t[3] * turf_bloom(x, z, bloom) : 0;
       for (int j = 0; j < 3; ++j) grass[j] = std::pow(clamp(share > 0 ? grass[j] + (bloom[j] - grass[j]) * share : grass[j], 0, 1), 1 / 2.2);
     }
+    if (shore) m.film[k] = std::max(m.film[k], float(shore->cell(k)[0] * .8 * (1 - .75 * grown)));
     for (int j = 0; j < 3; ++j) {
       double c = rgb[j] * tint[j];
       if (cover) c = c * (1 - a) + cover->cell(k)[j] * (1 + .1 * tone) * a;
       c += (grass[j] - c) * grown;
       if (wet) c *= 1 - .24 * wet->data[k];  // wet ground is darker
+      if (left > 0) c *= 1 - .4 * eased(left) * (1 - .7 * grown);
       if (beach > 0) c += (kSand[j] * (1 - .42 * soaked) - c) * beach;
       if (spill) c += (spill->cell(k)[j] - c) * spill->cell(k)[3];
       if (snow && snow->n == n) c += (.93 - c) * clamp(snow->data[k] * 25, 0, 1);
+      if (shore) c += (.9 - c) * .22 * shore->cell(k)[2];  // bubbles too fine to draw
       m.colors[k * 3 + j] = float(std::pow(clamp(c, 0, 1), 2.2));
     }
   }

@@ -11,6 +11,22 @@ int Skin::clip(const std::string& name) const {
   return -1;
 }
 
+std::vector<float> Skin::mix(const Json& weights) const {
+  if (weights.is_null()) return {};
+  if (!weights.is_object()) throw Error("face must be an object of weights, 0..1 each");
+  std::vector<float> out(morphs.size(), 0.f);
+  bool any = false;
+  for (const auto& [name, w] : weights.members()) {
+    size_t i = 0;
+    while (i < morphs.size() && morphs[i].name != name) ++i;
+    if (i == morphs.size()) throw Error("no face movement '" + name + "' for this body");
+    if (!w.is_number() || !(w.number() >= 0 && w.number() <= 1)) throw Error("face movement '" + name + "' must be 0..1");
+    out[i] = float(w.number()), any |= out[i] > 0;
+  }
+  if (!any) out.clear();
+  return out;
+}
+
 namespace {
 void nlerp(const float* a, const float* b, float t, float* out) {
   float d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3], s = d < 0 ? -1.f : 1.f, l = 0;
@@ -145,7 +161,7 @@ void solve_foot_ik(const Skin& skin, Pose& pose, float foot_l, float foot_r) {
   rebuild_world(skin, pose);
 }
 
-void posed(const Mesh& m, const Pose& pose, std::vector<float>& positions, std::vector<float>& normals) {
+void posed(const Mesh& m, const Pose& pose, std::vector<float>& positions, std::vector<float>& normals, const std::vector<float>* mix) {
   positions = m.positions, normals = m.normals;
   if (!m.skin) return;
   const Skin& s = *m.skin;
@@ -158,6 +174,21 @@ void posed(const Mesh& m, const Pose& pose, std::vector<float>& positions, std::
     for (int k = 0; k < 3; ++k) bind[j * 3 + k] = jt.offset[k] + (jt.parent >= 0 ? bind[size_t(jt.parent) * 3 + k] : 0);
   }
   bool has_n = m.normals.size() == m.positions.size();
+  std::vector<float> from, facing;
+  if (mix && mix->size() == s.morphs.size() && !mix->empty()) {
+    from = m.positions, facing = m.normals;
+    for (size_t k = 0; k < mix->size(); ++k) {
+      const float w = (*mix)[k], a = 4 * w * (1 - w);
+      if (w <= 0) continue;
+      const Morph& h = s.morphs[k];
+      for (size_t i = 0; i < h.at.size(); ++i)
+        for (size_t c = 0; c < 3; ++c) {
+          from[h.at[i] * 3 + c] += w * h.move[i * 3 + c] + (h.arc.empty() ? 0 : a * h.arc[i * 3 + c]);
+          if (has_n) facing[h.at[i] * 3 + c] += w * h.turn[i * 3 + c];
+        }
+    }
+  }
+  const std::vector<float>&P = from.empty() ? m.positions : from, &N = facing.empty() ? m.normals : facing;
   for (size_t v = 0; v < verts; ++v) {
     float p[3] = {0, 0, 0}, q[3] = {0, 0, 0};
     for (int i = 0; i < 4; ++i) {
@@ -165,10 +196,10 @@ void posed(const Mesh& m, const Pose& pose, std::vector<float>& positions, std::
       if (w <= 0) continue;
       size_t j = s.joint_ids[v * 4 + i];
       const float* M = &pose.world[j * 16];
-      float x = m.positions[v * 3] - bind[j * 3], y = m.positions[v * 3 + 1] - bind[j * 3 + 1], z = m.positions[v * 3 + 2] - bind[j * 3 + 2];
+      float x = P[v * 3] - bind[j * 3], y = P[v * 3 + 1] - bind[j * 3 + 1], z = P[v * 3 + 2] - bind[j * 3 + 2];
       for (int r = 0; r < 3; ++r) p[r] += w * (M[r] * x + M[4 + r] * y + M[8 + r] * z + M[12 + r]);
       if (has_n)
-        for (int r = 0; r < 3; ++r) q[r] += w * (M[r] * m.normals[v * 3] + M[4 + r] * m.normals[v * 3 + 1] + M[8 + r] * m.normals[v * 3 + 2]);
+        for (int r = 0; r < 3; ++r) q[r] += w * (M[r] * N[v * 3] + M[4 + r] * N[v * 3 + 1] + M[8 + r] * N[v * 3 + 2]);
     }
     for (int r = 0; r < 3; ++r) positions[v * 3 + r] = p[r];
     if (has_n) {

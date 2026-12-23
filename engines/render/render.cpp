@@ -13,6 +13,7 @@
 
 #include "around.hpp"
 #include "clouds.hpp"
+#include "dive.hpp"
 #include "sheen.hpp"
 #include "smoke.hpp"
 #include "tessera/kernel/shading.hpp"
@@ -243,20 +244,20 @@ class Render : public Engine {
     d["name"] = "render";
     d["version"] = kVersion;
     d["summary"] = "Shared renderer: draws render packets from all engines to PNG, CPU or GPU.";
-    d["reads"] = Json::list(std::vector<std::string>{"render packets from every presenting engine", "planet.state", "terrain.height", "weather.state", "weather.mist"});
+    d["reads"] = Json::list(std::vector<std::string>{"render packets from every presenting engine", "planet.state", "terrain.height", "hydro.depth", "hydro.surface", "hydro.foam", "weather.state", "weather.mist"});
     declare(d, R"J({
       "render.exposure":{"kind":"object","for":"internal","holds":{"stops":"gain the eye has adapted to","target":"gain asked for by the meter",
         "metered":"mean of the picture, stops"},"when":"render.image with exposure auto"}})J");
     d["presents"] = false;
     d["gpu"] = "Metal or Vulkan compute raster, four samples to a pixel";
     Json& o = d["ops"];
-    o["image"] = op_spec("Render the current world (or submitted meshes) to an image.", Json::parse(R"({
+    o["image"] = op_spec("Render the current world (or submitted meshes) to an image. With the eye under water it shows what is seen from there: light lost with distance and depth, the window to the sky overhead, sunlight that waves gather; under_water gives how deep the eye is.", Json::parse(R"({
       "width":"default 1280","height":"default 800","yaw":"degrees around the target, default 20",
       "pitch":"degrees above the horizon, default 38","distance":"metres, default 1.2 x size",
       "target":"[x,y,z], default world centre","fov":"degrees, default 37","projection":"perspective|orthographic",
       "supersample":"cpu antialiasing factor 1..4, default 2","path":"write a PNG here",
       "encode":"base64 to return the PNG inline","fog":"exp2 density per metre, default 0.55/(1.2 x size), the same from any camera distance, scaled by weather","shadows":"samples per side of each cascade of the sun's shadow, 256..8192, 0 for none, default 2048","cascades":"cascades of the sun's shadow, nearest first, 1..4, default 4; the last holds all in view","exposure":"stops of gain, -16..16, default 0; or \"auto\" to meter the picture","compensation":"auto: stops added to the metered gain, -16..16, default 0","limits":"auto: [least, most] stops of gain, default [-2, 1.5], so that night stays darker than day","low":"auto: share of the darkest pixels left out of the meter, default 0.1","high":"auto: share of pixels up to the brightest counted, default 0.9","seconds":"auto: since the last picture; the eye adapts from render.exposure towards the meter, 0 at once, default 0","brighter":"auto: rate per second at which the eye adapts to more light, default 3","darker":"auto: rate per second at which it adapts to less, default 1","occlusion":"0..1 darkening where the sky is hidden, default 0.75","cloud_scale":"pixels to a ray through the clouds, each way, 1..8, default 2","reuse_clouds":"reuse previous frame's cloud rays in consecutive views, default false","ignore_weather":"use the fixed daylight instead of weather.state, default false"})"));
-    o["submit"] = op_spec("Add meshes or posed bodies for standalone use (no other engines needed).", Json::parse(R"J({"meshes":"[{name, positions[], colors[], indices[], material: {roughness, metal, sheen, specular} 0..1 each, default a plain matte surface}]","bodies":"[{body: preset name or {preset|archetype, params, colors, pattern}, x, y, z, yaw (degrees), clip, time (seconds)}]","plants":"[{plant: preset name or {preset|archetype, params, colors}, variant, x, y, z, yaw (degrees), clip: calm|breeze|gale (sway, not for succulents), time (seconds)}]"})J"));
+    o["submit"] = op_spec("Add meshes or posed bodies for standalone use (no other engines needed).", Json::parse(R"J({"meshes":"[{name, positions[], colors[], indices[], material: {roughness, metal, sheen, specular} 0..1 each, default a plain matte surface}]","bodies":"[{body: preset name or {preset|archetype, params, colors, pattern}, x, y, z, yaw (degrees), clip, time (seconds), face: {movement: 0..1}, bipeds only, names under `face` in people.looks}]","plants":"[{plant: preset name or {preset|archetype, params, colors}, variant, x, y, z, yaw (degrees), clip: calm|breeze|gale (sway, not for succulents), time (seconds)}]"})J"));
     o["clear"] = op_spec("Drop submitted meshes.", Json());
     return d;
   }
@@ -319,6 +320,7 @@ class Render : public Engine {
         if (!clip.empty() && (in.clip = cached->skin->clip(clip)) < 0) throw Error("no clip '" + clip + "' for this body");
         in.time = float(e.num("time", 0));
         in.foot_l = float(e.num("foot_l", 0)), in.foot_r = float(e.num("foot_r", 0));
+        if (auto mix = cached->skin->mix(e.get("face")); !mix.empty()) in.mix = std::make_shared<const std::vector<float>>(std::move(mix));
         extra_.instances[name].push_back(in);
       }
       for (const auto& e : a.get("plants").items()) {
@@ -458,7 +460,7 @@ class Render : public Engine {
           if (m.casts_shadow != casts || m.indices.empty()) continue;
           auto it = scene.instances.find(m.name);
           if (it == scene.instances.end()) {
-            const Slot slot = slot_of(m, {-1, 0, 0, 0});
+            const Slot slot = slot_of(m, {-1, 0, 0, 0, {}});
             gpu::Draw dr{slot.first_vertex, slot.vertex_count, 0, 1};
             view_draws.push_back(dr), view_bounds.push_back(slot.bounds);
             if (casts) shadow_draws.push_back(dr), shadow_bounds.push_back(slot.bounds);
@@ -509,7 +511,7 @@ class Render : public Engine {
       uint32_t first_vertex = 0, vertex_count = 0;
       Bounds bounds;
     };
-    using PoseKey = std::tuple<int, int, int, int>;
+    using PoseKey = std::tuple<int, int, int, int, std::string>;  // the last: weights of the morphs, a byte each
     using Posed = std::pair<std::vector<float>, std::vector<float>>;
     M4 vp_;
     std::vector<Hidden> hidden_;
@@ -526,15 +528,28 @@ class Render : public Engine {
     bool in_view(const Instance& s, double r) const {
       double clip[4];
       for (int i = 0; i < 4; ++i) clip[i] = vp_[i] * s.x + vp_[4 + i] * s.y + vp_[8 + i] * s.z + vp_[12 + i];
-      double w = clip[3];
-      return !(w < -r || clip[0] < -w - r * 2 || clip[0] > w + r * 2 || clip[1] < -w - r * 2 || clip[1] > w + r * 2);
+      // The sphere about it against each side of the view, whatever the angle.
+      auto beyond = [&](int row, double sign) {
+        double d = clip[3], n2 = 0;
+        if (row < 3) d += sign * clip[row];
+        for (int c = 0; c < 3; ++c) {
+          const double k = vp_[c * 4 + 3] + (row < 3 ? sign * vp_[c * 4 + row] : 0);
+          n2 += k * k;
+        }
+        return d < -r * std::sqrt(n2);
+      };
+      return !(beyond(0, 1) || beyond(0, -1) || beyond(1, 1) || beyond(1, -1) || (vp_[3] != 0 || vp_[7] != 0 || vp_[11] != 0 ? beyond(3, 1) : false));
     }
 
     static PoseKey pose_key(const Mesh& m, const Instance& s) {
-      if (!m.skin) return {-1, 0, 0, 0};
+      if (!m.skin) return {-1, 0, 0, 0, {}};
       const bool has_clip = s.clip >= 0 && size_t(s.clip) < m.skin->clips.size();
       const bool has_ik = std::fabs(s.foot_l) > 1e-3f || std::fabs(s.foot_r) > 1e-3f;
-      if (!has_clip && !has_ik) return {-1, 0, 0, 0};
+      std::string mix;
+      if (s.mix && s.mix->size() == m.skin->morphs.size())
+        for (float w : *s.mix) mix.push_back(char(std::lround(std::clamp(w, 0.f, 1.f) * 64)));
+      if (mix.find_first_not_of('\0') == std::string::npos) mix.clear();
+      if (!has_clip && !has_ik && mix.empty()) return {-1, 0, 0, 0, {}};
       int step = 0;
       if (has_clip) {
         const Clip& c = m.skin->clips[size_t(s.clip)];
@@ -543,7 +558,7 @@ class Render : public Engine {
       }
       const int fl_bin = has_ik ? int(std::lround(s.foot_l * 50.f)) : 0;
       const int fr_bin = has_ik ? int(std::lround(s.foot_r * 50.f)) : 0;
-      return {has_clip ? s.clip : -1, step, fl_bin, fr_bin};
+      return {has_clip ? s.clip : -1, step, fl_bin, fr_bin, mix};
     }
 
     InstData pack_inst(const Mesh& m, const Instance& s) {
@@ -562,13 +577,15 @@ class Render : public Engine {
       auto it = slots_.find({&m, key});
       if (it != slots_.end()) return it->second;
       Posed pn;
-      const bool use_pose = m.skin && (std::get<0>(key) >= 0 || std::get<2>(key) != 0 || std::get<3>(key) != 0);
+      const bool use_pose = m.skin && (std::get<0>(key) >= 0 || std::get<2>(key) != 0 || std::get<3>(key) != 0 || !std::get<4>(key).empty());
       if (use_pose) {
         const int clip = std::get<0>(key), step = std::get<1>(key), fl_bin = std::get<2>(key), fr_bin = std::get<3>(key);
         double t_sample = clip >= 0 ? step / 32.0 * m.skin->clips[size_t(clip)].duration : 0.0;
         Pose pose = pose_of(*m.skin, clip, t_sample);
         if (fl_bin != 0 || fr_bin != 0) solve_foot_ik(*m.skin, pose, fl_bin * .02f, fr_bin * .02f);
-        posed(m, pose, pn.first, pn.second);
+        std::vector<float> mix;
+        for (char w : std::get<4>(key)) mix.push_back(float(w) / 64);
+        posed(m, pose, pn.first, pn.second, &mix);
       }
       const std::vector<float>& P = use_pose ? pn.first : m.positions;
       const std::vector<float>& N = use_pose ? pn.second : m.normals;
@@ -1607,6 +1624,10 @@ class Render : public Engine {
     for (int i = 0; i < 3; ++i) L.eye[i] = float(eye[i]);
     const double tall = std::tan(a.num("fov", 37) * M_PI / 360);
     show_lamps(scene, L, 2 * tall / fr.h, ortho_view ? n * std::max(1.0, 1 / aspect) / fr.h : 0);
+    const render::Dive dive(ctx, eye, !ortho_view);
+    if (dive.depth() > 0)  // the light that comes through the surface is worked out afterwards
+      for (Mesh& m : scene.meshes)
+        if (m.name == "water" || m.name.rfind("water.", 0) == 0) m.casts_shadow = false;
     Triangles tris(scene, fr.vp);
     if (cloudy) {
       double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
@@ -1745,6 +1766,14 @@ class Render : public Engine {
       if (!smoke_gpu) smoke_rays = smoke_.over(scene.volumes, from, lit, air, see, shown, false);
       for (float& v : shown) v = std::pow(std::clamp(v * gain, 0.f, 1.f), 1 / 2.2f);
     }
+    if (dive.depth() > 0) {
+      for (float& v : shown) v = std::pow(v, 2.2f) / gain;
+      render::Dive::Lit lit;
+      const float beam = fr.clouds.at(L.eye);
+      for (int i = 0; i < 3; ++i) lit.sun[i] = L.sun[i], lit.sun_color[i] = L.sun_color[i] * beam, lit.sky[i] = L.sky[i];
+      dive.over({eye, look, side, rise, fr.w, fr.h}, lit, fr.around, distances(tris, fr.vp, eye, look, fr.w, fr.h), shown);
+      for (float& v : shown) v = std::pow(std::clamp(v * gain, 0.f, 1.f), 1 / 2.2f);
+    }
     if (meter) {
       meter->resize(shown.size());
       for (size_t k = 0; k < shown.size(); ++k) (*meter)[k] = std::pow(shown[k], 2.2f) / gain;
@@ -1758,6 +1787,7 @@ class Render : public Engine {
     r["unique_triangles"] = tris.unique_triangles(), r["instances"] = tris.view_instances(), r["draws"] = tris.view_draws.size();
     r["cloud_rays"] = double(rays);
     if (rays) r["cloud_device"] = cloud_gpu ? "gpu" : "cpu";
+    if (dive.depth() > 0) r["under_water"] = dive.depth();
     if (smoke_rays) r["smoke_rays"] = double(smoke_rays), r["smoke_device"] = smoke_gpu ? "gpu" : "cpu";
     if (a.has("path")) {
       std::string path = a.text("path", "");

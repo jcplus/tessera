@@ -153,6 +153,34 @@ std::vector<uint8_t> glb(const Scene& scene, const Json&) {
     prim["material"] = 0;
     Json mesh = Json::object();
     mesh["name"] = m.name + "_skinned";
+    if (!sk.morphs.empty()) {  // the shape keys, only the vertices they move
+      auto sparse = [&](const std::vector<uint32_t>& at, const std::vector<float>& d, bool bounds) {
+        Json a = Json::object(), s = Json::object();
+        a["componentType"] = 5126, a["count"] = m.positions.size() / 3, a["type"] = "VEC3";
+        s["count"] = at.size();
+        s["indices"]["bufferView"] = view(at.data(), at.size() * 4, 0), s["indices"]["componentType"] = 5125;
+        s["values"]["bufferView"] = view(d.data(), d.size() * 4, 0);
+        a["sparse"] = s;
+        if (bounds) {
+          float lo[3] = {}, hi[3] = {};
+          for (size_t i = 0; i < d.size(); ++i) lo[i % 3] = std::min(lo[i % 3], d[i]), hi[i % 3] = std::max(hi[i % 3], d[i]);
+          a["min"] = Json::array(), a["max"] = Json::array();
+          for (int k = 0; k < 3; ++k) a["min"].push(lo[k]), a["max"].push(hi[k]);
+        }
+        accessors.push(a);
+        return int(accessors.size() - 1);
+      };
+      Json targets = Json::array(), names = Json::array(), rest = Json::array();
+      for (const Morph& h : sk.morphs) {
+        if (h.at.empty()) continue;
+        Json t = Json::object();
+        t["POSITION"] = sparse(h.at, h.move, true);
+        if (prim["attributes"].has("NORMAL")) t["NORMAL"] = sparse(h.at, h.turn, false);
+        targets.push(t), names.push(h.name), rest.push(0);
+      }
+      prim["targets"] = targets;
+      mesh["weights"] = rest, mesh["extras"]["targetNames"] = names;
+    }
     mesh["primitives"] = Json::array();
     mesh["primitives"].push(prim);
     meshes.push(mesh);

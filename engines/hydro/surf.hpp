@@ -33,6 +33,15 @@ struct Pair {
 // Returns false when there is none left.
 bool whiten(int n, const float* ground, const float* depth, const Pair* flow, double gravity, double dt, std::vector<float>& foam);
 
+// What water leaves on ground it has left: three values for each cell, 0..1.
+// The film that still shines on it, which runs off and sinks in; how full the
+// pores of its uppermost grains are, which darkens it for minutes; and foam
+// left lying, which the next wave takes along. `face` is stone.face or null:
+// rock takes in no water. Returns false when no dry ground holds any.
+bool drain(int n, const float* ground, const float* depth, const float* foam, const Channel* face, double dt, std::vector<float>& shore);
+// The foam left lying, as threads on the ground; finer near the eye, if there is one.
+void lace(Mesh& m, int n, const float* ground, const Channel& shore, const float* depth, const double* eye);
+
 // Where a lip goes over, for the spray it throws.
 struct Lip {
   double x, y, z, vx, vy, vz;  // m, m/s

@@ -40,6 +40,17 @@ inline Point between_points(const Point& a, const Point& b, double t) {
   float total = 0;
   for (size_t k = 0; k < 4; ++k) total += w[k].first;
   for (size_t k = 0; k < 4; ++k) o.joint[k] = w[k].second, o.weight[k] = w[k].first / total;
+  // A place within a triangle of the skin has at most its three corners.
+  size_t m = 0;
+  for (const auto& [q, share] : {std::pair<const Point*, double>{&a, 1 - t}, {&b, t}})
+    for (size_t k = 0; k < 3; ++k) {
+      if (q->from[k] == kStill || q->share[k] * share <= 0) continue;
+      size_t i = 0;
+      while (i < m && o.from[i] != q->from[k]) ++i;
+      if (i == 3) continue;
+      if (i == m) o.from[m] = q->from[k], o.share[m++] = 0;
+      o.share[i] += float(q->share[k] * share);
+    }
   return o;
 }
 
@@ -143,8 +154,11 @@ inline double cloud(V3 p) { return noise3(p) * .6 + noise3(p * 2.3) * .4 - .5; }
 struct Painter {
   Mesh m;
   std::shared_ptr<Skin> skin = std::make_shared<Skin>();
+  std::vector<std::array<uint16_t, 3>> from;  // of each vertex, as in Point
+  std::vector<std::array<float, 3>> share;
 
   uint32_t vertex(const Point& p, V3 at, V3 n, Colour c, const Material& mat) {
+    from.push_back(p.from), share.push_back(p.share);
     m.positions.insert(m.positions.end(), {float(at.x), float(at.y), float(at.z)});
     m.normals.insert(m.normals.end(), {float(n.x), float(n.y), float(n.z)});
     m.colors.insert(m.colors.end(), {float(c.r), float(c.g), float(c.b)});
@@ -187,5 +201,8 @@ struct Painter {
       }
   }
 };
+
+// Adds the teeth of someone of that age and their gums.
+void grow_teeth(Painter& out, const Human& h, double age, int level);
 
 }  // namespace tessera::body

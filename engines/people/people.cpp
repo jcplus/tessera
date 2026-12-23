@@ -79,6 +79,7 @@ struct Person {
   std::string held;       // clip it stays in, where it is; empty: goes about its day
   std::vector<body::Garment> worn;  // loose clothes
   std::shared_ptr<body::Outfit> outfit;
+  std::map<std::string, double> face;  // movements of the face and how far, 0..1
   body::Stance stood;     // where the outfit saw it last
 };
 
@@ -149,6 +150,8 @@ class People : public Engine {
                         Json::parse(R"J({"person":"index into people.agents, default 0","garments":"list of at most 4 {kind: cape|scarf|skirt|sash, fabric: from people.fabrics, default cotton, color: sRGB, length: 0.4..1.6 of the usual, width: 0.5..1.6 of the usual}; empty takes them off"})J"));
     o["hold"] = op_spec("Keep a person in place in one clip, or let them go about their day again.",
                         Json::parse(R"J({"person":"index into people.agents, default 0","clip":"idle|walk|run|work|wave|sit|lie|ride, or false to let go","yaw":"degrees to turn to, optional"})J"));
+    o["face"] = op_spec("Move a person's face: each movement by its weight, together. What is not named goes back to rest. The eyes blink by themselves.",
+                        Json::parse(R"J({"person":"index into people.agents, default 0","face":"{movement: 0..1}, movements as people.looks lists them for the biped; {} for a face at rest"})J"));
     o["fabrics"] = op_spec("Kinds of loose clothes and the fabrics they are cut from: weight, thickness, give under 100 N/m along and across, resistance to shear and bending, friction. With a wind, also how far from upright a strip of each leans that hangs by its end in even air, and its longest thread.",
                            Json::parse(R"J({"wind":"m/s, 0..20, optional","length":"of the strip, 0.2..2 m, default 0.8","fabric":"only this one"})J"));
     o["stats"] = op_spec("Counts by activity, household, age group, occupation and outdoor share.", Json::object());
@@ -322,6 +325,16 @@ class People : public Engine {
       out["person"] = int(&e - people_.data()), out["clip"] = clip.empty() ? Json(false) : Json(clip);
       return out;
     }
+    if (op == "face") {
+      Person& e = person_of(a);
+      body::cached(body::preset("man"))->skin->mix(a.get("face"));  // refuses what no face does
+      e.face.clear();
+      Json out = Json::object(), face = Json::object();
+      for (const auto& [name, w] : a.get("face").members())
+        if (w.number() > 0) e.face[name] = w.number(), face[name] = w;
+      out["person"] = int(&e - people_.data()), out["face"] = face;
+      return out;
+    }
     if (op == "fabrics") return fabrics(a);
     if (op == "schedule") {
       Json r = schedule_json_;
@@ -457,6 +470,7 @@ class People : public Engine {
         double t = clock_ + i * 1.37;
         in.clip = m.skin->clip(clip_name(e, t));
         in.time = float(t);
+        if (which.second < 2) in.mix = face_of(e, *m.skin, i);
         list.push_back(in);
       }
       scene.add(std::move(m));
@@ -478,6 +492,9 @@ class People : public Engine {
       Json worn = Json::array();
       for (const auto& g : e.worn) worn.push(body::describe(g));
       o.push(worn);
+      Json face = Json::object();
+      for (const auto& [name, w] : e.face) face[name] = w;
+      o.push(face);
       list.push(o);
     }
     s["people"] = list, s["clock"] = clock_;
@@ -505,6 +522,8 @@ class People : public Engine {
           for (const Json& k : o[26].items()) e.path.push_back(std::clamp(int(k.number()), 0, ctx.n * ctx.n - 1));
           e.next = std::min(size_t(std::max(0., o[24].number())), e.path.size()), e.use_flow = o[25].boolean();
           if (o.size() >= 29) e.held = o[27].string(), e.worn = body::read_garments(o[28]);
+          if (o.size() >= 30 && o[29].is_object())
+            for (const auto& [name, w] : o[29].members()) e.face[name] = clamp(w.number(), 0, 1);
         }
       } else {
         e.household = e.home;
@@ -523,6 +542,28 @@ class People : public Engine {
     const int i = a.integer("person", 0);
     if (i < 0 || size_t(i) >= people_.size()) throw Error("no person of that number");
     return people_[size_t(i)];
+  }
+  // How far the lids are down: once in every few seconds, each person at
+  // times of their own; down in a tenth of a second, up in two.
+  double blink(size_t who) const {
+    constexpr double kEvery = 4;
+    const double t = clock_ + double(who) * 1.37, slot = std::floor(t / kEvery);
+    const double at = Rng(uint32_t(slot) * 2654435761u + uint32_t(who) * 40503u + 7)() * (kEvery - .35), u = t - slot * kEvery - at;
+    return u < 0 || u > .35 ? 0 : u < .1 ? eased(u / .1) : u < .15 ? 1 : 1 - eased((u - .15) / .2);
+  }
+  std::shared_ptr<const std::vector<float>> face_of(const Person& e, const Skin& skin, size_t who) const {
+    const double shut = blink(who);
+    if (shut <= 0 && e.face.empty()) return nullptr;
+    auto mix = std::make_shared<std::vector<float>>(skin.morphs.size(), 0.f);
+    for (size_t k = 0; k < mix->size(); ++k) {
+      const std::string& name = skin.morphs[k].name;
+      const auto it = e.face.find(name);
+      double w = it == e.face.end() ? 0 : it->second;
+      if (name.rfind("lid_close", 0) == 0) w = std::max(w, shut);
+      else if (name.rfind("lid_open", 0) == 0 || name.rfind("squint", 0) == 0) w *= 1 - shut;  // the lids go one way at a time
+      (*mix)[k] = float(w);
+    }
+    return mix;
   }
   static std::string clip_name(const Person& e, double t) { return e.held.empty() || e.down > 0 ? clip_of(e.intent, t) : e.held; }
 

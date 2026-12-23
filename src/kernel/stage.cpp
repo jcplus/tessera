@@ -51,9 +51,18 @@ void Stage::take(Scene&& scene) {
       rows.reserve(p.places.size() * 19);
       for (const Instance& s : p.places) {
         rows.insert(rows.end(), {s.x, s.y, s.z, s.yaw, s.sx, s.sy, s.sz, s.r, s.g, s.b, float(s.clip), s.time, s.film, s.lean_x, s.lean_z, s.foot_l, s.foot_r, s.rise_x, s.rise_z});
-        p.moves |= m.skin && (s.clip >= 0 || s.foot_l != 0 || s.foot_r != 0);
+        p.moves |= m.skin && (s.clip >= 0 || s.foot_l != 0 || s.foot_r != 0 || s.mix);
       }
       put(p.lists["instances"], 19, std::move(rows));
+      // Weights of the morphs, a row for each place.
+      std::vector<float> mix;
+      const size_t kinds = m.skin ? m.skin->morphs.size() : 0;
+      if (kinds && std::any_of(p.places.begin(), p.places.end(), [](const Instance& s) { return bool(s.mix); }))
+        for (const Instance& s : p.places) {
+          if (s.mix && s.mix->size() == kinds) mix.insert(mix.end(), s.mix->begin(), s.mix->end());
+          else mix.resize(mix.size() + kinds, 0.f);
+        }
+      list("mix", int(kinds), mix);
     } else p.lists.erase("instances");
     list("colors", 3, m.colors), list("film", 1, m.film), list("materials", 4, m.materials);
     auto whole = [&](const char* part, std::vector<uint32_t>& values) {
@@ -86,13 +95,14 @@ void Stage::take(Scene&& scene) {
 // Each place with its own vertices as its joints bend them, before it is
 // turned, scaled and set down.
 void Stage::pose(Prop& p) {
-  const uint32_t now = p.lists["instances"].version;
+  const auto mixed = p.lists.find("mix");
+  const uint32_t now = std::max(p.lists["instances"].version, mixed == p.lists.end() ? 0u : mixed->second.version);
   if (p.posed == now) return;
   std::vector<float> at, facing, all, turned;
   for (const Instance& s : p.places) {
     Pose pose = pose_of(*p.mesh.skin, s.clip, s.time);
     if (s.foot_l != 0 || s.foot_r != 0) solve_foot_ik(*p.mesh.skin, pose, s.foot_l, s.foot_r);
-    posed(p.mesh, pose, at, facing);
+    posed(p.mesh, pose, at, facing, s.mix.get());
     all.insert(all.end(), at.begin(), at.end()), turned.insert(turned.end(), facing.begin(), facing.end());
   }
   put(p.lists["posed"], 3, std::move(all)), put(p.lists["posed_normals"], 3, std::move(turned));

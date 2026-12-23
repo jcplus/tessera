@@ -50,7 +50,12 @@ struct Point {
   float eye = 0, lip = 0, ear = 0;
   std::array<uint8_t, 4> joint{};
   std::array<float, 4> weight{};
+  // Where it lies among the places that move with the face, and its share of
+  // each; kStill for what does not move.
+  std::array<uint16_t, 3> from{0xffff, 0xffff, 0xffff};
+  std::array<float, 3> share{};
 };
+constexpr uint16_t kStill = 0xffff;
 using Tri = std::array<uint32_t, 3>;
 
 struct Human {
@@ -58,10 +63,24 @@ struct Human {
   std::array<std::vector<Point>, 3> points;
   std::array<std::vector<Tri>, 3> tris;
   std::array<double, kMeasures> got{};
+  // The line of the teeth's edges above and below, right to left, and the tongue.
+  std::array<std::vector<Point>, 3> inner;
+  std::array<std::vector<Tri>, 3> inner_tris;
+  // For each place that moves with the face, what a metre along each axis of
+  // the standard face comes to here.
+  std::vector<std::array<V3, 3>> face;
   double scale = 1;  // against the standard body
 };
 // Solved once per figure and kept.
 std::shared_ptr<const Human> human_of(const Design& d);
+
+// What a face can do: names, and for each the shift of each place of
+// Human::face on the standard face, metres.
+struct FaceMove {
+  std::string name;
+  std::vector<V3> move, arc;  // `arc`: see Morph; empty for most
+};
+const std::vector<FaceMove>& face_moves();
 
 Mesh dress(const Design& d, const Human& h, int level);
 
