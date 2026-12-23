@@ -317,6 +317,8 @@ bool simulate(Context& ctx, const WaterSurface& top, Bodies& bodies, double dt, 
   std::vector<size_t> order(count);
   std::iota(order.begin(), order.end(), 0);
   std::vector<std::pair<size_t, size_t>> pairs;
+  const std::vector<Joint> ties = joints_of(ctx,bodies);
+  Body world;  // what a body is tied to that is tied to no other
   for (size_t i = 0; i < count; ++i) boxes[i] = aabb_of(bodies[i]);
 
   // Takes those that move on by h, among the others as they stand; false when all of them rest.
@@ -355,6 +357,12 @@ bool simulate(Context& ctx, const WaterSurface& top, Bodies& bodies, double dt, 
           b.spin     = b.spin*std::exp(-2*b.mat.friction*h);
         }
       }
+      // Along the row one way and then the other, so that chains draw taut from both ends.
+      const auto tie = [&](const Joint& j) {
+        if (moves[size_t(j.a)] || (j.b >= 0 && moves[size_t(j.b)])) hold(j,bodies[size_t(j.a)],j.b < 0 ? world : bodies[size_t(j.b)]);
+      };
+      if (pass & 1) for (const Joint& j : ties) tie(j);
+      else for (const Joint& j : ties | std::views::reverse) tie(j);
     }
     bool active = false;
     for (size_t i = 0; i < count; ++i) {
@@ -399,7 +407,7 @@ bool simulate(Context& ctx, const WaterSurface& top, Bodies& bodies, double dt, 
       }
       meetings.within(0);
     }
-    for (size_t i = 0; i < count; ++i) moves[i] = !fast[i];
+    for (size_t i = 0; i < count; ++i) moves[i] = !fast[i] && !bodies[i].pinned;
     active = advance(dt) || active;
     meetings.step(bodies,dt);
     if (!active) return false;

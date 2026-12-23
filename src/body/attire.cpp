@@ -97,9 +97,13 @@ void lay(std::vector<Point>& p, const std::vector<Tri>& t, double size, int leve
 
 // Hair: a close cap, and over it locks that run from the crown down the head
 // and hang where they are longer than it.
+double lift_of(const Design& d, double s) {  // how far hair stands off the head; a cap presses it down
+  return (.003 + .015 * std::pow(d.get("hair"), .9)) * s * (d.get("clothes") > .5 && d.get("hat") >= .5 ? .3 : 1);
+}
+
 void grow_hair(Painter& out, const Design& d, const Human& h, const Shell& all, int level, Colour locks, const Material& strand) {
   const double s = h.scale, hair = d.get("hair"), bald = d.get("bald"), length = d.get("hair_length");
-  const double full = (.003 + .015 * std::pow(hair, .9)) * s;
+  const double full = lift_of(d, s);
   const bool flows = length > .12;
   const V3 crown{0, 1.700, -.028};  // where the hair parts, on the standard body
   auto grain = [&](const V3& r, double fine) {
@@ -303,10 +307,11 @@ Mesh dress(const Design& d, const Human& h, int level) {
 
   // Seams, on the standard body.
   const double cuff = sleeves > .5 ? 1.93 : .55;
+  const double boots = d.get("boots"), wide = d.get("sleeve_width"), shaft = boots > 0 ? 1.84 - .62 * boots : 1.88, tucked = boots > 0 ? shaft + .05 : 1.93;
   auto collar = [](const Point& p) { const double x = std::max(0.0, std::fabs(p.rest.x) - .03); return 1.432 - p.rest.y - .5 * p.rest.z + 9 * x * x; };
   auto in_shirt = [&](const Point& p) { return std::min({collar(p) * 3, p.rest.y - .895 + p.arm * 2.0, double(cuff - p.arm) * .26}); };
-  auto in_trousers = [&](const Point& p) { return std::min(.905 - p.rest.y - p.arm * 4.0, double(1.93 - p.leg) * .39); };
-  auto in_shoes = [&](const Point& p) { return double(p.leg - 1.88) * .39; };
+  auto in_trousers = [&](const Point& p) { return std::min(.905 - p.rest.y - p.arm * 4.0, double(tucked - p.leg) * .39); };
+  auto in_shoes = [&](const Point& p) { return double(p.leg - shaft) * .39; };
   auto bare = [&](const Point& p) { return std::max(.012 - collar(p), double(p.arm - cuff + .05) * .26); };
 
   const Shell eyes{all.p, [&] {
@@ -395,17 +400,43 @@ Mesh dress(const Design& d, const Human& h, int level) {
       return [=](const Point& p, const V3&) { return c * (1 + k * cloud(p.rest * 22)); };
     };
     const Shell top = cut(all, in_shirt), legs = cut(all, in_trousers), feet = cut(all, in_shoes);
-    out.add(top, outer, [&](const Point& p, const V3&) { return (p.arm > .5 ? sleeve : shirt) * (1 + .16 * cloud(p.rest * 22)); }, cloth, true);
+    // Wide sleeves stand off the arm in soft rings and are gathered at the wrist.
+    auto around = [&](const Point& p) {
+      if (wide <= 0 || p.arm < .3) return p.outer;
+      const double full = smooth(ramp(p.arm, .3, 1.0)) * (1 - .92 * smooth(ramp(p.arm, 1.66, cuff - .02))) * (1 + .45 * ramp(p.arm, 1.1, 1.6));
+      const double rings = 1 + .05 * std::sin(p.arm * 27 + 9 * noise3(p.rest * 11)) + .55 * (noise3(p.rest * 17) - .5) + .3 * (noise3(p.rest * 38) - .5);
+      return p.outer + p.n * (.036 * s * wide * full * rings);
+    };
+    if (d.get("stripes") > .5 && sleeves > .5) {
+      const Colour bands[] = {shirt, sleeve, colour_of(d.color("stripe")), colour_of(d.color("stripe2")), sleeve};
+      const double edges[] = {-1, .42, .82, 1.2, 1.56, 3};
+      for (size_t i = 0; i < 5; ++i)
+        out.add(cut(top, [&](const Point& p) { return std::min(p.arm - edges[i], edges[i + 1] - p.arm); }), around, weave(bands[i], .16), cloth, true);
+    } else
+      out.add(top, around, [&](const Point& p, const V3&) { return (p.arm > .5 ? sleeve : shirt) * (1 + .16 * cloud(p.rest * 22)); }, cloth, true);
     out.add(legs, inner, weave(trousers, .16), cloth, true);
-    out.add(feet, outer, [&](const Point& p, const V3& n) { return p.outer.y < .012 * s || n.y < -.5 ? shoes * .45 : shoes; }, leather, true);
+    // Boots are thicker than the foot, round over the toes, wider at the sole and creased at the ankle.
+    auto shoe = [&](const Point& p) {
+      if (boots <= 0) return p.outer;
+      const double foot = ramp(p.leg, 1.80, 1.95), toes = ramp(p.rest.z, .06, .15) * foot;
+      const double crease = .0035 * std::sin(p.rest.y * 210 + 4 * noise3(p.rest * 20)) * (1 - ramp(std::fabs(p.rest.y - .13), .05, .1));
+      V3 q = p.outer + V3{p.n.x, std::max(p.n.y, 0.0), p.n.z} * ((.015 - .006 * foot + .006 * toes + crease) * s);
+      const double sole = 1 - ramp(q.y, .018 * s, .024 * s);
+      const V3 side = V3{p.n.x, 0, p.n.z};
+      return q + (len(side) > .2 ? unit(side) * (.005 * s * sole) : V3{});
+    };
+    out.add(feet, shoe, [&](const Point& p, const V3& n) { return (boots > 0 ? shoe(p).y < .021 * s : p.outer.y < .012 * s) || n.y < -.5 ? shoes * (boots > 0 ? .22 : .45) : shoes * (boots > 0 ? 1 + .3 * cloud(p.rest * 30) : 1); }, leather, true);
     if (level < 2) {
-      out.hem(top, outer, near_skin, shirt * .6, cloth);
+      out.hem(top, around, near_skin, shirt * .6, cloth);
       out.hem(legs, inner, near_skin, trousers * .6, cloth);
-      out.hem(feet, outer, near_skin, shoes * .6, leather);
+      out.hem(feet, shoe, near_skin, shoes * .6, leather);
     }
+    add_pack(out, d, h, all, level);
   }
 
+  const size_t hair_from = out.m.positions.size() / 3;
   if (hair > .04) grow_hair(out, d, h, all, level, locks, strand);
+  if (d.get("clothes") > .5) add_hat(out, d, h, hair > .04 ? lift_of(d, s) : 0, hair_from, level);
   if (level < 2) fill_mouth(out, h, age, level);
   if (level < 2) move_face(out, h, level);
   Mesh& m = out.m;

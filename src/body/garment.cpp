@@ -49,8 +49,9 @@ std::vector<V3> evenly(std::vector<V3> p, int count, bool closes, double& length
 }
 
 // The body without its hair, which cloth would catch in.
+// Without what stands off the skin.
 Design bald(Design d) {
-  for (const char* n : {"hair", "beard", "mane", "tail"})
+  for (const char* n : {"hair", "beard", "mane", "tail", "hat", "hat_ears", "pack", "sleeve_width"})
     if (d.values.count(n) || d.get(n) > 0) d.values[n] = 0;
   return d;
 }

@@ -1,4 +1,3 @@
-#ifdef TESSERA_WITH_JOLT
 #include "physics.hpp"
 
 namespace tessera::physics {
@@ -30,8 +29,9 @@ Json constrain(Context& ctx, const Bodies& bodies, const Json& args) {
   auto type = args.text("type","");
   auto& a   = find(args.integer("a",0));
   auto& b   = find(args.integer("b",0));
+  if (a.pinned && (b.pinned || !b.id)) throw Error("a constraint needs a body that can move");
   if (!a.id || a.id == b.id) throw Error("constraint needs distinct bodies and a dynamic first body");
-  if (type != "fixed" && type != "hinge" && type != "point" && type != "distance")
+  if (type != "fixed" && type != "hinge" && type != "point" && type != "distance" && type != "rope")
     throw Error("invalid constraint type");
   Json list = existing(ctx);
   Json j    = Json::object();
@@ -41,11 +41,11 @@ Json constrain(Context& ctx, const Bodies& bodies, const Json& args) {
   j["b"]    = b.id;
   V p = args.has("anchor") ? vectorArg(args.get("anchor")) : a.p;
   V q = p;
-  if (type == "distance") {
-    if (!b.id && !args.has("anchor_b")) throw Error("distance to world needs anchor_b");
+  if (type == "distance" || type == "rope") {
+    if (!b.id && !args.has("anchor_b")) throw Error(type+" to world needs anchor_b");
     q = args.has("anchor_b") ? vectorArg(args.get("anchor_b")) : b.p;
     double distance = args.num("length",length(p-q));
-    if (distance < .0001 || distance > 1e8 || length(p-q) < 1e-8) throw Error("invalid constraint distance");
+    if (distance < .0001 || distance > 1e8 || (type == "distance" && length(p-q) < 1e-8)) throw Error("invalid constraint distance");
     j["length"] = distance;
   }
   // Local frames survive save/load and rebuilding the broad phase.
@@ -77,4 +77,3 @@ void detach(Context& ctx, int id, bool byBody) {
   else if (!byBody) throw Error("unknown constraint id");
 }
 }  // namespace tessera::physics
-#endif

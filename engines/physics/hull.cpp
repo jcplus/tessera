@@ -47,6 +47,7 @@ bool clear_of(const WaterSurface& top, const Body& b) {
 bool settle(const Context& ctx, const WaterSurface& top, Bodies& bodies, double dt) {
   bool changed = false;
   for (Body& b : bodies) {
+    if (b.pinned) continue;
     const Water w = water_under(ctx, top, b);
     const bool in = w.wet && b.least().y < w.level;
     const double next = clamp(b.afloat + (in ? dt / 2 : -dt), 0, 1);

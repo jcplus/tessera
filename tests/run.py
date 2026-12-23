@@ -1407,16 +1407,10 @@ def watertight_building_and_terrain():
 
 
 @test
-def jolt_constraints_and_ccd():
+def constraints_hold_and_are_saved():
     with Tessera(size=33) as w:
         w.call("physics.add", position=[16, 4, 16], size=[.1, 4, 4], material="metal")
-        if w.describe()["engine"]["branches"]["physics"]["dynamics"] != "jolt":
-            try:
-                w.call("physics.constrain", a=1, type="fixed")
-                raise AssertionError("expected unavailable constraint backend")
-            except TesseraError as e:
-                assert "Jolt" in str(e)
-            return
+        jolt  = w.describe()["engine"]["branches"]["physics"]["dynamics"] == "jolt"
         joint = w.call("physics.constrain", a=1, type="fixed")
         for ccd in (False, True):
             ball = w.call("physics.add", position=[8, 4, 16], shape="sphere", radius=.1,
@@ -1424,7 +1418,7 @@ def jolt_constraints_and_ccd():
             assert w.tick(1/120)
             wall, shot = record(w, "physics.bodies")
             assert abs(wall["position"][1]-4) < .001
-            assert (shot["position"][0] < 16) == ccd
+            assert (shot["position"][0] < 16) == (ccd or not jolt)
             w.call("physics.remove", id=ball["id"])
         w.call("physics.unconstrain", id=joint["id"])
         assert not record(w, "physics.constraints")
@@ -1439,7 +1433,7 @@ def jolt_constraints_and_ccd():
         w.call("physics.constrain", type="point", a=3, anchor=[15, 9, 8])
         before = record(w, "physics.constraints")
         for bad in (dict(a=1, b=1, type="fixed"), dict(a=1, b=99, type="point"),
-                    dict(a=1, type="hinge", axis=[0, 0, 0])):
+                    dict(a=1, type="hinge", axis=[0, 0, 0]), dict(a=1, type="rope", length=2)):
             try:
                 w.call("physics.constrain", **bad)
                 raise AssertionError("invalid joint accepted")
@@ -1456,6 +1450,104 @@ def jolt_constraints_and_ccd():
         assert math.dist(c["position"], [15, 9, 8]) < .01 and abs(c["rotation"][1]) > .1
         w.call("physics.remove", id=1)
         assert len(record(w, "physics.constraints")) == 1
+
+
+@test
+def pinned_bodies_bear_and_never_move():
+    with Tessera(size=33) as w:
+        w.call("terrain.reset")
+        shelf = w.call("physics.add", position=[16, 6, 16], size=[4, .4, 4], pinned=True, velocity=[3, 0, 0])
+        assert shelf["pinned"] and shelf["sleeping"] and shelf["velocity"] == [0, 0, 0] and abs(shelf["mass"] - 3840) < 1
+        w.call("physics.add", position=[16, 7, 16], material="stone")
+        w.call("physics.add", position=[16.5, 6, 25], shape="sphere", radius=.3, velocity=[0, 0, -20], material="metal")
+        w.call("physics.impulse", id=1, impulse=[1e6, 0, 0])
+        w.call("simulate", seconds=4)
+        still, on, _ = record(w, "physics.bodies")
+        assert still["position"] == [16, 6, 16] and still["rotation"] == [0, 0, 0, 1]
+        assert abs(on["position"][1] - 6.7) < .01 and on["sleeping"], on
+        assert w.call("physics.stats")["sleeping"] >= 2
+        for bad in (dict(op="add", upright=True, pinned=True, shape="capsule", position=[5, 5, 5]), dict(op="constrain", a=1, type="fixed")):
+            try:
+                w.call("physics." + bad.pop("op"), **bad)
+                raise AssertionError("accepted")
+            except TesseraError:
+                pass
+        # What hangs on a pinned body by a hinge swings about it and comes to rest below.
+        w.call("physics.reset")
+        w.call("physics.add", position=[16, 9, 16], size=[.4, .4, .4], pinned=True)
+        w.call("physics.add", position=[18, 9, 16], size=[3, .2, .4])
+        w.call("physics.constrain", type="hinge", a=2, b=1, anchor=[16.5, 9, 16], axis=[0, 0, 1])
+        lowest = 9
+        for _ in range(60):
+            w.tick(.05)
+            _, arm = record(w, "physics.bodies")
+            lowest = min(lowest, arm["position"][1])
+            assert abs(math.dist(arm["position"], [16.5, 9, 16]) - 1.5) < .02 and abs(arm["position"][2] - 16) < .01, arm
+        assert lowest < 7.6
+
+
+def strands(w, rope):
+    rows, (count, comps, _) = w.view("physics.strands")
+    return [tuple(rows[i * comps + 1:i * comps + 4]) for i in range(count) if rows[i * comps] == rope]
+
+
+@test
+def ropes_hang_trail_and_hold():
+    def long_(p):
+        return sum(math.dist(a, b) for a, b in zip(p, p[1:]))
+
+    with Tessera(size=33) as w:
+        w.call("terrain.reset")
+        w.call("weather.set", wind_speed=0, wind_dir=0)
+        # Between two places it hangs as a catenary: 10 m of it over 8 m sags by 2.65 m.
+        cable = w.call("physics.rope", anchor=[4, 12, 8], anchor_b=[12, 12, 8], length=10, segments=24)["id"]
+        thread = w.call("physics.rope", anchor=[24, 12, 8], length=5, radius=.01, way=[1, 0, 0])["id"]
+        w.call("simulate", seconds=25)
+        p = strands(w, cable)
+        assert math.dist(p[0], [4, 12, 8]) < 1e-5 and math.dist(p[-1], [12, 12, 8]) < 1e-5
+        assert abs(long_(p) - 10) < .05 and abs(12 - min(q[1] for q in p) - 2.65) < .05, (long_(p), min(q[1] for q in p))
+        t = strands(w, thread)
+        assert abs(t[-1][1] - 7) < .1 and abs(t[-1][0] - 24) < .6, t[-1]  # it still swings a little
+        w.call("weather.set", wind_speed=12, wind_dir=0)
+        w.call("simulate", seconds=6)
+        assert strands(w, thread)[-1][0] > 25, "wind streams it"
+        assert any(m["name"].endswith("physics.ropes") for m in w.call("present")["meshes"])
+        # Saved and loaded it goes on alike.
+        state = w.call("save")
+        w.tick(.05)
+        with Tessera() as v:
+            v.call("load", data=state)
+            v.tick(.05)
+            assert max(math.dist(p, q) for p, q in zip(strands(v, thread), strands(w, thread))) < 1e-3
+        w.call("physics.rope", remove=cable)
+        assert not strands(w, cable) and len(record(w, "physics.ropes")) == 1
+        for bad in (dict(anchor=[1, 2, 3]), dict(length=3), dict(anchor=[1, 9, 1], anchor_b=[9, 9, 1], length=3), dict(a=9, length=3), dict(remove=77)):
+            try:
+                w.call("physics.rope", **bad)
+                raise AssertionError("accepted")
+            except TesseraError:
+                assert len(record(w, "physics.ropes")) == 1
+    with Tessera(size=33) as w:
+        w.call("terrain.reset")
+        w.call("weather.set", wind_speed=0)
+        # A stone that hangs by a rope stays within its length; one let go falls.
+        w.call("physics.add", position=[16, 8, 16], size=[.8, .8, .8], material="stone")
+        rope = w.call("physics.rope", a=1, anchor=[16, 8.4, 16], anchor_b=[16, 12, 13], length=5)
+        assert record(w, "physics.constraints")[0]["type"] == "rope"
+        for _ in range(100):
+            w.tick(.05)
+            p = strands(w, rope["id"])
+            assert math.dist(p[0], p[-1]) < 5.03 and long_(p) < 5.1, (math.dist(p[0], p[-1]), long_(p))
+        assert record(w, "physics.bodies")[0]["position"][1] > 5
+        w.call("physics.remove", id=1)
+        assert record(w, "physics.constraints") == [] and record(w, "physics.ropes")[0]["a"] == -1
+        # It lies over what is in its way, and on the ground.
+        w.call("physics.reset")
+        w.call("physics.add", position=[16, 2, 16], size=[2, 4, 2], pinned=True)
+        over = w.call("physics.rope", anchor=[12, 6, 16], length=9, way=[1, 0, 0], segments=36)["id"]
+        w.call("simulate", seconds=8)
+        for x, y, z in strands(w, over):
+            assert y > .015 and not (15.02 < x < 16.98 and 15.02 < z < 16.98 and y < 3.98), (x, y, z)
 
 
 @test
@@ -5387,13 +5479,11 @@ def outputs_are_what_is_declared():
             if "physics.splash" in w.call("world.state")["records"]:
                 break
         known, d = look(w)
-        if d["physics"]["dynamics"] == "jolt":
-            for x in (20, 24):
-                w.call("physics.add", position=[x, 20, 80], size=[1, 1, 1])
-            w.call("physics.constrain", type="hinge", a=2, b=3, axis=[0, 1, 0])
-            look(w)
-        else:
-            known -= {"physics.constraints"}
+        for x in (20, 24):
+            w.call("physics.add", position=[x, 20, 80], size=[1, 1, 1])
+        w.call("physics.constrain", type="hinge", a=2, b=3, axis=[0, 1, 0])
+        w.call("physics.rope", a=2, length=4)
+        look(w)
     with flat_world(65, lambda x, z: 0 if 28 <= x <= 36 else 2) as w:  # a street over a stream, and a house
         w.call("channel", name="hydro.depth", values=[1.5 if 28 <= x <= 36 else 0.0 for z in range(65) for x in range(65)])
         w.call("settlement.road", **{"class": "street", "path": [[8, 32], [56, 32]]})
@@ -5954,6 +6044,56 @@ def dressed(garments, wind=0, clip="idle", seconds=1.5, body="man", then=None):
         at = record(w, "people.agents")[0]
         w.call("present", engines=["people"])
         return at, ride_rows(w, "people.cloth")
+
+
+@test
+def caps_packs_wide_sleeves_and_boots_go_round_the_body():
+    """Each stands off the skin, stays outside the head, holds the hair down and moves with its joint."""
+    paint = {"hat": 0xff0000, "pack": 0x00ff00, "pack_trim": 0x0000ff, "stripe": 0xff00ff, "stripe2": 0x00ffff, "shoes": 0xffff00}
+
+    def skin(params, clip="idle"):
+        with Tessera(size=17) as w:
+            w.call("render.submit", bodies=[{"body": {"archetype": "biped", "params": params, "colors": paint}, "x": 8, "z": 8, "clip": clip, "time": .2}])
+            name = next(m["name"] for m in w.call("present", engines=["render"])["meshes"] if m["moves"])
+            return ride_rows(w, name, "posed"), ride_rows(w, name, "colors")
+
+    def of(body, *channels):  # what is painted with only these channels
+        return [p for p, c in zip(*body) if all((c[k] > .02) == (k in channels) and (k in channels or c[k] < 1e-4) for k in range(3))]
+
+    def span(points, axis):
+        v = [p[axis] for p in points]
+        return max(v) - min(v)
+
+    for kind in (dict(sex=1, age=11, height=1.32, head=1.1), dict(sex=0, age=40, weight=.9), dict(sex=0, age=75, weight=.1, kyphosis=.8)):
+        base = dict(kind, hair=.9, hair_length=.3)
+        bare = skin(base)
+        full = skin(dict(base, hat=1, hat_ears=1, pack=1, boots=.6, sleeve_width=1, stripes=1))
+        cap, bag, trim, shoe = of(full, 0), of(full, 1), of(full, 2), of(full, 0, 1)
+        assert len(cap) > 800 and len(bag) > 1000 and len(trim) > 200 and len(shoe) > 200, [len(x) for x in (cap, bag, trim, shoe)]
+        assert len(of(full, 0, 2)) > 100 and len(of(full, 1, 2)) > 100, "both stripes are on the sleeves"
+        top = max(p[1] for p in cap)
+        assert top >= max(p[1] for p, c in zip(*full) if c not in cap) - 1e-6, "nothing stands out of the crown"
+        assert top - max(p[1] for p in skin(dict(kind, hair=0))[0]) < .06, "it sits on the head"
+        assert min(p[1] for p in cap) < top - .3, "its ears hang"
+        assert max(p[2] for p in trim) < min(p[2] for p in cap) + .1, "the pack is behind"
+        assert max(p[1] for p in shoe) > max(p[1] for p in of(skin(dict(base, boots=.01)), 0, 1)) + .08, "boots reach up the leg"
+        assert abs(min(p[1] for p in full[0]) - min(p[1] for p in bare[0])) < .012, "soles stay on the ground"
+        a, b = of(skin(dict(base, stripes=1)), 0, 2), of(full, 0, 2)
+        assert span(b, 2) > span(a, 2) + .02 * base.get("height", 1.7), "wide sleeves are wider"
+        for clip in ("run", "sit"):
+            posed = skin(dict(base, hat=1, pack=1), clip)
+            assert all(abs(span(of(posed, 2), k)) < 1 for k in range(3)) and len(of(posed, 0)) > 500
+    r = Tessera("render", size=17)
+    for bad in (dict(hat=2), dict(pack=-1), dict(boots="high")):
+        try:
+            r.call("submit", bodies=[{"body": {"archetype": "biped", "params": bad}}])
+            raise AssertionError("accepted")
+        except TesseraError:
+            pass
+    # Loose clothes hang from the body, not from what is worn on it.
+    plain, worn = ({"archetype": "biped", "params": dict(sex=1, age=11, height=1.32, **more)} for more in ({}, dict(hat=1, pack=1, sleeve_width=1)))
+    skirt = [{"kind": "skirt", "fabric": "wool"}]
+    assert dressed(skirt, body=plain, seconds=.3)[1] == dressed(skirt, body=worn, seconds=.3)[1]
 
 
 @test
@@ -6752,6 +6892,19 @@ def turf_is_trodden_down_and_rises_again():
         parts, _ = lies(w, [30, 2, 20])
         assert all(any(k[:2] == (x, 20) for k in parts) for x in range(24, 35)), sorted(parts)
         assert lies(w, [32, 2, 45])[0]
+
+
+@test
+def ropes_hang_down_a_leaning_wall():
+    with Tessera(size=33) as w:
+        w.call("terrain.set", heights=[max(0, min(30, 30 - (z - 8) * 10)) if z >= 8 else 30 for z in range(33) for x in range(33)])
+        w.call("weather.set", wind_speed=4, wind_dir=-math.pi / 2)  # against the wall
+        rope = w.call("physics.rope", anchor=[16, 20, 9.2], length=9, segments=14)["id"]
+        w.call("simulate", seconds=10)
+        p = strands(w, rope)
+        assert abs(p[0][1] - p[-1][1] - 9) < .3, p
+        for x, y, z in p:
+            assert z > 8 + (30 - y) / 10 - .02, (y, z)
 
 
 @test

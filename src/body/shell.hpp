@@ -202,6 +202,11 @@ struct Painter {
   }
 };
 
+// A cap that covers the hair, which stands off the head by `hair_lift` metres
+// under it and is painted from vertex `hair_from` on, and a rucksack with its straps. Nothing where the design has none.
+void add_hat(Painter& out, const Design& d, const Human& h, double hair_lift, size_t hair_from, int level);
+void add_pack(Painter& out, const Design& d, const Human& h, const Shell& all, int level);
+
 // Adds the teeth of someone of that age and their gums.
 void grow_teeth(Painter& out, const Human& h, double age, int level);
 

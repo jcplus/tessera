@@ -89,7 +89,7 @@ struct Listener final : ContactListener {
 };
 
 BodyCreationSettings settings(const Body& b) {
-  bool moving = b.id != 0;
+  bool moving = b.id != 0 && !b.pinned;
   RefConst<JPH::Shape> shape;
   if (b.shape == tessera::physics::Shape::Sphere) shape = new SphereShape(float(b.half.x));
   else if (b.shape == tessera::physics::Shape::Capsule) shape = new CapsuleShape(float(b.half.y), float(b.half.x));
@@ -175,7 +175,7 @@ std::vector<BodyCreationSettings> structures(const Context& ctx) {
 // to half the smallest half-extent, even for a stationary centre.
 double angular_step(const Bodies& bodies, double limit) {
   for (const auto& b : bodies) {
-    if (!b.ccd || b.shape == tessera::physics::Shape::Sphere || b.sleeping()) continue;
+    if (b.pinned || !b.ccd || b.shape == tessera::physics::Shape::Sphere || b.sleeping()) continue;
     double speed = length(b.spin)*length(b.half);
     double width = std::min({b.half.x,b.half.y,b.half.z});
     if (speed*limit > .5*width) limit = .5*width/speed;
@@ -238,6 +238,10 @@ struct Dynamics {
       DistanceConstraintSettings s;
       s.mMinDistance = s.mMaxDistance = float(j.num("length",0));
       if (!(s.mMinDistance > 0)) throw Error("invalid distance");
+      add(s);
+    } else if (type == "rope") {
+      DistanceConstraintSettings s;
+      s.mMinDistance = 0, s.mMaxDistance = float(j.num("length",0));
       add(s);
     } else if (type == "fixed") {
       FixedConstraintSettings s;
@@ -355,6 +359,7 @@ struct Dynamics {
       dt = angular_step(bodies,std::min(base,remaining));
       remaining -= dt;
       for (auto& b : bodies) {
+        if (b.pinned) continue;
         BodyID id = ids.at(b.id);
         Body wet  = b;
         const bool pushed = push(ctx,top,air,wet,g,dt);
@@ -367,6 +372,7 @@ struct Dynamics {
       if (system.Update(float(dt),1,&temp,&jobs) != EPhysicsUpdateError::None)
         throw Error("rigid body contact capacity exceeded");
       for (auto& b : bodies) {
+        if (b.pinned) continue;
         const Body was = b;
         sync(b);
         wade(ctx,top,b,was,dt,meetings,splashes);
@@ -384,6 +390,7 @@ static void prepare(std::shared_ptr<Dynamics>& world, const Context& ctx, const 
 }
 
 void impulse(std::shared_ptr<Dynamics>& world, const Context& ctx, const Bodies& bodies, Body& b, V force, V arm) {
+  if (b.pinned) return;
   if (!world) prepare(world,ctx,bodies);
   auto& api = world->system.GetBodyInterface();
   api.AddImpulse(world->ids.at(b.id),vec(force),vec(b.p+arm));

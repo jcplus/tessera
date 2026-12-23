@@ -3,6 +3,18 @@
 #include "physics.hpp"
 
 namespace tessera::physics {
+
+V wind_at(const Air& air, V p, double ground) {
+  // Slower near the ground than at the 10 m for which weather gives it.
+  const double share = std::pow(clamp(p.y - ground, .5, 60) / 10, .14);
+  if (air.wind) {
+    const auto cell = [&](double v) { return size_t(clamp(std::round(v), 0, air.n - 1)); };
+    const float* w = air.wind->cell(int(cell(p.z) * size_t(air.n) + cell(p.x)));
+    return V{w[0], 0, w[1]} * share;
+  }
+  return {air.x * share, 0, air.z * share};
+}
+
 namespace {
 
 constexpr double kAir = 1.2, kSea = 1000;  // kg/m3
@@ -18,17 +30,6 @@ void give(Body& b, V arm, V way, double force, double speed, double dt) {
 
 // Share of the greatest force across a thin blade that meets the flow at an angle with this sine.
 double grip(double sine) { return 1.2 * clamp(sine / kStall, -1, 1); }
-
-V wind_at(const Air& air, V p, double ground) {
-  // Slower near the ground than at the 10 m for which weather gives it.
-  const double share = std::pow(clamp(p.y - ground, .5, 60) / 10, .14);
-  if (air.wind) {
-    const auto cell = [&](double v) { return size_t(clamp(std::round(v), 0, air.n - 1)); };
-    const float* w = air.wind->cell(int(cell(p.z) * size_t(air.n) + cell(p.x)));
-    return V{w[0], 0, w[1]} * share;
-  }
-  return {air.x * share, 0, air.z * share};
-}
 
 // The wind on the sides of the part `out` of a body, about its middle `at`.
 V drag(const Body& b, V through, double out) {

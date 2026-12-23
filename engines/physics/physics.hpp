@@ -66,6 +66,7 @@ struct Body : Solid {
   With kind = With::Body;
   int of = -1;  // what does not move, or not by itself: its place in the record it comes from
   bool ccd = true;
+  bool pinned = false;   // nothing moves it: its weight and what pushes it count for nothing
   bool upright = false;  // stands, never turns over, and goes by itself
   bool footing = false;  // something bore it from below in the last step
   double walk[2] = {0, 0}, grip = 6;  // m/s it makes for along x and z, and m/s2 it gains that with
@@ -87,7 +88,7 @@ struct Body : Solid {
   std::vector<Force> forces;
   std::vector<Lantern> lamps;
 
-  bool sleeping() const { return quiet >= .5; }
+  bool sleeping() const { return pinned || quiet >= .5; }
   V inertiaResponse(V torque) const {
     V result;
     for (V e : basis) {
@@ -196,14 +197,47 @@ bool push(const Context& ctx, const WaterSurface& top, const Air& air, Body& b, 
 // wake it, or to keep it from falling asleep. Nothing holds one that floats:
 // it goes on for as long as wind or a force pushes it, however slowly.
 bool stirs(const Body& b, V gained, double dt);
+V wind_at(const Air& air, V p, double ground);
 V vectorArg(const Json& j);
 constexpr const char* joints = "physics.constraints";
+Json constrain(Context& ctx, const Bodies& bodies, const Json& args);
+void detach(Context& ctx, int id, bool byBody);
+
+// What ties two bodies, or one to the world, as the solver holds it. Places
+// and axes are in those of each body.
+struct Joint {
+  enum Kind { Fixed, Point, Hinge, Distance, Rope } kind = Point;
+  int a = 0, b = -1;  // places in the list of bodies, -1 for the world
+  V pa, pb, xa, xb, ya, yb;
+  double length = 0;
+};
+std::vector<Joint> joints_of(const Context& ctx, const Bodies& bodies);
+void hold(const Joint& j, Body& a, Body& b);
+
+// A row of points between two ends, each tied to a body, to the world or to nothing.
+struct Rope {
+  struct End {
+    bool held = false;
+    int body = 0;  // 0 for the world
+    V at;          // in the axes of the body
+  };
+  int id = 0, joint = 0;  // joint: the constraint that keeps two ends within its length, 0 for none
+  End a, b;
+  double length = 1, radius = .02, weight = 1;  // m, m, kg/m
+  uint32_t color = 0;
+  std::vector<V> p, v;
+  Json told() const;
+};
+Rope make_rope(const Bodies& bodies, const std::vector<Rope>& others, const Json& args);
+// Moves ropes on by dt while the bodies go from `was` to `now`; false when all lie still.
+bool swing(const Context& ctx, const WaterSurface& top, const Air& air, const Bodies& was, const Bodies& now, std::vector<Rope>& ropes, double dt);
+void presentRopes(const std::vector<Rope>& ropes, Scene& scene);
+Json save_ropes(const std::vector<Rope>& ropes);
+std::vector<Rope> load_ropes(const Json& all);
 #ifdef TESSERA_WITH_JOLT
 struct Dynamics;
 bool advance(std::shared_ptr<Dynamics>& world, Context& ctx, const WaterSurface& top, Bodies& bodies, double dt, Meetings& meetings, Splashes& splashes);
 void impulse(std::shared_ptr<Dynamics>& world, const Context& ctx, const Bodies& bodies, Body& b, V force, V arm);
-Json constrain(Context& ctx, const Bodies& bodies, const Json& args);
-void detach(Context& ctx, int id, bool byBody);
 #endif
 Meetings::Blow resolve(Body& a, Body& b, V n, V point, double depth);
 void collide(Body& a, Body& b, Meetings& meetings);

@@ -24,8 +24,8 @@ Licence: Apache License 2.0.
 | `flight` | Aircraft: take-off run, climb by spare thrust, banked turns, crabbing in wind, path following clear of terrain | `libtessera_flight` |
 | `effects` | Light, fire and smoke to look at: bursts with flash, fireball, smoke and sparks; models that run along a given line with a jet and a trail | `libtessera_effects` |
 | `fauna` | Animals: deer, sheep, foxes, horses, flocks of birds, shoals of fish and sea fish; further species are data. They are placed by habitat, roam in groups, drink, graze, rest and flee; sea fish drift with the current. Gaits follow the speed. Six horse breeds can be ridden along a route, on hooves that stay where they are set down. `look` changes how a species looks | `libtessera_fauna` |
-| `people` | Residents in households, with work, daily hours and shelter from rain. Bodies are fitted to sex, age, height, weight and other measures, with faces that move and blink. They walk in four gaits and run in three without sliding feet; `pose` puts a person into a pose from plain numbers, with hands that grip. `wear` dresses them in capes, scarves, skirts or sashes in nine fabrics | `libtessera_people` |
-| `physics` | Boxes, spheres, capsules and convex shapes; collision, buoyancy, wind drag, sails, rudders, lasting forces, lamps on bodies, blasts that cover weakens, upright bodies that walk. Contacts, splashes and hits are told as events. Built-in solver, or Jolt | `libtessera_physics` |
+| `people` | Residents in households, with work, daily hours and shelter from rain. Bodies are fitted to sex, age, height, weight and other measures, with faces that move and blink. They walk in four gaits and run in three without sliding feet; `pose` puts a person into a pose from plain numbers, with hands that grip. `wear` dresses them in capes, scarves, skirts or sashes in nine fabrics; the body itself can have a knitted cap with hanging ears, a rucksack, wide striped sleeves and boots | `libtessera_people` |
+| `physics` | Boxes, spheres, capsules and convex shapes; collision, buoyancy, wind drag, sails, rudders, lasting forces, lamps on bodies, blasts that cover weakens, upright bodies that walk, bodies pinned in place, joints, and ropes that hang, trail in the wind and hold what is tied to them. Contacts, splashes and hits are told as events. Built-in solver, or Jolt | `libtessera_physics` |
 | `render` | Shared renderer: draws the render packets of every engine into an image, with cascaded sun shadows, volumetric clouds, stars, lamps, wet ground, valley mist, smoke and fire, and the view under water; CPU software rasteriser, Metal or Vulkan | `libtessera_render` |
 
 `terrain`, `hydro`, `settlement`, `flora`, `weather`, `fauna` and `people` are the core engines of a world. Every world stands on a planet: `world` loads `planet` automatically. The planet only supplies parameters and boundaries and produces no mesh, so all computation stays inside the map. All engines share one game clock (host op `clock`). Host op `record` reads any record directly, for example `fauna.animals`, `people.agents` or `weather.state`.
@@ -74,7 +74,19 @@ w.tick(1 / 60)
 w.call("physics.unconstrain", id=pin["id"])
 ```
 
-Constraint types are `fixed`, `point` (ball joint), `hinge` and `distance`. Pass `b` to connect another body; omit it or pass 0 to connect to the world. Anchors and axes are in world coordinates. A distance constraint takes the other end in `anchor_b`, which is required when connecting to the world. By default Jolt sweeps translation along a straight line, and subdivides the time step for rotating boxes by the speed of their corners, so long thin bodies spinning fast about a fixed axis do not miss contacts. Turn this off per body with `ccd:false`. The built-in backend has discrete collision only and no constraints.
+Constraint types are `fixed`, `point` (ball joint), `hinge`, `distance` and `rope` (no farther apart than `length`); both backends have them. Pass `b` to connect another body; omit it or pass 0 to connect to the world. Anchors and axes are in world coordinates. A distance constraint takes the other end in `anchor_b`, which is required when connecting to the world. By default Jolt sweeps translation along a straight line, and subdivides the time step for rotating boxes by the speed of their corners, so long thin bodies spinning fast about a fixed axis do not miss contacts. Turn this off per body with `ccd:false`. The built-in backend has discrete collision only.
+
+A body added with `pinned=True` stays where it is and bears others. `physics.rope` hangs a rope from a body, from a place or between two of them:
+
+```python
+shelf = w.call("physics.add", position=[12, 9, 12], size=[3, .3, 1], pinned=True)
+lamp  = w.call("physics.add", position=[12, 6, 12], size=[.4, .3, .4], material="metal")
+w.call("physics.rope", a=lamp["id"], anchor=[12, 6.15, 12], b=shelf["id"], anchor_b=[12, 8.85, 12], length=3)
+w.call("physics.rope", anchor=[4, 8, 12], anchor_b=[10, 8, 12], length=7)   # a slack cable
+w.call("physics.rope", a=lamp["id"], anchor=[12, 5.85, 12], length=1.5)     # a loose end
+```
+
+The points of all ropes are in the table `physics.strands` (id, x, y, z, radius), renewed every step; `present` gives them a skin in the mesh `physics.ropes`.
 
 With both Jolt and Manifold enabled, `engine.branches.physics.building_collision` in `describe` reads `mesh`. Bodies of a suitable size can pass through door and window openings and collide with walls and floors indoors. Doors and glass are for display only, and no building export is needed first. Other configurations read `box`, and buildings are solid bodies, one for each wing and one for its pitched roof.
 
@@ -219,8 +231,8 @@ There is one water surface, used alike for drawing, buoyancy and queries.
 | `navigation` | Dense crowds queue in narrow places |
 | `flight` | No sideslip, spin or landing, and aircraft do not avoid each other |
 | `effects` | For the eye only: no thrust, damage or guidance. Smoke does not drift with the wind |
-| `people`, `fauna` | Poses are not checked for balance; feet do not tilt with a slope; the ball of the foot sinks up to 2.5 cm in a run. Folds of cloth can pass through each other, most in seated skirts. Bodies that hit people are stopped as by a wall; there is no injury |
-| `physics` | Nothing breaks. The built-in solver has discrete collision and no constraints |
+| `people`, `fauna` | Poses are not checked for balance; feet do not tilt with a slope; the ball of the foot sinks up to 2.5 cm in a run. Folds of cloth can pass through each other, most in seated skirts. Loose clothes do not meet a cap or a rucksack, so a scarf or cape goes through them. Bodies that hit people are stopped as by a wall; there is no injury |
+| `physics` | Nothing breaks. The built-in solver has discrete collision. A rope holds two ends by the straight line between them, also where it runs over an edge; bodies do not feel its weight, and ropes do not meet each other |
 | `render` | Water does not refract, and hills and houses are a single dark tone in reflections. Mist ends at the map border |
 
 ## Editors and platforms
