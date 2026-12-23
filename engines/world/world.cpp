@@ -20,7 +20,7 @@ namespace tessera {
 namespace {
 
 // Dependency order: producers before consumers.
-const char* kOrder[] = {"planet", "terrain", "weather", "hydro", "sand", "stone", "flora", "settlement", "fire", "navigation", "fauna", "people", "physics", "flight", "render"};
+const char* kOrder[] = {"planet", "terrain", "weather", "hydro", "sand", "stone", "flora", "settlement", "fire", "navigation", "fauna", "people", "physics", "flight", "effects", "render"};
 
 class World : public Engine {
  public:
@@ -43,11 +43,11 @@ class World : public Engine {
     o["engines"] = op_spec("Loaded and available engines.", Json());
     o["state"] = op_spec("Channels, records, loaded engines and stale downstream engines whose upstream inputs changed.", Json());
     o["refresh"] = op_spec("Recompute stale downstream engines in dependency order (terrain drainage, hydro, settlement bridges, weather, navigation, fauna, people).", Json::parse(R"({"engines":"optional list of engine ids to restrict refresh"})"));
-    o["raycast"] = op_spec("The nearest thing on a ray: ground, water as it is drawn, buildings, stones, bodies, people or animals.", Json::parse(R"J({
+    o["raycast"] = op_spec("The nearest thing on a ray: ground, water as it is drawn, buildings, stones, bodies, people, animals or aircraft.", Json::parse(R"J({
       "origin":"[x,y,z]","direction":"[x,y,z], any length","rays":"or many at once: [[x,y,z, direction x,y,z],...], at most 100000",
-      "max_distance":"metres, default 10000","of":"kinds to look for: [ground, water, building, stone, body, person, animal], default all","ignore":"ids of bodies to pass through"})J"));
+      "max_distance":"metres, default 10000","of":"kinds to look for: [ground, water, building, stone, body, person, animal, aircraft], default all","ignore":"ids of bodies to pass through"})J"));
     o["sample"] = op_spec("Ground, water, stream, wind and building at points; `holds` in the reply names the columns.", Json::parse(R"J({"points":"[[x,z],...], at most 100000"})J"));
-    o["events"] = op_spec("What happened since this was last asked, in order of time, each told once: {time, seconds of simulation; kind; at, [x,y,z]; strength; ...}. Kinds: contact (a body meets something; strength N s), struck (a person or an animal is hit; N s), splash (a body meets the water; N s), lightning, breaker (a crest goes over; m3/s), fire (one starts; kW), door (a person goes in or out). `lost` counts those dropped, oldest first, when nobody asked for long. Not part of a saved world.", Json::object());
+    o["events"] = op_spec("What happened since this was last asked, in order of time, each told once: {time, seconds of simulation; kind; at, [x,y,z]; strength; ...}. Kinds: contact (a body meets something; strength N s), struck (a person, an animal or an aircraft is hit; N s), splash (a body meets the water; N s), lightning, breaker (a crest goes over; m3/s), fire (one starts; kW), door (a person goes in or out). `lost` counts those dropped, oldest first, when nobody asked for long. Not part of a saved world.", Json::object());
     d["routing"] = "Call branch operations as '<engine>.<op>', e.g. 'terrain.brush'.";
     Json& br = d["branches"];
     for (const auto& id : engine_ids()) {

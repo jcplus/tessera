@@ -5,7 +5,7 @@ namespace tessera::physics {
 namespace {
 
 constexpr double kParted = .1;  // seconds apart after which a pair has parted
-const char* const kWith[] = {"body", "ground", "building", "stone", "water", "person", "animal"};
+const char* const kWith[] = {"body", "ground", "building", "stone", "water", "person", "animal", "aircraft"};
 
 double level_at(const Context& ctx, const WaterSurface& top, double x, double z) {
   const auto here = top.past(x, z);
@@ -107,7 +107,7 @@ Bodies bystanders(const Context& ctx, const Bodies& bodies, double dt) {
       out.push_back(std::move(b));
     }
   };
-  add(persons(ctx), With::Person), add(animals(ctx), With::Animal);
+  add(persons(ctx), With::Person), add(animals(ctx), With::Animal), add(aircraft(ctx), With::Aircraft);
   return out;
 }
 

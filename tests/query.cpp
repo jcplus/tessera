@@ -35,6 +35,7 @@ int main() {
   }
   for (int i = 0; i < 260; ++i) host.tick(.05);
   call("hydro.surface", "{}");
+  call("flight.add", R"({"x":60,"z":40,"y":18,"yaw":70})");
 
   Query q;
   q.bring(ctx, 1);
@@ -50,7 +51,7 @@ int main() {
     const double yaw = rng() * 2 * M_PI, up = i % 3 ? (rng() - .5) * .5 : -.2 - rng();
     const V3 way{std::cos(yaw), up, std::sin(yaw)};
     const double far = i % 5 ? 1e4 : 5 + rng() * 40;
-    const unsigned of = i % 4 ? 127u : 1u << (i / 4 % 7);
+    const unsigned of = i % 4 ? (1u << Query::kKinds) - 1 : 1u << (i / 4 % Query::kKinds);
     const auto start = std::chrono::steady_clock::now();
     const Query::Hit hit = q.ray(from, way, far, of, {});
     spent += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();

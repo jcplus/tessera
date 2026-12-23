@@ -68,6 +68,7 @@ struct Craft {
   enum State { Rolling, Leaving, Flying, Down };
   int id = 0;
   Design design;
+  Json outline;                     // points of the hull about it, metres in its own axes
   Airframe frame;
   Order order;
   State state = Flying;
@@ -86,6 +87,7 @@ struct Craft {
 
   std::shared_ptr<const craft::Model> model() const;  // with its wheels out or in
 };
+Json outline_of(const Design& d);
 const char* name_of(Craft::State s);
 
 // Sets it on the ground, or with its wings carrying it at the speed ordered.

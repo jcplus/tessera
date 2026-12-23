@@ -199,6 +199,27 @@ bool touches(const Craft& c, const craft::Model& model, const Air& air) {
   return false;
 }
 
+// Its furthest points to all sides, wheels in.
+Json outline_of(const Design& d) {
+  Design bare = d;
+  bare.values["gear"] = 0;
+  const auto model = craft::cached(bare);
+  const auto& p = model->mesh.positions;
+  std::vector<size_t> far;
+  for (int i = 0; i < 27; ++i) {
+    if (i == 13) continue;
+    const V3 way{i % 3 - 1., i / 3 % 3 - 1., i / 9 - 1.};
+    size_t best = 0;
+    double most = -1e9;
+    for (size_t k = 0; k + 2 < p.size(); k += 3)
+      if (const double at = dot(way, {p[k], p[k + 1], p[k + 2]}); at > most) most = at, best = k;
+    if (std::find(far.begin(), far.end(), best) == far.end()) far.push_back(best);
+  }
+  Json out = Json::array();
+  for (size_t k : far) out.push(Json::list<double>({p[k], p[k + 1], p[k + 2]}));
+  return out;
+}
+
 const char* name_of(Craft::State s) {
   const char* const names[] = {"rolling", "leaving", "flying", "down"};
   return names[s];

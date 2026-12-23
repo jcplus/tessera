@@ -433,4 +433,25 @@ std::vector<Living> animals(const Context& ctx) {
   return out;
 }
 
+std::vector<Living> aircraft(const Context& ctx) {
+  std::vector<Living> out;
+  if (auto it = ctx.records.find("flight.aircraft"); it != ctx.records.end()) {
+    auto vec = [](const Json& j) { return V3{j[0].number(), j[1].number(), j[2].number()}; };
+    for (const Json& e : it->second.items()) {
+      std::vector<V3> pts;
+      for (const Json& p : e.get("outline").items()) pts.push_back(vec(p));
+      Living a;
+      a.id = e.integer("id", 0);
+      a.solid.shape = Solid::Shape::Convex;
+      V3 middle;
+      if (build_hull(pts, a.solid.hull, a.solid.faces, middle, a.solid.half) <= 0) continue;
+      a.solid.q = turned(e.num("yaw", 0), e.num("pitch", 0), e.num("roll", 0));
+      a.solid.p = vec(e.get("position")) + a.solid.q.rotate(middle);
+      a.velocity = vec(e.get("velocity"));
+      out.push_back(std::move(a));
+    }
+  }
+  return out;
+}
+
 }  // namespace tessera

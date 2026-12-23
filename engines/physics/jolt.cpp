@@ -211,7 +211,7 @@ struct Dynamics {
   TempAllocatorMalloc temp;
   PhysicsSystem system;
   std::map<int,BodyID> ids;
-  std::map<uint64_t,BodyID> living;  // people and animals near a body
+  std::map<uint64_t,BodyID> living;  // people, animals and aircraft near a body
   Listener listener;
   std::vector<float> terrain, face;
   std::string sites, stones;
@@ -316,7 +316,7 @@ struct Dynamics {
     b.quiet    = api.IsActive(id) ? 0 : .5;
   }
 
-  // Brings the people and animals near the bodies to where they are now.
+  // Brings the people, animals and aircraft near the bodies to where they are now.
   void gather(const Context& ctx, const Bodies& bodies, double dt) {
     auto& api = system.GetBodyInterface();
     std::map<uint64_t,BodyID> next;

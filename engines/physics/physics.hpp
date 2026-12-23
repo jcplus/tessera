@@ -30,7 +30,7 @@ constexpr Material materials[] = {
 using Shape = Solid::Shape;
 
 // What a body can meet.
-enum class With { Body, Ground, Building, Stone, Water, Person, Animal };
+enum class With { Body, Ground, Building, Stone, Water, Person, Animal, Aircraft };
 
 // Cloth on a mast, set to the wind by itself unless told how; a blade under the
 // stern; a force that lasts until it is changed. Places are in the axes of the body.

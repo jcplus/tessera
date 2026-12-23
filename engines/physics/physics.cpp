@@ -352,7 +352,7 @@ class Physics : public Engine {
     d["name"]     = name();
     d["version"]  = kVersion;
     d["summary"]  = "Rigid bodies with friction, terrain and building contacts, buoyancy, currents and wind. Sails and rudders drive and steer them, and forces may last. Hulls ride the waves and press the water aside, what falls in makes waves, and every contact is told when it begins. People and animals stop bodies and are not moved by them.";
-    d["reads"]    = Json::list<std::string>({"planet.state","terrain.height","hydro.depth","hydro.surface","hydro.current","weather.wind","weather.state","settlement.sites","stone.instances","stone.face","people.agents","fauna.animals","hydro.washes",key,joints,hulls});
+    d["reads"]    = Json::list<std::string>({"planet.state","terrain.height","hydro.depth","hydro.surface","hydro.current","weather.wind","weather.state","settlement.sites","stone.instances","stone.face","people.agents","fauna.animals","flight.aircraft","hydro.washes",key,joints,hulls});
     declare(d, R"J({
       "physics.bodies":{"kind":"list","for":"engines","holds":{"id":"number","shape":"box | sphere | capsule | convex","material":"id","ccd":"true | false",
         "mass":"kg","size?":"box: [x,y,z] m","radius?":"sphere and capsule, m","height?":"capsule: between the middles of its ends, m",
@@ -366,7 +366,7 @@ class Physics : public Engine {
         "when":"each tick, add, remove and impulse"},
       "physics.hull":{"kind":"channel","for":"engines","holds":["how deep hulls press the surface down, m","height of the water they float on, m"],
         "when":"each tick; only while a body floats that covers more than 4 m2; presses with its whole weight from 8 m2"},
-      "physics.contacts":{"kind":"list","for":"engines","holds":{"body":"id in physics.bodies","with":"body | ground | building | stone | water | person | animal",
+      "physics.contacts":{"kind":"list","for":"engines","holds":{"body":"id in physics.bodies","with":"body | ground | building | stone | water | person | animal | aircraft",
         "id":"of the other: in physics.bodies, or its place in settlement.sites, stone.instances, people.agents or fauna.animals; -1 for ground, water and bare rock",
         "point":"[x,y,z] m","normal":"[x,y,z], towards the body","impulse":"of the blow along the normal, N s","speed":"at which they closed, m/s","after":"seconds into the tick"},
         "when":"each tick, those that began in it, by number of the body; absent when there are none"},

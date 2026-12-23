@@ -5156,6 +5156,88 @@ def aircraft_are_drawn_as_they_fly():
 
 
 @test
+def aircraft_are_met_by_rays_and_bodies():
+    with flat_world(65, lambda x, z: 0) as w:
+        w.call("weather.set", wind_speed=0)
+        w.call("flight.add", x=32, z=32, yaw=90)
+        y = record(w, "flight.aircraft")[0]["position"][1]
+        ray = lambda **kw: w.call("world.raycast", **kw)
+        down = ray(origin=[32, 30, 32], direction=[0, -1, 0])
+        assert (down["kind"], down["id"]) == ("aircraft", 1) and y < down["point"][1] < y + 3, down
+        assert ray(origin=[32, 30, 32], direction=[0, -1, 0], of=["ground"])["kind"] == "ground"
+        nose = ray(origin=[60, y - .2, 32], direction=[-1, 0, 0], of=["aircraft"])  # it looks along +x
+        assert nose["hit"] and 39 < nose["point"][0] < 44, nose
+        side = ray(origin=[31, y, 60], direction=[0, 0, -1], of=["aircraft"])
+        assert side["hit"] and side["point"][2] < 32 + 6.5, side
+        # A crate let fall on one that stands still comes to rest on it, and it is told once.
+        before = record(w, "flight.aircraft")[0]
+        w.call("flight.reset")
+        w.call("flight.add", x=32, z=32, yaw=90, airframe=dict(thrust=0, burner=0))
+        crate = w.call("physics.add", position=[32, 8, 32], size=[1, 1, 1])["id"]
+        w.call("events")
+        seen = []
+        for _ in range(80):
+            w.tick(.025)
+            if "physics.contacts" in w.call("world.state")["records"]:
+                seen += [c for c in record(w, "physics.contacts") if c["with"] == "aircraft"]
+        assert seen and seen[0]["body"] == crate and seen[0]["id"] == 1 and seen[0]["speed"] > 5, seen
+        assert next(b for b in record(w, "physics.bodies") if b["id"] == crate)["position"][1] > y, "it lies on top"
+        assert [e for e in w.call("events")["events"] if e["kind"] == "struck" and e["with"] == "aircraft"]
+        assert before["outline"] == record(w, "flight.aircraft")[0]["outline"]
+
+
+@test
+def bursts_and_shots_are_shown():
+    """Fire turns to smoke and is gone; a shot keeps to its line, meets its hour and ends in a burst."""
+    with flat_world(97, lambda x, z: 2) as w:
+        w.call("weather.set", hour=22, wind_speed=0, cloud=0, rain=0)
+        view = dict(width=96, height=64, target=[48, 6, 48], distance=40, yaw=20, pitch=10, encode="base64")
+
+        def seen():
+            return png_ok(base64.b64decode(w.call("render.image", **view)["png_base64"]), pixels=True)
+        bare = seen()
+        light = lambda px: sum(px) / len(px)
+        told = w.call("effects.burst", x=48, z=48, size=6)
+        glow, puffs = [], []
+        for seconds in (.1, .4, 2.5):
+            w.tick(seconds - (glow and (.1, .4)[len(glow) - 1] or 0))
+            glow.append(light(seen()))
+            puffs.append(w.view("effects.puffs")[0][:6])
+        assert glow[0] > light(bare) + 4 and glow[1] > glow[2] + 4, (light(bare), glow)
+        assert puffs[0][5] > puffs[1][5] > puffs[2][5] and puffs[2][4] > .5 and puffs[2][1] > puffs[0][1] + 1, puffs
+        w.tick(told["seconds"])
+        assert not w.call("record", name="effects.active")["value"] and w.view("effects.puffs") is None
+        assert abs(light(seen()) - light(bare)) < .5, "the night is as it was"
+        path = [[5, 20, 10], [40, 30, 40], [90, 12, 80]]
+        shot = w.call("effects.shot", path=path, speed=60, burst=5)
+        near, last = [1e9] * 3, path[0]
+        while True:
+            w.tick(.025)
+            e = record(w, "effects.active")[0]
+            if e["arrived"]:
+                break
+            assert math.dist(e["position"], last) < 60 * .025 * 1.02, "it goes no faster than told"
+            last = e["position"]
+            near = [min(n, math.dist(last, p)) for n, p in zip(near, path)]
+        assert max(near) < 1.6 and abs(e["age"] - shot["arrives"]) < .03, (near, e, shot)
+        assert "effects.missile" not in {m["name"] for m in w.call("present", engines=["effects"])["meshes"]}
+        saved = w.call("save")
+        w.tick(.3)
+        want = list(w.view("effects.puffs")[0][:60])
+        w.call("load", data=saved)
+        w.tick(.3)
+        assert max(abs(a - b) for a, b in zip(want, w.view("effects.puffs")[0][:60])) < 1e-3
+        for op, bad in (("burst", dict(size=0)), ("burst", dict(smoke=9)), ("shot", dict(path=[[1, 2, 3]])), ("shot", dict(path=[[1, 2, 3], [1, 2, 3]])), ("shot", dict(path=path, speed=0)),
+                        ("shot", dict(path=path, craft="arrow")), ("remove", dict(id=99)), ("push", {})):
+            try:
+                w.call("effects." + op, **bad)
+                raise AssertionError("taken: %s %s" % (op, bad))
+            except TesseraError:
+                pass
+        assert len(record(w, "effects.active")) == 1
+
+
+@test
 def outputs_are_what_is_declared():
     seen, found = set(), []
 
@@ -5214,6 +5296,7 @@ def outputs_are_what_is_declared():
         w.call("weather.set", rain=0)  # dry enough for hooves to raise dust
         w.call("fauna.ride", path=[[10, 10], [110, 10]])
         w.call("flight.add", x=60, z=60, y=200)
+        w.call("effects.burst", x=60, z=20)
         w.call("simulate", seconds=.5, dt=.05)
         w.call("render.image", width=48, height=32, exposure="auto")
         look(w)

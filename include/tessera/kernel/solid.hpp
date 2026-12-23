@@ -96,5 +96,7 @@ struct Living {
 };
 std::vector<Living> persons(const Context& ctx);
 std::vector<Living> animals(const Context& ctx);
+// Aircraft as convex hulls about the whole craft, wheels left out; id as in flight.aircraft.
+std::vector<Living> aircraft(const Context& ctx);
 
 }  // namespace tessera

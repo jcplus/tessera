@@ -26,7 +26,7 @@ const Json* record(const Context& ctx, const char* name) {
 
 }  // namespace
 
-const char* const Query::kNames[kKinds] = {"ground", "water", "building", "stone", "body", "person", "animal"};
+const char* const Query::kNames[kKinds] = {"ground", "water", "building", "stone", "body", "person", "animal", "aircraft"};
 
 void Query::bring(const Context& ctx, uint64_t version) {
   if (version == version_) return;
@@ -46,6 +46,7 @@ void Query::bring(const Context& ctx, uint64_t version) {
     for (const Json& b : all->items()) things_.push_back({solid_of(b), kBody, b.integer("id", 0)});
   for (Living& a : persons(ctx)) things_.push_back({std::move(a.solid), kPerson, a.id});
   for (Living& a : animals(ctx)) things_.push_back({std::move(a.solid), kAnimal, a.id});
+  for (Living& a : aircraft(ctx)) things_.push_back({std::move(a.solid), kAircraft, a.id});
   std::vector<Bounds> bounds;
   for (const Thing& t : things_) bounds.push_back({t.solid.least(), t.solid.most()});
   tree_.build(bounds);

@@ -10,7 +10,7 @@ namespace tessera {
 
 class Query {
  public:
-  enum Kind { kGround, kWater, kBuilding, kStone, kBody, kPerson, kAnimal, kKinds };
+  enum Kind { kGround, kWater, kBuilding, kStone, kBody, kPerson, kAnimal, kAircraft, kKinds };
   static const char* const kNames[kKinds];
 
   struct Hit {

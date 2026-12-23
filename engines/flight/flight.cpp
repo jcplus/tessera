@@ -64,9 +64,10 @@ class Flight : public Engine {
     d["summary"] = "Aircraft: take-off from a run, climb by the thrust to spare, turns by banking, a course held in wind and gusts, a pilot that follows points and keeps clear of the land.";
     d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "hydro.depth", "settlement.sites", "weather.state", "weather.wind", "planet.state"});
     declare(d, R"J({
-      "flight.aircraft":{"kind":"list","for":"host","holds":{"id":"from flight.add","craft":"archetype","state":"rolling (on the runway) | leaving (climbing out, straight on) | flying | down (it hit something)",
+      "flight.aircraft":{"kind":"list","for":"engines","holds":{"id":"from flight.add","craft":"archetype","state":"rolling (on the runway) | leaving (climbing out, straight on) | flying | down (it hit something)",
         "position":"[x,y,z] m","velocity":"over the ground, [x,y,z] m/s","yaw":"of the nose, radians","pitch":"nose up, radians","roll":"right side down, radians","airspeed":"m/s","load":"lift over weight",
-        "incidence":"of the wings to the air, radians","throttle":"of the thrust without the afterburner; above 1 that is lit","gear":"1 wheels and flaps out .. 0 in","leg":"index of the point of the path it makes for","holding":"it circles about the last point"},
+        "incidence":"of the wings to the air, radians","throttle":"of the thrust without the afterburner; above 1 that is lit","gear":"1 wheels and flaps out .. 0 in","leg":"index of the point of the path it makes for","holding":"it circles about the last point",
+        "outline":"[[x,y,z],...] m in its own axes, points of the convex hull about it without the wheels"},
         "when":"each tick and after every op"}})J");
     d["presents"] = true;
     Json& o = d["ops"];
@@ -154,7 +155,7 @@ class Flight : public Engine {
     crafts_.clear();
     for (const Json& o : s.get("aircraft").items()) {
       Craft c;
-      c.id = o.integer("id", 0), c.design = craft::read(o.get("design")), c.frame = airframe_of(c.design, o.get("airframe"));
+      c.id = o.integer("id", 0), c.design = craft::read(o.get("design")), c.frame = airframe_of(c.design, o.get("airframe")), c.outline = outline_of(c.design);
       c.state = Craft::State(std::clamp(o.integer("state", 2), 0, 3)), c.p = vec(o.get("p")), c.v = vec(o.get("v")), c.from = vec(o.get("from"));
       for (const Json& p : o.get("path").items()) c.order.path.push_back(vec(p));
       c.order.loop = o.flag("loop", false), c.holding = o.flag("holding", false);
@@ -184,7 +185,7 @@ class Flight : public Engine {
     if (crafts_.size() >= kMost) throw Error("at most " + std::to_string(kMost) + " aircraft");
     Craft c;
     c.design = a.has("craft") ? craft::read(a.get("craft")) : craft::preset("fighter");
-    c.frame = airframe_of(c.design, a.get("airframe"));
+    c.frame = airframe_of(c.design, a.get("airframe")), c.outline = outline_of(c.design);
     const double mid = (ctx.n - 1) / 2.;
     c.p = {within(a, "x", mid, -1e6, 1e6), 0, within(a, "z", mid, -1e6, 1e6)};
     c.yaw = wrapped_degrees(within(a, "yaw", 0, -360, 360));
@@ -218,7 +219,7 @@ class Flight : public Engine {
       o["id"] = c.id, o["craft"] = c.design.type, o["state"] = name_of(c.state);
       o["position"] = list(c.p), o["velocity"] = list(c.v), o["yaw"] = c.yaw, o["pitch"] = c.pitch, o["roll"] = c.roll;
       o["airspeed"] = c.airspeed, o["load"] = c.load, o["incidence"] = c.incidence, o["throttle"] = c.throttle, o["gear"] = c.gear;
-      o["leg"] = c.leg, o["holding"] = c.holding;
+      o["leg"] = c.leg, o["holding"] = c.holding, o["outline"] = c.outline;
       all.push(std::move(o));
     }
   }

@@ -33,7 +33,7 @@ void Events::gather(const Context& ctx, double at, double dt) {
     more["body"] = c.get("body");
     if (with != "water") more["with"] = with, more["id"] = c.get("id");
     more["normal"] = c.get("normal"), more["speed"] = c.get("speed");
-    add(at + c.num("after", 0), with == "water" ? "splash" : with == "person" || with == "animal" ? "struck" : "contact", point(c.get("point")), c.num("impulse", 0), std::move(more));
+    add(at + c.num("after", 0), with == "water" ? "splash" : with == "person" || with == "animal" || with == "aircraft" ? "struck" : "contact", point(c.get("point")), c.num("impulse", 0), std::move(more));
   }
   look(ctx, at + dt, dt, true);
   std::stable_sort(all_.begin() + long(before), all_.end(), [](const Event& a, const Event& b) { return a.time < b.time; });
