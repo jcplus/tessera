@@ -43,6 +43,10 @@ class Figurine {
  public:
   explicit Figurine(const Design& d);
   std::vector<V3> posed(const Pose& pose, const Stance& at) const;
+  Pose upright() const;  // as it was made
+  // Where places about the body in one pose come to as it takes up another,
+  // if they go with the skin near them. Arms are left out.
+  std::vector<V3> along(const std::vector<V3>& places, const Pose& was, const Pose& now) const;
   const std::vector<V3>& rest() const { return rest_; }
   const std::vector<uint32_t>& tris() const { return tris_; }
   const std::vector<uint8_t>& limb() const { return limb_; }  // 1 for a triangle on an arm
@@ -74,7 +78,7 @@ class Outfit {
   // along the first side, out of the face and across.
   struct Tie { int tri; double w[3]; V3 off; };
   Tie tie(V3 at) const;
-  V3 skin(V3 from, V3 dir, double reach) const;  // where a line from inside the body leaves it
+  V3 skin(V3 from, V3 dir, double reach, bool arms = true) const;  // where a line from inside the body leaves it
   V3 held(const Tie& t, const std::vector<V3>& skin) const;
   std::vector<V3> edges(const std::vector<V3>& skin) const;  // where the held points are on it
   void hang(const Garment& g);
@@ -84,13 +88,18 @@ class Outfit {
   std::vector<Garment> worn_;
   double size_;
   std::vector<V3> joints_;
+  int limbs_[6];  // neck, pelvis, thighs, shins
   Cloth cloth_;
   Shell shell_;
   std::vector<Tie> ties_;
   struct Edge { int first, count; bool closed; double length; };  // ties that make up one held edge, and how long it was cut
   std::vector<Edge> edges_;
   bool dressed_ = false, still_ = false;
+  std::vector<V3> seat(const Pose& pose, const std::vector<V3>& skin, const Stance& at) const;
+  double leap(const Pose& was, const Pose& now) const;  // how far trunk and knees are moved, m
+  void follow(const Pose& was, const Pose& now, const Stance& at);  // the clothes go along with the limbs
   Stance stood_;
+  Pose posed_;
 };
 
 // Fabric on a pole: a flag held by its side, or a banner that hangs from an arm.

@@ -20,7 +20,7 @@ struct Cut {
 constexpr Cut kCuts[] = {
     {"cape", 1.05, 1.25, "from the collar down the back"},
     {"scarf", 1.6, .16, "once round the neck, both ends loose"},
-    {"skirt", .6, 1.7, "round the waist"},
+    {"skirt", .6, 1.2, "round the waist"},
     {"sash", .55, .11, "two loose ends at the waist"},
 };
 const Cut& cut_of(const std::string& kind) {
@@ -236,6 +236,44 @@ std::vector<V3> Figurine::posed(const Pose& pose, const Stance& at) const {
   return out;
 }
 
+Pose Figurine::upright() const { return pose_of(*mesh_->skin, -1, 0); }
+
+std::vector<V3> Figurine::along(const std::vector<V3>& places, const Pose& was, const Pose& now) const {
+  const Skin& s = *mesh_->skin;
+  const std::vector<V3> skin = posed(was, Stance{});
+  std::vector<uint8_t> arm(skin.size(), 0);
+  for (size_t t = 0; t < limb_.size(); ++t)
+    if (limb_[t])
+      for (size_t k = 0; k < 3; ++k) arm[tris_[t * 3 + k]] = 1;
+  const auto axis = [](const float* m, int k) { return V3{m[k * 4], m[k * 4 + 1], m[k * 4 + 2]}; };
+  std::vector<V3> out;
+  std::vector<double> far(skin.size()), share(s.joints.size());
+  for (const V3& p : places) {
+    double least = 1e30;
+    for (size_t i = 0; i < skin.size(); ++i)
+      if (!arm[i]) far[i] = dot(skin[i] - p, skin[i] - p), least = std::min(least, far[i]);
+    // Much of the skin near by has a say, so that a sheet bends and does not tear.
+    const double wide = .003 + .25 * least;
+    std::fill(share.begin(), share.end(), 0.);
+    double sum = 0;
+    for (size_t i = 0; i < skin.size(); ++i) {
+      if (arm[i] || far[i] > least + 5 * wide) continue;
+      const double w = std::exp((least - far[i]) / wide);
+      sum += w;
+      for (size_t k = 0; k < 4; ++k) share[s.joint_ids[size_t(from_[i]) * 4 + k]] += w * s.weights[size_t(from_[i]) * 4 + k];
+    }
+    V3 q{0, 0, 0};
+    for (size_t j = 0; j < share.size(); ++j) {
+      if (share[j] <= 0) continue;
+      const float *a = &was.world[j * 16], *b = &now.world[j * 16];
+      const V3 d = p - axis(a, 3);
+      q = q + (axis(b, 3) + axis(b, 0) * dot(d, axis(a, 0)) + axis(b, 1) * dot(d, axis(a, 1)) + axis(b, 2) * dot(d, axis(a, 2))) * (share[j] / sum);
+    }
+    out.push_back(q);
+  }
+  return out;
+}
+
 Outfit::Outfit(const Design& wearer, std::vector<Garment> worn, const Design* mount) : self_(wearer), worn_(std::move(worn)) {
   if (wearer.type != "biped") throw Error("clothes need a biped body");
   if (mount) mount_ = std::make_unique<Figurine>(*mount);
@@ -243,15 +281,18 @@ Outfit::Outfit(const Design& wearer, std::vector<Garment> worn, const Design* mo
   const Mesh& m = *cached(wearer, 2);
   const std::vector<V3> all = rest_joints(*m.skin);
   for (const char* n : {"neck", "pelvis", "spine"}) joints_.push_back(all[size_t(joint_of(*m.skin, n))]);
+  int k = 0;
+  for (const char* n : {"neck", "pelvis", "thigh_l", "thigh_r", "shin_l", "shin_r"}) limbs_[k++] = joint_of(*m.skin, n);
 }
 
-V3 Outfit::skin(V3 from, V3 dir, double reach) const {
+V3 Outfit::skin(V3 from, V3 dir, double reach, bool arms) const {
   reach *= size_;
   // The farthest crossing within reach, past any folds.
   const std::vector<V3>& p = self_.rest();
   const std::vector<uint32_t>& t = self_.tris();
   double best = 0;
   for (size_t i = 0; i + 2 < t.size(); i += 3) {
+    if (!arms && self_.limb()[i / 3]) continue;
     const V3 a = p[t[i]], e = p[t[i + 1]] - a, f = p[t[i + 2]] - a, h = cross(dir, f);
     const double det = dot(e, h);
     if (std::fabs(det) < 1e-12) continue;
@@ -259,7 +300,7 @@ V3 Outfit::skin(V3 from, V3 dir, double reach) const {
     const double u = dot(s, h) / det, v = dot(dir, q) / det, d = dot(f, q) / det;
     if (u >= 0 && v >= 0 && u + v <= 1 && d > best && d < reach) best = d;
   }
-  return from + dir * (best > 0 ? best : .1 * size_);
+  return from + dir * (best > 0 ? best : arms ? .1 * size_ : 0);
 }
 
 Outfit::Tie Outfit::tie(V3 at) const {
@@ -329,7 +370,7 @@ void Outfit::hang(const Garment& g) {
     std::vector<V3> line;
     for (int k = 0; k <= 60; ++k) {
       const V3 dir = unit({0, .8, -.6}), in = neck + V3{(k / 60. - .5) * .3, -.07, 0} * size_;
-      line.push_back(skin(in, dir, .2) + dir * .012);
+      line.push_back(skin(in, dir, .2) + dir * kSkin);
     }
     double top;
     const std::vector<V3> collar = evenly(line, cols, false, top);
@@ -345,7 +386,8 @@ void Outfit::hang(const Garment& g) {
     for (int c = 0; c < cols; ++c) hold(first + c, collar[size_t(c)]);
   } else if (g.kind == "scarf") {
     const int cols = 5, rows = std::max(24, int(L / (W / (cols - 1)))) + 1;
-    // Round the neck from the front left by the back to the front left again.
+    // Round the neck from the front left by the back to the front left again,
+    // and outside the collar of a cape.
     std::vector<V3> line, way;
     for (int k = 0; k <= 90; ++k) {
       const double u = k / 90.;
@@ -368,26 +410,79 @@ void Outfit::hang(const Garment& g) {
     for (int r = before; r < before + round; ++r) hold(first + r * cols, cloth_.at()[size_t(first + r * cols)]);
   } else if (g.kind == "skirt") {
     const int rows = 16, cols = 32;
+    // Its band lies on the skin.
+    const auto off = [](int r) { return std::min(kSkin, .003 + .003 * r); };
     std::vector<V3> line;
     for (int k = 0; k < 90; ++k) {
       const V3 dir = out(2 * kPi * k / 90);
-      line.push_back(skin({0, spine.y - .01 * size_, spine.z}, dir, .3) + dir * .012);
+      line.push_back(skin({0, spine.y - .01 * size_, spine.z}, dir, .3) + dir * off(0));
     }
     double top;
     const std::vector<V3> waist = evenly(line, cols, true, top);
-    // The cone it is when closed, about the body; then its edge goes to the waist.
-    const double spread = std::min(.98, (W - top) / (2 * kPi * L)), down = std::sqrt(1 - spread * spread);
-    const int first = cloth_.lay(rows, cols, ring(top, rows, cols), [&](int r, int c) {
-      const double s = L * r / (rows - 1);
-      return V3{0, waist[0].y - s * down, spine.z} + out(2 * kPi * c / cols) * (top / (2 * kPi) + s * spread);
+    // Cut to the body. Each thread hangs from the farthest the body stands out
+    // above it, by its own length, and the cloth widens between two of them as
+    // they part and nowhere else: over the hips, not in front. What it is
+    // wider below is in folds that go in behind: nothing holds it out.
+    const double step = L / (rows - 1);
+    std::vector<V3> hung(size_t(rows * cols));
+    for (int c = 0; c < cols; ++c) {
+      constexpr int parts = 4;
+      const V3 from = waist[size_t(c)], way = unit(V3{from.x, 0, from.z - spine.z});
+      double y = from.y, far = std::hypot(from.x, from.z - spine.z);
+      for (int k = 0; k <= parts * (rows - 1); ++k) {
+        if (k % parts == 0) hung[size_t(k / parts * cols + c)] = V3{0, y, spine.z} + way * far;
+        const V3 at = skin({0, y - step / parts, spine.z}, way, .4, false) + way * off((k + parts) / parts);
+        const double more = std::clamp(std::hypot(at.x, at.z - spine.z) - far, 0., step / parts * .95);
+        far += more, y -= std::sqrt(step * step / (parts * parts) - more * more);
+      }
+    }
+    std::vector<double> about{top}, upright{top};
+    constexpr int kFolds = 8;
+    int hip = 0;
+    for (int r = 1; r < rows; ++r) {
+      double wide = 0;
+      for (int c = 0; c < cols; ++c) wide += len(hung[size_t(r * cols + (c + 1) % cols)] - hung[size_t(r * cols + c)]);
+      if (wide > upright.back() + 1e-3) hip = r;
+      upright.push_back(wide);
+    }
+    const std::vector<V3> plain = hung;
+    for (int r = 1; r < rows; ++r) {
+      const double flare = r > hip ? std::max(0., W - upright[size_t(hip)]) * (r - hip) / (rows - 1 - hip) : 0;
+      about.push_back(std::max(about.back(), upright[size_t(std::min(r, hip))] + flare));
+      const auto fold = [&](double deep) {
+        double sum = 0;
+        for (int c = 0; c < cols; ++c) {
+          const V3 p = plain[size_t(r * cols + c)];
+          const double turn = 2 * kPi * c / cols, behind = std::max(0., std::cos(turn));
+          hung[size_t(r * cols + c)] = p - unit(V3{p.x, 0, p.z - spine.z}) * (deep * behind * (1 + std::cos(kFolds * turn)) / 2);
+        }
+        for (int c = 0; c < cols; ++c) sum += len(hung[size_t(r * cols + (c + 1) % cols)] - hung[size_t(r * cols + c)]);
+        return sum;
+      };
+      double lo = 0, hi = .15;
+      for (int k = 0; k < 20; ++k) (fold((lo + hi) / 2) < about.back() ? lo : hi) = (lo + hi) / 2;
+      fold(lo);
+      for (int c = 0; c < cols; ++c) {
+        V3& q = hung[size_t(r * cols + c)];
+        const V3 above = hung[size_t((r - 1) * cols + c)];
+        const double x = q.x - above.x, z = q.z - above.z;
+        q.y = above.y - std::sqrt(std::max(step * step * .1, step * step - x * x - z * z));
+      }
+    }
+    const int first = cloth_.lay(rows, cols, [&](int r, int c) {
+      return Vec2{len(hung[size_t(r * cols + (c + 1) % cols)] - hung[size_t(r * cols + c)]), step * r};
+    }, [&](int r, int c) {
+      return hung[size_t(r * cols + c)];
     }, f, true, false);
+    for (int r = 0; r < rows; ++r)
+      for (int c = 0; c < cols; ++c) cloth_.near(first + r * cols + c, off(r));
     edge(cols, true, top);
     for (int c = 0; c < cols; ++c) hold(first + c, waist[size_t(c)]);
   } else {
     const int cols = 4, rows = std::max(8, int(L / (W / (cols - 1)))) + 1;
     for (double side : {1., -1.}) {
       const V3 dir = out(side * .8);
-      const V3 at = skin({0, hips.y + .1 * size_, spine.z}, dir, .3) + dir * .015;
+      const V3 at = skin({0, hips.y + .1 * size_, spine.z}, dir, .3) + dir * kSkin;
       const V3 along = unit(V3{std::cos(side * .8), 0, std::sin(side * .8)});
       const int first = cloth_.lay(rows, cols, [&](int r, int c) { return Vec2{W * c / (cols - 1), L * r / (rows - 1)}; }, [&](int r, int c) {
         const double s = L * r / (rows - 1);
@@ -399,6 +494,33 @@ void Outfit::hang(const Garment& g) {
   }
 }
 
+// A body upright on level thighs sits on something, and so does the back of a
+// skirt: a block under the thighs, or one out of the way.
+constexpr V3 kNowhere{0, -1e4, 0};
+constexpr uint32_t kBlock[36] = {0, 3, 2, 0, 1, 3, 4, 7, 5, 4, 6, 7, 0, 5, 1, 0, 4, 5, 2, 7, 6, 2, 3, 7, 0, 6, 4, 0, 2, 6, 1, 7, 3, 1, 5, 7};
+
+std::vector<V3> Outfit::seat(const Pose& pose, const std::vector<V3>& skin, const Stance& at) const {
+  std::vector<V3> out(8, kNowhere);
+  if (mount_) return out;
+  const auto joint = [&](int k) { return V3{pose.world[size_t(limbs_[k]) * 16 + 12], pose.world[size_t(limbs_[k]) * 16 + 13], pose.world[size_t(limbs_[k]) * 16 + 14]}; };
+  if (unit(joint(0) - joint(1)).y < .7) return out;
+  for (int k : {2, 3})
+    if (std::fabs(unit(joint(k + 2) - joint(k)).y) > .35) return out;
+  const V3 hip = (joint(2) + joint(3)) * .5, knee = (joint(4) + joint(5)) * .5, along = unit(V3{knee.x - hip.x, 0, knee.z - hip.z}), side{along.z, 0, -along.x};
+  const double reach = dot(knee - hip, along) - .09 * size_, wide = std::fabs(dot(joint(2) - joint(3), side)) / 2 + .05 * size_;
+  const Stance back{0, 0, 0, -at.yaw};
+  double top = 1e30;
+  for (size_t i = 0; i < self_.rest().size(); ++i) {
+    const V3 p = back.point(skin[i] - V3{at.x, at.y, at.z}), d = p - hip;
+    if (dot(d, along) > 0 && dot(d, along) < reach && std::fabs(dot(d, side)) < wide && d.y > -.16 * size_) top = std::min(top, p.y);
+  }
+  if (top > hip.y) return out;
+  top -= .02;
+  for (int k = 0; k < 8; ++k)
+    out[size_t(k)] = at.point(V3{hip.x, k & 4 ? top : top - .3 * size_, hip.z} + side * (k & 1 ? wide : -wide) + along * (k & 2 ? reach : -.1 * size_));
+  return out;
+}
+
 void Outfit::step(double dt, const Pose& pose, const Stance& at, const Air& air, const Pose* mount_pose, const Stance* mount_at) {
   if (worn_.empty() || dt <= 0) return;
   std::vector<V3> skin = self_.posed(pose, at);
@@ -407,38 +529,115 @@ void Outfit::step(double dt, const Pose& pose, const Stance& at, const Air& air,
     const std::vector<V3> under = mount_->posed(*mount_pose, *mount_at);
     skin.insert(skin.end(), under.begin(), under.end());
   }
+  const size_t rest = skin.size();
+  const std::vector<V3> block = seat(pose, skin, at);
+  skin.insert(skin.end(), block.begin(), block.end());
   if (!dressed_) {
-    // Put on as it was cut, on the body in its rest pose; the body then takes
-    // up its pose and what it sits on comes up from below.
+    // Put on as it was cut, on the body as it was made, which then takes up its
+    // pose. A skirt that would be tossed up by the knees goes along with them at
+    // once. What the body sits on comes up from below.
     cloth_ = Cloth(), ties_.clear(), edges_.clear();
     for (const Garment& g : worn_) hang(g);
     shell_.tris = self_.tris(), shell_.limb = self_.limb();
-    if (skin.size() > own)
+    if (rest > own)
       for (uint32_t v : mount_->tris()) shell_.tris.push_back(v + uint32_t(own));
+    for (uint32_t v : kBlock) shell_.tris.push_back(v + uint32_t(rest));
     shell_.limb.resize(shell_.tris.size() / 3, 0);
+    shell_.seat = int((shell_.tris.size() - std::size(kBlock)) / 3);
     std::vector<V3> start(skin.size());
-    for (size_t i = 0; i < skin.size(); ++i) start[i] = i < own ? at.point(self_.rest()[i]) : skin[i] - V3{0, 1.3, 0};
+    for (size_t i = 0; i < skin.size(); ++i) start[i] = i < own ? at.point(self_.rest()[i]) : i < rest ? skin[i] - V3{0, 1.3, 0} : kNowhere;
     cloth_.place([&](V3 p) { return at.point(p); });
-    constexpr int kPose = 45, kRest = 75;
+    constexpr int kFit = 45, kRise = 30;
+    bool wrapped = false;
+    for (const Garment& g : worn_) wrapped |= g.kind == "skirt";
+    const bool along = wrapped && leap(self_.upright(), pose) > .2 * size_;
+    const int last = kFit + (along ? 60 : 75);
     shell_.now = start;
     std::vector<V3> to(ties_.size()), from;
     for (size_t i = 0; i < to.size(); ++i) from.push_back(cloth_.at()[size_t(cloth_.holds()[i])]);
-    for (int k = 1; k <= kPose + kRest; ++k) {
-      const double u = eased(std::min(1., double(k) / kPose));
+    for (int k = 1; k <= last; ++k) {
       shell_.was = shell_.now;
-      for (size_t i = 0; i < skin.size(); ++i) shell_.now[i] = start[i] + (skin[i] - start[i]) * u;
+      if (k == kFit + 1 && along) {
+        for (size_t i = 0; i < skin.size(); ++i)
+          if (i < own || i >= rest) shell_.now[i] = skin[i];
+        follow(self_.upright(), pose, at);
+      }
+      const double u = along ? eased(clamp(double(k - kFit) / kRise, 0, 1)) : eased(std::min(1., double(k) / kFit));
+      for (size_t i = along ? own : 0; i < rest; ++i) shell_.now[i] = start[i] + (skin[i] - start[i]) * u;
       const double pull = eased(std::min(1., k / 20.));
       const std::vector<V3> there = edges(shell_.now);
       for (size_t i = 0; i < to.size(); ++i) to[i] = from[i] + (there[i] - from[i]) * pull;
       cloth_.step(1 / 60., to, shell_, [](V3) { return V3{0, 0, 0}; });
     }
-    dressed_ = still_ = true, stood_ = at;
+    dressed_ = still_ = true, stood_ = at, posed_ = pose;
     return;
   }
   if (still_) cloth_.go(V3{at.x - stood_.x, at.y - stood_.y, at.z - stood_.z} * (1 / dt)), still_ = false;
   stood_ = at;
+  // A body that is in another pose all at once takes its clothes along.
   shell_.was = std::move(shell_.now), shell_.now = std::move(skin);
+  if (std::fabs(shell_.was[rest].y - shell_.now[rest].y) > 1) std::copy(shell_.now.begin() + long(rest), shell_.now.end(), shell_.was.begin() + long(rest));
+  if (leap(posed_, pose) > std::max(.2 * size_, 15 * dt)) follow(posed_, pose, at);
+  posed_ = pose;
   cloth_.step(dt, edges(shell_.now), shell_, air);
+}
+
+double Outfit::leap(const Pose& was, const Pose& now) const {
+  double far = 0;
+  for (int j : limbs_) {
+    const float *a = &was.world[size_t(j) * 16 + 12], *b = &now.world[size_t(j) * 16 + 12];
+    far = std::max(far, std::hypot(double(b[0] - a[0]), double(b[1] - a[1]), double(b[2] - a[2])));
+  }
+  return far;
+}
+
+void Outfit::follow(const Pose& was, const Pose& now, const Stance& at) {
+  const Stance back{0, 0, 0, -at.yaw};
+  std::vector<V3> p;
+  for (const V3& q : cloth_.at()) p.push_back(back.point(q - V3{at.x, at.y, at.z}));
+  std::vector<V3> q = self_.along(p, was, now);
+  // On the inside of a bend that leaves too little room: what hangs from its
+  // edge is drawn out from there to its own length again.
+  for (const Cloth::Grid& g : cloth_.grids()) {
+    const auto held = [&](int k) { return std::find(cloth_.holds().begin(), cloth_.holds().end(), k) != cloth_.holds().end(); };
+    if (!held(g.first) || held(g.first + g.cols)) continue;
+    for (int c = 0; c < g.cols; ++c) {
+      const auto at = [&](int r) { return size_t(g.first + r * g.cols + c); };
+      std::vector<V3> way;
+      double was_long = 0, is_long = 0;
+      for (int r = 0; r < g.rows; ++r) {
+        way.push_back(q[at(r)]);
+        if (r) was_long += len(p[at(r)] - p[at(r - 1)]), is_long += len(q[at(r)] - q[at(r - 1)]);
+      }
+      const double much = g.closed ? 1 : eased(clamp((1 - is_long / was_long) / .06, 0, 1));
+      if (much <= 0) continue;
+      for (int pass = 0; pass < 6; ++pass) {
+        std::vector<V3> soft = way;
+        for (size_t r = 1; r + 1 < way.size(); ++r) soft[r] = (way[r - 1] + way[r] * 2 + way[r + 1]) * .25;
+        way.swap(soft);
+      }
+      way.push_back(way.back() + unit(way.back() - way[way.size() - 4]) * 10);
+      size_t k = 1;
+      V3 last = way[0];
+      double left = len(way[1] - way[0]);  // of the way before way[k]
+      for (int r = 1; r < g.rows; ++r) {
+        double go = len(p[at(r)] - p[at(r - 1)]);
+        while (go > left && k + 1 < way.size()) go -= left, last = way[k], ++k, left = len(way[k] - last);
+        last = last + unit(way[k] - last) * go, left -= go;
+        q[at(r)] = q[at(r)] + (last - q[at(r)]) * much;
+      }
+    }
+  }
+  p.swap(q);
+  size_t i = 0;
+  cloth_.place([&](V3) { return at.point(p[i++]); });
+  // What it is in now lets go of it without a push.
+  shell_.was = shell_.now;
+  const std::vector<V3> to = edges(shell_.now);
+  for (int k = 0; k < 15; ++k) {
+    cloth_.step(1 / 60., to, shell_, [](V3) { return V3{0, 0, 0}; });
+    cloth_.go({0, 0, 0});
+  }
 }
 
 void Outfit::carry(const Stance& to) {

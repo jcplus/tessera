@@ -14,6 +14,8 @@
 
 namespace tessera::body {
 
+constexpr double kSkin = .012;  // m that cloth is kept off a body
+
 struct Fabric {
   std::string id;
   double mass = .1;       // kg/m2
@@ -31,6 +33,7 @@ struct Shell {
   std::vector<V3> was, now;
   std::vector<uint32_t> tris;  // wound outwards
   std::vector<uint8_t> limb;   // for each triangle 1 on an arm, or none at all
+  int seat = 1 << 30;          // on the triangles from this one on something sits, and presses the cloth there
 };
 
 // The place on a triangle nearest to p, as shares of its corners.
@@ -41,9 +44,11 @@ class Cloth {
   using Flat = std::function<Vec2(int row, int col)>;  // place on the cut piece: x across, z along, metres
   using Place = std::function<V3(int row, int col)>;   // where it is laid at first
   // A sheet of rows by cols points; returns its first point. A closed one goes
-  // round: its last column joins its first, and `flat` is asked for col = cols.
+  // round: its last column joins its first, and the x of `flat` is how far the next
+  // column is from this one there, which need not add up to a flat piece.
   // Without `arms` it takes no notice of the arms of what it lies on.
   int lay(int rows, int cols, const Flat& flat, const Place& place, const Fabric& f, bool closed = false, bool arms = true);
+  void near(int point, double off) { off_[size_t(point)] = off; }  // kept off a body by this and not kSkin
   void hold(int point);  // it goes where step() is told, in the order of these calls
 
   // Moves on by dt seconds. `held` is where the held points are at the end,
@@ -80,6 +85,7 @@ class Cloth {
     int other = -1;      // a point of the cloth, or
     int body = -1;       // a triangle of the shell
     double keep = 0;     // how far off
+    double press = 0;    // N that hold it down there
     V3 n, on, was;       // for the shell: outward, foot at the end and at the start
   };
   // The motion of a sheet as a whole, by one point in four with the rest strung
@@ -110,7 +116,7 @@ class Cloth {
   std::vector<double> drag_, matrix_, pull_;
   std::vector<V3> x_, v_, out_;
   V3 mean_;
-  std::vector<double> mass_, rub_;
+  std::vector<double> mass_, rub_, off_;
   std::vector<uint8_t> arms_;
   std::vector<int> held_;       // index into `held`, -1 if free
   std::vector<int> order_, holds_;

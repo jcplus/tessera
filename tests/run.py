@@ -5469,7 +5469,7 @@ def hanging_strips_lean_in_the_wind_as_their_weight_asks():
         refused(lambda: w.call("people.fabrics", wind=50), lambda: w.call("people.fabrics", wind=1, fabric="tin"))
 
 
-def dressed(garments, wind=0, clip="idle", seconds=1.5, body="man"):
+def dressed(garments, wind=0, clip="idle", seconds=1.5, body="man", then=None):
     """One person who faces -z in clothes: where they stand and the points of the clothes."""
     with Tessera(size=33) as w:
         w.call("weather.set", wind_speed=wind, wind_dir=math.pi / 2, rain=0)
@@ -5479,6 +5479,10 @@ def dressed(garments, wind=0, clip="idle", seconds=1.5, body="man"):
         w.call("people.wear", person=0, garments=garments)
         for _ in range(int(seconds * 60)):
             w.tick(1 / 60)
+        if then:
+            w.call("people.hold", person=0, clip=then, yaw=180)
+            for _ in range(60):
+                w.tick(1 / 60)
         at = record(w, "people.agents")[0]
         w.call("present", engines=["people"])
         return at, ride_rows(w, "people.cloth")
@@ -5497,11 +5501,21 @@ def loose_clothes_hang_stream_and_stay_with_a_body_that_sits():
     assert still < 0.6 and blown > still + 0.4 and far > near + 0.4, ("cape", still, near, blown, far)
     _, _, leather, _ = low({"kind": "cape", "fabric": "leather"}, wind=8)
     assert leather < blown - 0.1, ("heavy leather hangs lower", leather, blown)
+    # The hips fill a skirt out; from there nothing holds it, and it hangs straight down.
+    for fabric in ("cotton", "leather"):
+        at, skirt = dressed([{"kind": "skirt", "fabric": fabric}], body="woman")
+        band, hips, hem = (sum(math.hypot(p[0] - at[0], p[2] - at[2]) for p in skirt[64 * r:64 * r + 64]) / 64 for r in (0, 12, 30))
+        assert hips - band > 0.015 and abs(hem - hips) < 0.015, ("hangs", fabric, band, hips, hem)
+        # The body falls back below the waist in front, and so nothing pushes the skirt out there.
+        front = [max(at[2] - p[2] for p in skirt[64 * r:64 * r + 64]) for r in range(31)]
+        assert max(front) < front[0] + 0.005, ("front", fabric, front)
     laps = []
-    for clip in ("idle", "sit"):  # over the lap it lies forward of the body
-        at, skirt = dressed([{"kind": "skirt"}], clip=clip, body="woman", seconds=0.5)
-        laps.append(sum(at[2] - p[2] > 0.2 for p in skirt))
-    assert laps[1] > 200 and laps[1] > 2 * laps[0], ("lap", laps)
+    for clip, then in (("idle", None), ("sit", None), ("idle", "sit")):  # how far forward its front third lies
+        at, skirt = dressed([{"kind": "skirt"}], clip=clip, body="woman", seconds=0.5, then=then)
+        reach = sorted(max(at[2] - skirt[64 * r + c][2] for r in range(31)) for c in range(64))
+        laps.append(sum(reach[-20:]) / 20)
+    # Most of the way over the lap to the knees, 0.39 m in front.
+    assert min(laps[1:]) > 0.3 and laps[0] < 0.22, ("lap", laps)
     with Tessera(size=33) as w:
         w.call("people.spawn", x=16, z=16, count=1)
         w.call("people.hold", person=0, clip="sit", yaw=90)

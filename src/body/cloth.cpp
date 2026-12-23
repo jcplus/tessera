@@ -12,10 +12,10 @@ constexpr double kSlack = .15;     // share of the stiffness left when pressed t
 constexpr double kSoft = .005;     // strain over which that sets in
 constexpr double kDrag = 1.2, kAir = 1.2;  // of a flat sheet across the wind; kg/m3
 constexpr double kBarrier = 2000;  // N/m that keep a point off what it touches
+constexpr double kSat = 40;        // N that whoever sits on it presses each point with
 constexpr double kPly = 100;      // N/m between sheets
 constexpr double kCreak = 3e-6;    // N m s: what bending to and fro uses up
 constexpr double kStick = .02;     // m/s of slip below which it holds
-constexpr double kSkin = .012;     // m kept off a body
 constexpr double kApart = .04;     // m between two sheets, or as far as the threads are apart if that is less
 
 // First derivative of the energy of a thread for unit stiffness.
@@ -143,6 +143,7 @@ int Cloth::lay(int rows, int cols, const Flat& flat, const Place& place, const F
       v_.push_back({0, 0, 0});
       mass_.push_back(0);
       rub_.push_back(f.friction);
+      off_.push_back(kSkin);
       arms_.push_back(arms);
       held_.push_back(-1);
     }
@@ -155,7 +156,9 @@ int Cloth::lay(int rows, int cols, const Flat& flat, const Place& place, const F
     std::array<Vec2, 3> p;
     for (int k = 0; k < 3; ++k) {
       t.v[k] = first + rs[k] * cols + cs[k] % cols;
-      p[size_t(k)] = flat(rs[k], cs[k]);
+      const int left = std::min({c0, c1, c2});
+      p[size_t(k)] = flat(rs[k], closed ? left : cs[k]);
+      if (closed) p[size_t(k)].x *= cs[k] - left - .5;
     }
     double ax = p[1].x - p[0].x, az = p[1].z - p[0].z, bx = p[2].x - p[0].x, bz = p[2].z - p[0].z;
     double det = ax * bz - bx * az;
@@ -547,7 +550,7 @@ void Cloth::seek(const Shell& shell, double reach, double dt) {
     if (held_[i] < 0) {
       double best = reach, w[3], on[3] = {0, 0, 0};
       Touch t;
-      t.point = int(i), t.keep = kSkin;
+      t.point = int(i), t.keep = off_[i];
       skin.near(p, [&](int j) {
         if (!arms_[i] && !shell.limb.empty() && shell.limb[size_t(j)]) return;
         const uint32_t* v = &shell.tris[size_t(j) * 3];
@@ -564,6 +567,7 @@ void Cloth::seek(const Shell& shell, double reach, double dt) {
         double l = len(d);
         // Beside a corner the way out is straight away from it.
         t.n = l > 1e-3 && dot(d, m) > 0 ? d * (1 / l) : unit(m);
+        if (t.body >= shell.seat) t.press = kSat;
         touch_.push_back(t);
       }
     }
@@ -707,13 +711,15 @@ void Cloth::step(double dt, const std::vector<V3>& held, const Shell& shell, con
             double l = len(away);
             q = away * (1 / std::max(l, 1e-6)), deep = t.keep - l, moved = x_[j] - old[j];
           }
-          if (deep <= 0) continue;
+          const double press = deep > -kSkin ? t.press : 0;
+          if (deep <= 0 && press <= 0) continue;
+          deep = std::max(deep, 0.);
           V3 slip = p - old[i] - moved;
-          double back = dot(slip, q), give = back > 0 ? hard * .5 : 0;  // it does not spring back
+          double back = dot(slip, q), give = back > 0 && deep > 0 ? hard * .5 : 0;  // it does not spring back
           r = r + q * (hard * deep - give * back);
-          H.add(q, hard + give);
+          if (deep > 0) H.add(q, hard + give);
           slip = slip - q * back;
-          double s = len(slip), k = rub_[i] * hard * deep / std::max(s, kStick * h);
+          double s = len(slip), k = rub_[i] * (hard * deep + press) / std::max(s, kStick * h);
           r = r - slip * k;
           H.add(k);
           H.add(q, -k);
