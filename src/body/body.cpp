@@ -105,33 +105,40 @@ Json describe_archetypes() {
   });
 }
 
+namespace {
+// Motions are told from the standing pose; clips from the rest pose.
+void add_frame(const Rig& rig, const Frame& fr, Clip& c) {
+  const size_t n = rig.bones.size();
+  std::vector<Q> turns(n);
+  for (size_t j = 0; j < n; ++j) {
+    const Bone& b = rig.bones[j];
+    turns[j] = (j < fr.rot.size() ? fr.rot[j] : Q{}) * b.stance;
+    if (b.parent >= 0) turns[j] = inverse(rig.bones[size_t(b.parent)].stance) * turns[j];
+    if (b.driver >= 0) turns[j] = twist_of(turns[size_t(b.driver)], b.axis, b.share);
+  }
+  for (const Q& q : turns) c.rotations.insert(c.rotations.end(), {float(q.x), float(q.y), float(q.z), float(q.w)});
+  c.root.insert(c.root.end(), {float(fr.root.x), float(fr.root.y), float(fr.root.z)});
+}
+}  // namespace
+
+Clip still(const Rig& rig, const Frame& f, const std::string& name) {
+  Clip c;
+  c.name = name, c.frames = 1;
+  add_frame(rig, f, c);
+  return c;
+}
+
 Mesh build(const Design& d, const std::string& name, int level) {
   const Kind& k = kind(d.type);
   Rig rig = k.rig(d);
   Mesh m = k.skin ? k.skin(d, level) : grow(d, rig);
   m.name = name;
   auto skin = std::make_shared<Skin>(*m.skin);
-  const size_t n = rig.bones.size();
   for (const ClipSpec& spec : k.clips(d, rig)) {
     Clip c;
     const int frames = spec.frames;
     c.name = spec.name, c.duration = float(spec.duration), c.frames = frames;
-    for (int f = 0; f < frames; ++f) {
-      Frame fr = k.motion(d, rig, spec.name, double(f) / frames);
-      // Motions are told from the standing pose; clips from the rest pose.
-      std::vector<Q> turns(n);
-      for (size_t j = 0; j < n; ++j) {
-        const Bone& b = rig.bones[j];
-        turns[j] = (j < fr.rot.size() ? fr.rot[j] : Q{}) * b.stance;
-        if (b.parent >= 0) turns[j] = inverse(rig.bones[size_t(b.parent)].stance) * turns[j];
-        if (b.driver >= 0) turns[j] = twist_of(turns[size_t(b.driver)], b.axis, b.share);
-      }
-      for (size_t j = 0; j < n; ++j) {
-        const Q q = turns[j];
-        c.rotations.insert(c.rotations.end(), {float(q.x), float(q.y), float(q.z), float(q.w)});
-      }
-      c.root.insert(c.root.end(), {float(fr.root.x), float(fr.root.y), float(fr.root.z)});
-    }
+    for (int f = 0; f < frames; ++f) add_frame(rig, k.motion(d, rig, spec.name, double(f) / frames), c);
     skin->clips.push_back(std::move(c));
   }
   m.skin = skin;

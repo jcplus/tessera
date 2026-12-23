@@ -1,7 +1,9 @@
 // Poses of rigged meshes: sampling motion clips and linear blend skinning.
+#include <array>
 #include <cmath>
 
 #include "tessera/kernel/scene.hpp"
+#include "tessera/kernel/shape.hpp"
 
 namespace tessera {
 
@@ -65,9 +67,22 @@ void rebuild_world(const Skin& skin, Pose& p) {
   }
 }
 
-void set_pitch_q(float angle, float* q) {
-  const float h = angle * .5f;
-  q[0] = std::sin(h), q[1] = 0.f, q[2] = 0.f, q[3] = std::cos(h);
+// Turns, x y z w, for the legs.
+using Turn = std::array<double, 4>;
+Turn then(const Turn& a, const Turn& b) {  // b first
+  return {a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1], a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+          a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3], a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2]};
+}
+Turn undo(const Turn& q) { return {-q[0], -q[1], -q[2], q[3]}; }
+Turn about(V3 axis, double angle) {
+  const V3 u = unit(axis) * std::sin(angle / 2);
+  return {u.x, u.y, u.z, std::cos(angle / 2)};
+}
+Turn from_to(V3 a, V3 b) {
+  a = unit(a), b = unit(b);
+  const V3 c = cross(a, b);
+  const double w = 1 + dot(a, b), l = std::sqrt(dot(c, c) + w * w);
+  return l < 1e-9 ? Turn{1, 0, 0, 0} : Turn{c.x / l, c.y / l, c.z / l, w / l};
 }
 }  // namespace
 
@@ -106,45 +121,44 @@ void solve_foot_ik(const Skin& skin, Pose& pose, float foot_l, float foot_r) {
   const int tr = find_joint("thigh_r"), sr = find_joint("shin_r"), fr = find_joint("foot_r");
   if (tl < 0 || sl < 0 || fl < 0 || tr < 0 || sr < 0 || fr < 0) return;
 
-  // Bind-pose ankle height in model space.
-  std::vector<float> bind_y(n, 0.f);
-  for (size_t j = 0; j < n; ++j)
-    bind_y[j] = skin.joints[j].offset[1] + (skin.joints[j].parent >= 0 ? bind_y[size_t(skin.joints[j].parent)] : 0.f);
-
-  // Drop the pelvis to keep the lower foot within full reach, plus a small knee-softening margin on slopes.
-  const float low = std::min(foot_l, foot_r);
-  const float diff = std::fabs(foot_l - foot_r);
+  // Drop the pelvis to keep the lower foot within reach, plus a small knee-softening margin on slopes.
+  const float low = std::min(foot_l, foot_r), diff = std::fabs(foot_l - foot_r);
   const float drop = std::min(0.f, low) - std::min(.04f, diff * .08f);
   pose.root[1] += drop;
   rebuild_world(skin, pose);
 
+  const auto at = [&](int j) { return V3{pose.world[size_t(j) * 16 + 12], pose.world[size_t(j) * 16 + 13], pose.world[size_t(j) * 16 + 14]}; };
+  const auto local = [&](int j) { return Turn{pose.local[size_t(j) * 4], pose.local[size_t(j) * 4 + 1], pose.local[size_t(j) * 4 + 2], pose.local[size_t(j) * 4 + 3]}; };
+  const auto world = [&](int j) {
+    Turn q = local(j);
+    for (int k = skin.joints[size_t(j)].parent; k >= 0; k = skin.joints[size_t(k)].parent) q = then(local(k), q);
+    return q;
+  };
+  // The ankle goes as much higher as the ground is; the foot stays turned as
+  // the clip has it, and the knee bends the way it does already.
   auto solve_leg = [&](int jh, int jk, int ja, float foot_off) {
-    const float* o1 = skin.joints[size_t(jk)].offset;
-    const float* o2 = skin.joints[size_t(ja)].offset;
-    const float L1 = std::sqrt(o1[0] * o1[0] + o1[1] * o1[1] + o1[2] * o1[2]);
-    const float L2 = std::sqrt(o2[0] * o2[0] + o2[1] * o2[1] + o2[2] * o2[2]);
-    if (L1 < 1e-4f || L2 < 1e-4f) return;
-    const float hy = pose.world[size_t(jh) * 16 + 13], hz = pose.world[size_t(jh) * 16 + 14];
-    const float ay = pose.world[size_t(ja) * 16 + 13], az = pose.world[size_t(ja) * 16 + 14];
-    const float anim_lift = std::max(0.f, (ay - drop) - bind_y[size_t(ja)]);
-    const float target_y = bind_y[size_t(ja)] + foot_off + anim_lift;
-    const float dy = target_y - hy, dz = az - hz;
-    float D = std::sqrt(dy * dy + dz * dz);
-    const float d_min = std::fabs(L1 - L2) + .02f, d_max = (L1 + L2) * .995f;
-    D = std::max(d_min, std::min(d_max, D));
-    const float alpha = std::atan2(dz, -dy);
-    const float cos_b = std::max(-1.f, std::min(1.f, (L1 * L1 + D * D - L2 * L2) / (2.f * L1 * D)));
-    const float cos_g = std::max(-1.f, std::min(1.f, (L1 * L1 + L2 * L2 - D * D) / (2.f * L1 * L2)));
-    const float beta = std::acos(cos_b);
-    const float knee_bend = 3.14159265f - std::acos(cos_g);
-    // The bones do not hang quite straight at rest.
-    const float rest1 = std::atan2(o1[2], -o1[1]), rest2 = std::atan2(o2[2], -o2[1]);
-    const float thigh_pitch = rest1 - (alpha + beta);
-    const float shin_pitch = knee_bend + rest2 - rest1;
-    const float foot_pitch = -(thigh_pitch + shin_pitch);
-    set_pitch_q(thigh_pitch, &pose.local[size_t(jh) * 4]);
-    set_pitch_q(shin_pitch, &pose.local[size_t(jk) * 4]);
-    set_pitch_q(foot_pitch, &pose.local[size_t(ja) * 4]);
+    const V3 hip = at(jh), knee = at(jk), ankle = at(ja), to = ankle + V3{0, foot_off - drop, 0};
+    const double a = len(knee - hip), b = len(ankle - knee);
+    if (a < 1e-4 || b < 1e-4) return;
+    const Turn thigh = world(jh), shin = world(jk), foot = world(ja), above = then(thigh, undo(local(jh)));
+    const V3 ahead{pose.world[size_t(jh) * 16], pose.world[size_t(jh) * 16 + 1], pose.world[size_t(jh) * 16 + 2]};
+    V3 hinge = cross(knee - hip, ankle - knee);
+    if (len(hinge) < .02 * a * b || dot(hinge, ahead) < 0) hinge = ahead;  // nearly straight: the axis of the knee
+    const double far = clamp(len(to - hip), std::fabs(a - b) + .02, (a + b) * .998);
+    const double bend = std::acos(clamp((far * far - a * a - b * b) / (2 * a * b), -1, 1));
+    const double now = std::acos(clamp(dot(knee - hip, ankle - knee) / (a * b), -1, 1));
+    const Turn more = about(hinge, bend - now);
+    const auto spin = [](const Turn& q, V3 v) {
+      const V3 u{q[0], q[1], q[2]}, t = cross(u, v) * 2;
+      return v + t * q[3] + cross(u, t);
+    };
+    const Turn swing = from_to(knee + spin(more, ankle - knee) - hip, to - hip);
+    const Turn thigh_to = then(swing, thigh), shin_to = then(swing, then(more, shin));
+    const auto set = [&](int j, const Turn& parent, const Turn& whole) {
+      const Turn q = then(undo(parent), whole);
+      for (size_t k = 0; k < 4; ++k) pose.local[size_t(j) * 4 + k] = float(q[k]);
+    };
+    set(jh, above, thigh_to), set(jk, thigh_to, shin_to), set(ja, shin_to, foot);
   };
 
   solve_leg(tl, sl, fl, foot_l);

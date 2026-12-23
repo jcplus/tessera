@@ -145,6 +145,9 @@ const Kind& equine_kind();
 const Kind& winged_kind();
 const Kind& finned_kind();
 
+// A clip of one moment.
+Clip still(const Rig& rig, const Frame& f, const std::string& name);
+
 // Surface, weights and colours around a rig.
 Mesh grow(const Design& d, const Rig& rig);
 

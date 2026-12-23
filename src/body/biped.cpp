@@ -5,6 +5,7 @@
 #include <cmath>
 
 #include "human.hpp"
+#include "motion/solver.hpp"
 
 namespace tessera::body {
 
@@ -14,69 +15,21 @@ Rig biped_rig(const Design& d) { return human_of(d)->rig; }
 Mesh biped_skin(const Design& d, int level) { return dress(d, *human_of(d), level); }
 
 std::vector<ClipSpec> biped_clips(const Design& d, const Rig&) {
-  double t = std::sqrt(stature_of(d) / 1.75) * (1 + .25 * d.get("kyphosis"));
-  return {{"idle", 4}, {"walk", 1.05 * t}, {"run", .68 * t}, {"work", 1.6}, {"wave", 1.2}, {"sit", 4}, {"lie", 4}, {"ride", 1}};
+  std::vector<ClipSpec> all = moving_clips(d);
+  all.push_back({"lie", 4}), all.push_back({"ride", 1});
+  return all;
 }
 
 Frame biped_motion(const Design& d, const Rig& r, const std::string& clip, double p) {
+  if (const std::vector<Frame>* made = moving_frames(d, clip)) return (*made)[size_t(std::lround(p * double(made->size()))) % made->size()];
   Frame f;
   f.rot.assign(r.bones.size(), Q{});
   auto set = [&](const char* name, Q q) {
     int i = r.find(name);
     if (i >= 0) f.rot[size_t(i)] = q * f.rot[size_t(i)];
   };
-  const double s = stature_of(d) / 1.75, ph = p * kTau, old = d.get("kyphosis");
-  // How far the pelvis sinks when the legs bend and the soles stay put.
-  auto sink = [&](double thigh, double shin) {
-    const V3 a = r.bones[size_t(r.find("thigh_l"))].head, b = r.bones[size_t(r.find("shin_l"))].head, c = r.bones[size_t(r.find("foot_l"))].head;
-    return c.y - a.y - turn(pitch(thigh), b - a).y - turn(pitch(thigh + shin), c - b).y;
-  };
-  auto gait = [&](double A, double knee, double arm, double elbow, double lean, double bob) {
-    for (int side = 0; side < 2; ++side) {
-      double sgn = side ? -1 : 1, swing = std::sin(ph) * sgn, lift = std::max(0.0, std::cos(ph) * sgn);
-      const char* t = side ? "_r" : "_l";
-      double thigh = -A * swing, shin = knee * (.12 + lift);
-      set((std::string("thigh") + t).c_str(), pitch(thigh));
-      set((std::string("shin") + t).c_str(), pitch(shin));
-      set((std::string("foot") + t).c_str(), pitch(-(thigh + shin) * .55));
-      set((std::string("upperarm") + t).c_str(), pitch(arm * swing) * roll(sgn * .06));
-      set((std::string("forearm") + t).c_str(), pitch(-elbow * (1 + .3 * swing)));
-    }
-    set("pelvis", yaw(.08 * std::sin(ph)));
-    set("spine", pitch(lean) * yaw(-.05 * std::sin(ph)));
-    set("chest", yaw(-.07 * std::sin(ph)));
-    f.root = {0, bob * s * (1 - .8 * old) * (std::cos(2 * ph) - .6), 0};
-  };
-  if (clip == "walk") gait(.42 * (1 - .4 * old), .55, .32 * (1 - .5 * old), .18, .03, .022);
-  else if (clip == "run") gait(.8, 1.25, .7, 1.25, .2, .045);
-  else if (clip == "work") {
-    double c = std::sin(ph);
-    set("spine", pitch(.25 + .15 * c));
-    set("chest", pitch(.1 + .1 * c));
-    for (const char* t : {"_l", "_r"}) {
-      set((std::string("upperarm") + t).c_str(), pitch(-1.0 + .55 * c));
-      set((std::string("forearm") + t).c_str(), pitch(-.55 - .2 * c));
-      set((std::string("thigh") + t).c_str(), pitch(-.18));
-      set((std::string("shin") + t).c_str(), pitch(.32));
-      set((std::string("foot") + t).c_str(), pitch(-.14));
-    }
-    f.root = {0, sink(-.18, .32), 0};
-  } else if (clip == "wave") {
-    set("upperarm_r", roll(-2.5));
-    set("forearm_r", roll(.35 * std::sin(2 * ph)) * pitch(-.3));
-    set("upperarm_l", roll(.06));
-    set("head", yaw(-.15));
-  } else if (clip == "sit") {  // seated on something knee high
-    double breath = .02 * std::sin(ph);
-    for (const char* t : {"_l", "_r"}) {
-      set((std::string("thigh") + t).c_str(), pitch(-1.5));
-      set((std::string("shin") + t).c_str(), pitch(1.5));
-      set((std::string("upperarm") + t).c_str(), pitch(-.45));
-      set((std::string("forearm") + t).c_str(), pitch(-.8));
-    }
-    set("chest", pitch(breath));
-    f.root = {0, sink(-1.5, 1.5), -.04 * s};
-  } else if (clip == "lie") {  // on the back, arms and legs a little apart
+  const double s = stature_of(d) / 1.75, ph = p * kTau;
+  if (clip == "lie") {  // on the back, arms and legs a little apart
     set("pelvis", pitch(-kTau / 4));
     set("chest", pitch(.02 * std::sin(ph)));
     for (double side : {1.0, -1.0}) {
@@ -109,16 +62,6 @@ Frame biped_motion(const Design& d, const Rig& r, const std::string& clip, doubl
     }
     // The seat stays at the origin: whoever sets the rider down sets the seat.
     f.root = {0, -r.bones[0].head.y, 0};
-  } else {  // idle: breathing, weight shift, a look around
-    double breath = std::sin(ph * 4);
-    set("chest", pitch(.02 * breath));
-    set("pelvis", roll(.03 * std::sin(ph)));
-    set("spine", roll(-.03 * std::sin(ph)));
-    set("head", yaw(.35 * std::sin(ph + 1)) * pitch(.05 * std::sin(ph * 2)));
-    set("upperarm_l", roll(.07 + .02 * breath));
-    set("upperarm_r", roll(-.07 - .02 * breath));
-    set("forearm_l", pitch(-.12));
-    set("forearm_r", pitch(-.12));
   }
   return f;
 }

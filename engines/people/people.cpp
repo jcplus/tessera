@@ -14,6 +14,7 @@
 #include "tessera/body/body.hpp"
 #include "tessera/body/garment.hpp"
 #include "tessera/body/joints.hpp"
+#include "tessera/body/motion.hpp"
 #include "tessera/kernel.hpp"
 
 namespace tessera {
@@ -77,6 +78,12 @@ struct Person {
   double down = 0;        // seconds to lie yet
   double retry = -1e9;    // when to look again for a way that was not there
   std::string held;       // clip it stays in, where it is; empty: goes about its day
+  Json pose;              // what its pose was asked for, when it is held in one
+  Clip posed;
+  std::map<int, std::shared_ptr<const Skin>> posed_skin;  // for each level of detail
+  double step = 0;        // how far it is through its stride, 0..1
+  double pace = 0;        // strides a second
+  std::string gait = "idle";
   std::vector<body::Garment> worn;  // loose clothes
   std::shared_ptr<body::Outfit> outfit;
   std::map<std::string, double> face;  // movements of the face and how far, 0..1
@@ -118,7 +125,6 @@ int look_for_age(const std::string& age, Rng& r) {
 // Present-time mapping from behaviour Intent to skeletal clip.
 const char* clip_of(const Intent& in, double t) {
   switch (in.posture) {
-    case Posture::kWalk: return "walk";
     case Posture::kWork: return "work";
     case Posture::kLie: return "lie";
     case Posture::kGreet: return std::fmod(t, 23) < 2.4 ? "wave" : "idle";
@@ -150,6 +156,8 @@ class People : public Engine {
                         Json::parse(R"J({"person":"index into people.agents, default 0","garments":"list of at most 4 {kind: cape|scarf|skirt|sash, fabric: from people.fabrics, default cotton, color: sRGB, length: 0.4..1.6 of the usual, width: 0.5..1.6 of the usual}; empty takes them off"})J"));
     o["hold"] = op_spec("Keep a person in place in one clip, or let them go about their day again.",
                         Json::parse(R"J({"person":"index into people.agents, default 0","clip":"idle|walk|run|work|wave|sit|lie|ride, or false to let go","yaw":"degrees to turn to, optional"})J"));
+    o["pose"] = op_spec("Put a person into a pose and keep them there: angles that are given are kept, hands and feet go where they are told, fingers close until they touch, limbs keep out of each other and of the trunk. What is not given stays as near to standing at ease as the rest allows. Balance is not looked after. Returns every angle, how far each part missed (metres; degrees for a palm), how far limbs are still within each other, how many fingers of a hand touch, and the ends of what is held.",
+                        Json::parse(R"J({"person":"index into people.agents, default 0","pose":"{angles: {degree of freedom as in people.joints: degrees}, reach: {hand_l|hand_r|foot_l|foot_r: [x,y,z] metres from the ground between the feet, +x to their left, +z ahead}, palm: {hand_l|hand_r: [x,y,z] the way it faces}, grip: {hand_l|hand_r: 0..1}, held: {hand_l|hand_r: radius of a bar across the palm, 0.003..0.06 m}, pelvis: [x,y,z] metres from standing}, all optional; false to let go","yaw":"degrees to turn to, optional"})J"));
     o["face"] = op_spec("Move a person's face: each movement by its weight, together. What is not named goes back to rest. The eyes blink by themselves.",
                         Json::parse(R"J({"person":"index into people.agents, default 0","face":"{movement: 0..1}, movements as people.looks lists them for the biped; {} for a face at rest"})J"));
     o["fabrics"] = op_spec("Kinds of loose clothes and the fabrics they are cut from: weight, thickness, give under 100 N/m along and across, resistance to shear and bending, friction. With a wind, also how far from upright a strip of each leans that hangs by its end in even air, and its longest thread.",
@@ -159,6 +167,8 @@ class People : public Engine {
                          Json::parse(R"J({"bodies":"list of preset names or {preset|archetype:\"biped\", params, colors}","reset":"bool: back to the pool made from the world seed"})J"));
     o["measure"] = op_spec("Girths and lengths of a biped in metres, standing straight and undressed: what its parameters ask for and what the body has.",
                            Json::parse(R"J({"body":"preset name or {preset|archetype:\"biped\", params}"})J"));
+    o["motion"] = op_spec("What a clip does to a body, measured on its skin: which clip goes with a speed and how many metres one loop takes it, how far a sole slides while it bears, how deep the lowest place lies under the ground and how high above it, and how far a limb goes into another or into the trunk, all at worst, in metres.",
+                         Json::parse(R"J({"body":"preset name or {preset|archetype:\"biped\", params}, default man","speed":"m/s, 0..8: the clip people go in at it","clip":"or this clip, on the spot"})J"));
     o["schedule"] = op_spec("The data-driven day plan by age group, occupation map and current weather/season adjustments.", Json::object());
     o["joints"] = op_spec("The biped joint table: every joint's degrees of freedom about anatomical axes in degrees from the default pose, with range, comfort angle and stiffness (null where not yet set), the couplings between them and the counts still unset.",
                           Json::object());
@@ -292,6 +302,8 @@ class People : public Engine {
       } else if (a.flag("reset", false)) looks_.clear(), custom_ = false;
       for (Person& e : people_) e.outfit.reset();  // it was cut for the body they had
       if (looks_.empty()) looks_ = make_looks(uint32_t(ctx.seed));
+      for (Person& e : people_)
+        if (e.held == "pose") take_pose(ctx, e, Json(e.pose));  // as this body takes it
       Json r = Json::object(), list = Json::array();
       for (const auto& d : looks_) list.push(d.describe());
       r["looks"] = list;
@@ -319,10 +331,24 @@ class People : public Engine {
       }
       if (a.has("yaw")) e.yaw = a.num("yaw", 0) * M_PI / 180;
       e.held = clip, e.vx = e.vz = 0;
+      e.pose = Json(), e.posed_skin.clear();
       if (!clip.empty()) e.activity = "idle", e.path.clear(), e.use_flow = false, e.intent = {e.x, e.z, 0, Posture::kStand};
       publish(ctx);
       Json out = Json::object();
       out["person"] = int(&e - people_.data()), out["clip"] = clip.empty() ? Json(false) : Json(clip);
+      return out;
+    }
+    if (op == "pose") {
+      Person& e = person_of(a);
+      const Json& ask = a.get("pose");
+      const bool off = ask.is_bool() && !ask.boolean();
+      Json out = off ? Json::object() : take_pose(ctx, e, ask);
+      if (off) e.held.clear(), e.pose = Json(), e.posed_skin.clear();
+      if (a.has("yaw")) e.yaw = a.num("yaw", 0) * M_PI / 180;
+      e.vx = e.vz = 0;
+      if (!off) e.activity = "idle", e.path.clear(), e.use_flow = false, e.intent = {e.x, e.z, 0, Posture::kStand};
+      publish(ctx);
+      out["person"] = int(&e - people_.data());
       return out;
     }
     if (op == "face") {
@@ -336,6 +362,20 @@ class People : public Engine {
       return out;
     }
     if (op == "fabrics") return fabrics(a);
+    if (op == "motion") {
+      const Design d = a.has("body") ? body::read(a.get("body")) : body::preset("man");
+      if (d.type != "biped") throw Error("people need biped bodies");
+      if (a.has("speed") == a.has("clip")) throw Error("give a speed or a clip");
+      const double speed = a.num("speed", 0);
+      if (!(speed >= 0 && speed <= 8)) throw Error("speed must be 0..8 m/s");
+      const body::Going go = a.has("clip") ? body::Going{a.text("clip", ""), 0} : body::going_of(d, speed);
+      const auto mesh = body::cached(d, 2);
+      const int clip = mesh->skin->clip(go.clip);
+      if (clip < 0) throw Error("unknown clip '" + go.clip + "'");
+      Json out = body::check(d, *mesh->skin, clip, go.stride);
+      out["clip"] = go.clip, out["stride"] = go.stride, out["seconds"] = double(mesh->skin->clips[size_t(clip)].duration);
+      return out;
+    }
     if (op == "schedule") {
       Json r = schedule_json_;
       WeatherCond wc = read_weather(ctx);
@@ -353,6 +393,7 @@ class People : public Engine {
     if (people_.empty()) return false;
     dt = std::min(dt, .25);
     clock_ += dt;
+    if (looks_.empty()) looks_ = make_looks(uint32_t(ctx.seed));
     double hour = ctx.clock.hour(), scale = ctx.clock.scale;
     if (clock_ - built_ > 10) mask(ctx, true);
     else if (clock_ - built_ > .5 && nav::lying(ctx) != lying_) {
@@ -434,6 +475,9 @@ class People : public Engine {
                   : e.activity == "leisure" ? Posture::kGreet
                   : Posture::kStand;
       e.intent = {e.gx, e.gz, spd, pos};
+      const body::Going go = pos == Posture::kWalk ? body::going_of(looks_[size_t(e.look) % looks_.size()], spd) : body::Going{};
+      e.gait = go.clip, e.pace = go.stride > 0 ? spd / go.stride : 0;
+      e.step = std::fmod(e.step + e.pace * dt, 1.);
     }
     clothe(ctx, dt);
     if (clock_ - published_ >= .2 || ctx.records.count("physics.bodies")) publish(ctx);
@@ -458,22 +502,44 @@ class People : public Engine {
       Mesh m = *body::cached(looks_[which.first], which.second);
       m.name = "person_" + std::to_string(which.first) + (which.second == 1 ? "" : which.second == 0 ? "_near" : "_far");
       auto& list = scene.instances[m.name];
+      int ankle[2] = {-1, -1};
+      for (size_t j = 0; j < m.skin->joints.size(); ++j)
+        if (m.skin->joints[j].name == "foot_l") ankle[0] = int(j);
+        else if (m.skin->joints[j].name == "foot_r") ankle[1] = int(j);
       for (size_t i : who) {
-        const Person& e = people_[i];
+        Person& e = people_[i];
+        if (e.held == "pose" && e.down <= 0) continue;
         Instance in;
-        // Sample ground under left (+X local) and right (-X local) feet for two-bone leg IK.
-        const double lx = std::cos(e.yaw) * .1, lz = -std::sin(e.yaw) * .1;
-        const double y_l = nav::walk_height(ctx, e.x + lx, e.z + lz);
-        const double y_r = nav::walk_height(ctx, e.x - lx, e.z - lz);
         in.x = float(e.x), in.y = float(e.y), in.z = float(e.z), in.yaw = float(e.yaw);
-        if (e.down <= 0) in.foot_l = float(clamp(y_l - e.y, -.45, .45)), in.foot_r = float(clamp(y_r - e.y, -.45, .45));
-        double t = clock_ + i * 1.37;
-        in.clip = m.skin->clip(clip_name(e, t));
-        in.time = float(t);
+        const auto [clip, t] = moment(e, i, *m.skin, 0);
+        in.clip = clip, in.time = float(t);
+        if (e.down <= 0) {
+          // The ground under each foot, where the clip has it.
+          const Pose now = pose_of(*m.skin, clip, t);
+          for (int side = 0; side < 2; ++side) {
+            if (ankle[side] < 0) continue;
+            const double fx = now.world[size_t(ankle[side]) * 16 + 12], fz = now.world[size_t(ankle[side]) * 16 + 14], c = std::cos(e.yaw), s = std::sin(e.yaw);
+            (side ? in.foot_r : in.foot_l) = float(clamp(nav::walk_height(ctx, e.x + c * fx + s * fz, e.z - s * fx + c * fz) - e.y, -.45, .45));
+          }
+        }
         if (which.second < 2) in.mix = face_of(e, *m.skin, i);
         list.push_back(in);
       }
-      scene.add(std::move(m));
+      if (list.empty()) scene.instances.erase(m.name);
+      else scene.add(Mesh(m));
+      // Whoever is held in a pose has a body to themselves.
+      for (size_t i : who) {
+        Person& e = people_[i];
+        if (e.held != "pose" || e.down > 0) continue;
+        Mesh own = m;
+        own.skin = skin_in_pose(e, which.second);
+        own.name = m.name + "_posed_" + std::to_string(i);
+        Instance in;
+        in.x = float(e.x), in.y = float(e.y), in.z = float(e.z), in.yaw = float(e.yaw), in.clip = 0;
+        if (which.second < 2) in.mix = face_of(e, *own.skin, i);
+        scene.instances[own.name].push_back(in);
+        scene.add(std::move(own));
+      }
     }
     MeshBuilder sewn;
     for (const Person& e : people_)
@@ -494,7 +560,7 @@ class People : public Engine {
       o.push(worn);
       Json face = Json::object();
       for (const auto& [name, w] : e.face) face[name] = w;
-      o.push(face);
+      o.push(face), o.push(e.step), o.push(e.pose);
       list.push(o);
     }
     s["people"] = list, s["clock"] = clock_;
@@ -524,6 +590,7 @@ class People : public Engine {
           if (o.size() >= 29) e.held = o[27].string(), e.worn = body::read_garments(o[28]);
           if (o.size() >= 30 && o[29].is_object())
             for (const auto& [name, w] : o[29].members()) e.face[name] = clamp(w.number(), 0, 1);
+          if (o.size() >= 32) e.step = clamp(o[30].number(), 0, 1), e.pose = o[31];
         }
       } else {
         e.household = e.home;
@@ -534,6 +601,8 @@ class People : public Engine {
     clock_ = s.num("clock", 0);
     looks_.clear(), custom_ = false;
     for (const auto& l : s.get("looks").items()) looks_.push_back(body::read(l)), custom_ = true;
+    for (Person& e : people_)
+      if (e.held == "pose") take_pose(ctx, e, Json(e.pose));
     publish(ctx);
   }
 
@@ -565,7 +634,32 @@ class People : public Engine {
     }
     return mix;
   }
-  static std::string clip_name(const Person& e, double t) { return e.held.empty() || e.down > 0 ? clip_of(e.intent, t) : e.held; }
+  // The clip someone is in and how far into it, `ago` seconds back. Who goes
+  // is as far through the stride as the ground they covered; the rest have
+  // times of their own.
+  std::pair<int, double> moment(const Person& e, size_t who, const Skin& skin, double ago) const {
+    const double t = clock_ - ago + double(who) * 1.37;
+    if (e.held.empty() && e.down <= 0 && e.intent.posture == Posture::kWalk) {
+      const int clip = skin.clip(e.gait);
+      if (clip >= 0) return {clip, (e.step - ago * e.pace + 1) * skin.clips[size_t(clip)].duration};
+    }
+    return {skin.clip(e.held.empty() || e.down > 0 ? clip_of(e.intent, t) : e.held), t};
+  }
+  Json take_pose(Context& ctx, Person& e, const Json& ask) {
+    if (looks_.empty()) looks_ = make_looks(uint32_t(ctx.seed));
+    body::Posed made = body::pose(looks_[size_t(e.look) % looks_.size()], ask);
+    e.held = "pose", e.pose = ask, e.posed = std::move(made.clip), e.posed_skin.clear();
+    return made.report;
+  }
+  std::shared_ptr<const Skin> skin_in_pose(Person& e, int level) {
+    auto& kept = e.posed_skin[level];
+    if (!kept) {
+      auto skin = std::make_shared<Skin>(*body::cached(looks_[size_t(e.look) % looks_.size()], level)->skin);
+      skin->clips = {e.posed};
+      kept = skin;
+    }
+    return kept;
+  }
 
   // Loose clothes go with the body and the air.
   void clothe(Context& ctx, double dt) {
@@ -592,9 +686,12 @@ class People : public Engine {
       const V3 air = V3{std::cos(to), 0, std::sin(to)} * (blow * gusts.wind(e.x, e.z));
       const double turn = std::remainder(now.yaw - e.stood.yaw, 2 * M_PI);
       for (int p = 1; p <= parts; ++p) {
-        const double u = double(p) / parts, t = clock_ - dt * (1 - u) + double(i) * 1.37;
+        const double u = double(p) / parts;
+        const bool still = e.held == "pose" && e.down <= 0;
+        const auto skin = still ? skin_in_pose(e, 2) : mesh->skin;
+        const auto [clip, t] = still ? std::pair<int, double>{0, 0.} : moment(e, i, *skin, dt * (1 - u));
         const body::Stance at{e.stood.x + (now.x - e.stood.x) * u, e.stood.y + (now.y - e.stood.y) * u, e.stood.z + (now.z - e.stood.z) * u, e.stood.yaw + turn * u};
-        e.outfit->step(dt / parts, pose_of(*mesh->skin, mesh->skin->clip(clip_name(e, t)), t), at, [air](V3) { return air; });
+        e.outfit->step(dt / parts, pose_of(*skin, clip, t), at, [air](V3) { return air; });
       }
       e.stood = now;
     }

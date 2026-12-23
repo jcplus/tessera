@@ -4522,6 +4522,79 @@ def settlement_mountain_lots_and_functional_sites():
 
 
 @test
+def feet_stay_where_they_bear_and_limbs_keep_apart():
+    with Tessera(size=33) as w:
+        for body in ("man", "heavy_man", "woman", "child"):
+            clips = set()
+            for speed in (0, .5, 1.35, 2.4, 3.5):
+                m = w.call("people.motion", body=body, speed=speed)
+                clips.add(m["clip"])
+                running = m["clip"].startswith("run")
+                assert m["slide"] < (.03 if running else .015), (body, speed, m)
+                assert m["sunk"] < (.025 if running else .01) and m["through"] < .012, (body, speed, m)
+                assert (m["stride"] > 0) == (speed > 0)
+                assert m["afloat"] < (.12 if running else .015), "only a run leaves the ground"
+            assert len(clips) >= 4 and "idle" in clips, "each speed has a gait of its own"
+            for clip in ("work", "wave", "sit"):
+                m = w.call("people.motion", body=body, clip=clip)
+                assert m["slide"] < .015 and m["sunk"] < .01 and m["through"] < .015, (body, clip, m)
+        # Longer strides at more speed, and shorter ones for the small.
+        strides = [w.call("people.motion", speed=v)["stride"] for v in (.5, 1.35, 3.5)]
+        assert strides == sorted(strides) and strides[0] < strides[-1]
+        assert w.call("people.motion", body="child", speed=1.2)["stride"] < w.call("people.motion", speed=1.2)["stride"]
+        for wrong in ({}, {"speed": 9}, {"clip": "fly"}, {"speed": 1, "clip": "walk"}):
+            try:
+                w.call("people.motion", **wrong)
+            except TesseraError:
+                continue
+            raise AssertionError(wrong)
+
+
+@test
+def people_take_poses_from_numbers():
+    with Tessera(size=33) as w:
+        w.call("people.spawn", x=16, z=16)
+        r = w.call("people.pose", pose={"reach": {"hand_l": [.1, 1.9, .2], "hand_r": [-.25, 1.2, .5]}})
+        assert max(r["missed"].values()) < .01 and r["inside"] < .005, r["missed"]
+        low = w.call("people.pose", pose={"reach": {"hand_r": [-.2, .15, .4]}})
+        assert low["missed"]["hand_r"] < .01 and low["missed"]["foot_l"] < .01, "bends down with the feet where they stood"
+        far = w.call("people.pose", pose={"reach": {"hand_r": [-3, 1, 0]}})
+        assert far["missed"]["hand_r"] > 1, "says how far it falls short"
+        # Angles that are given are kept, and the rest gives way.
+        kept = w.call("people.pose", pose={"angles": {"elbow_l.flexion": 90, "l4_l5.flexion": 5}, "reach": {"hand_l": [.2, 1.3, .3]}})
+        assert abs(kept["angles"]["elbow_l.flexion"] - 90) < .02 and abs(kept["angles"]["lumbar.flexion"] - 5) < .02
+        # A hand across the chest lies on it, not in it.
+        chest = w.call("people.pose", pose={"reach": {"hand_l": [-.05, 1.2, 0]}})
+        assert chest["inside"] < .01, chest["inside"]
+        # Fingers: open, half shut, shut; round a bar the less the thicker it is.
+        bend = lambda r: sum(r["angles"][f + j + "_l.flexion"] for f in ("index", "middle", "ring", "little") for j in ("_mcp", "_pip"))
+        grips = [w.call("people.pose", pose={"grip": {"hand_l": g}}) for g in (0, .5, 1)]
+        assert bend(grips[0]) < bend(grips[1]) < bend(grips[2]) and grips[2]["touching"]["hand_l"] == 4
+        thin, thick = (w.call("people.pose", pose={"held": {"hand_l": r}}) for r in (.012, .035))
+        assert bend(thick) < bend(thin) < bend(grips[2]) and thin["touching"]["hand_l"] == 4
+        assert abs(thin["held"]["hand_l"]["radius"] - .012) < 1e-9
+        # It is drawn, kept through a save, and let go.
+        ask = {"reach": {"hand_l": [.1, 1.9, .2]}}
+        w.call("people.pose", pose=ask, yaw=0)
+        x, y, z = w.call("record", name="people.agents")["value"][0][:3]
+        look = lambda v: base64.b64decode(v.call("render.image", width=160, height=160, target=[x, y + 1, z], distance=4, yaw=20, encode="base64")["png_base64"])
+        up, state = look(w), w.call("save")
+        with Tessera(size=33) as v:
+            v.call("load", data=state)
+            assert look(v) == up
+        for wrong in (3, {"angle": {}}, {"angles": {"knee_l.flexion": 200}}, {"angles": {"tail.flexion": 2}}, {"reach": {"head": [0, 1, 0]}}, {"reach": {"hand_l": [0, 1]}},
+                      {"grip": {"hand_l": 2}}, {"held": {"hand_l": .5}}, {"palm": {"hand_l": [0, 0, 0]}}):
+            try:
+                w.call("people.pose", pose=wrong)
+            except TesseraError:
+                continue
+            raise AssertionError(wrong)
+        assert look(w) == up, "a pose that is refused changes nothing"
+        w.call("people.pose", pose=False)
+        assert look(w) != up
+
+
+@test
 def biped_two_bone_foot_ik():
     # Verify two-bone analytical leg IK visibly bends the uphill leg onto a 32 cm step
     # and integrates cleanly with people on sloping terrain.
