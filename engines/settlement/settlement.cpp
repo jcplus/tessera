@@ -14,7 +14,7 @@ Json Settlement::describe() const {
   d["name"] = "settlement";
   d["version"] = kVersion;
   d["summary"] = "Roads and buildings: whole places laid out by the planet's population and climate, single buildings, castles.";
-  d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "hydro.depth", "flora.instances", "stone.instances", "planet.state", "weather.wet (display only)", "weather.roof_snow (display only)", "weather.state (display only)"});
+  d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "hydro.depth", "flora.instances", "stone.instances", "planet.state", "flora.moss (display only)", "flora.climbers (display only)", "weather.wet (display only)", "weather.roof_snow (display only)", "weather.state (display only)"});
   declare(d, R"J({
     "settlement.sites":{"kind":"list","for":"engines","holds":{"type":"id from types","x":"middle, m","z":"m","yaw":"radians","w":"width, m","d":"depth, m",
         "floors":"count","group":"settlement it belongs to","shape?":"L | T | U | court; without it a rectangle","mirror?":"1 for an L the other way round",
@@ -278,7 +278,54 @@ void mark_roofs(Context& ctx, const std::vector<Site>& sites) {
   }
 }
 
+// The mesh of a building where it stands.
+Mesh standing(const Context& ctx, const Site& b, double snow) {
+  Mesh m = is_fort(b.type) ? fortification(b) : building(b, nullptr, snow);
+  const float x = float(b.x), y = float(ctx.height(b.x, b.z)), z = float(b.z), c = std::cos(float(b.yaw)), s = std::sin(float(b.yaw));
+  for (size_t i = 0; i + 2 < m.positions.size(); i += 3) {
+    float *p = &m.positions[i], *q = &m.normals[i];
+    const float px = p[0], pz = p[2], qx = q[0], qz = q[2];
+    p[0] = x + c * px + s * pz, p[1] += y, p[2] = z - s * px + c * pz;
+    q[0] = c * qx + s * qz, q[2] = -s * qx + c * qz;
+  }
+  return m;
+}
+
 }  // namespace
+
+void Settlement::present_climbers(const Context& ctx, const std::vector<Site>& sites, Scene& scene) {
+  const std::vector<plant::Climber> all = plant::read_climbers(ctx);
+  const int season = plant::climber_season(ctx);
+  for (size_t i = 0; i < all.size(); ++i) {
+    if (all[i].on != plant::kOnBuilding) continue;
+    const Site* b = nullptr;
+    double best = plant::kRootReach;
+    for (const Site& s : sites) {
+      const double dx = all[i].x - s.x, dz = all[i].z - s.z, c = std::cos(s.yaw), e = std::sin(s.yaw);
+      const double d = std::hypot(std::max(0.0, std::fabs(c * dx - e * dz) - s.w / 2), std::max(0.0, std::fabs(e * dx + c * dz) - s.d / 2));
+      if (d < best) best = d, b = &s;
+    }
+    if (!b) continue;
+    const double base = ctx.height(b->x, b->z), c = std::cos(b->yaw), s = std::sin(b->yaw);
+    const double place[] = {b->x, b->z, b->yaw, base};
+    const std::string shape = mesh_key(*b);
+    const std::vector<Pane> open = panes(*b, true);
+    climbers_.add(ctx, scene, int(i), all[i], season, mark_of(shape.data(), shape.size()) ^ mark_of(place, sizeof place) * 31, [&] { return standing(ctx, *b, 0); },
+                  [&, base, c, s](V3 p, V3 n) {
+                    if (n.y > .4 && p.y > base + 1.5) return 0.;  // roofs and sills
+                    const double dx = p.x - b->x, dz = p.z - b->z, x = c * dx - s * dz, y = p.y - base, z = s * dx + c * dz, nx = c * n.x - s * n.z, nz = s * n.x + c * n.z;
+                    double room = 9;
+                    for (const Pane& o : open) {
+                      const double rx = x - o.at[0], rz = z - o.at[2];
+                      if (std::fabs(rx * o.face[0] + rz * o.face[2]) > .6 || nx * o.face[0] + nz * o.face[2] < -.2) continue;
+                      const double u = std::fabs(rx * o.face[2] - rz * o.face[0]) - o.half_w, v = std::fabs(y - o.at[1]) - o.half_h;
+                      room = std::min(room, (u > 0 && v > 0 ? std::hypot(u, v) : std::max(u, v)) - .1);
+                    }
+                    return room;
+                  });
+  }
+  climbers_.sweep();
+}
 
 void Settlement::present(Context& ctx, Scene& scene) {
   auto sites = read_sites(ctx);
@@ -287,12 +334,16 @@ void Settlement::present(Context& ctx, Scene& scene) {
   if (!ctx.find("settlement.roof")) mark_roofs(ctx, sites);
   const Channel* wet = ctx.find("weather.wet");
   const Channel* rsnow = ctx.find("weather.roof_snow");
+  const Channel* moss = ctx.find("flora.moss");
   std::map<std::string, bool> made;
+  int number = -1;
   for (const Site& b : sites) {
     const double snow_m = rsnow ? rsnow->data[size_t(ctx.index(b.x, b.z))] : 0.0;
     const int snow_bin = int(std::lround(clamp(snow_m / .12, 0.0, 1.0) * 10));
     const std::string key = snow_bin > 0 ? mesh_key(b) + "_s" + std::to_string(snow_bin) : mesh_key(b);
-    if (!made.count(key)) {
+    ++number;
+    const bool mossy = plant::mossy(moss, b.x, b.z, std::hypot(b.w, b.d) / 2);
+    if (!mossy && !made.count(key)) {
       Mesh m = is_fort(b.type) ? fortification(b) : building(b, nullptr, snow_bin * .012);
       m.name = key;
       scene.add(std::move(m));
@@ -311,8 +362,34 @@ void Settlement::present(Context& ctx, Scene& scene) {
       shade = 1 - .28 * sum / 8, in.film = float(.35 * sum / 8);
     }
     in.r = float(shade * (.95 + .1 * tint)), in.g = float(shade * (.96 + .08 * tint)), in.b = float(shade * (.97 + .06 * (1 - tint)));
+    if (mossy) {  // no two bear the same moss
+      Mesh m = standing(ctx, b, snow_bin * .012);
+      m.name = "settlement.mossy." + std::to_string(number);
+      const float tone[3] = {in.r, in.g, in.b};
+      for (size_t i = 0; i < m.colors.size(); ++i) m.colors[i] *= tone[i % 3];
+      if (in.film > 0) {
+        m.film.resize(m.positions.size() / 3, 0.f);
+        for (float& f : m.film) f = std::max(f, in.film);
+      }
+      const double ground = in.y;
+      // None on glass and metal, nor where snow lies on the roof. It stays
+      // flat, for panes and frames stand out from the walls by little.
+      moss_.add(scene, m, *moss, ctx.seed, {
+        [&](size_t i, V3, V3 n) {
+          const float rough = m.materials.empty() ? m.material.roughness : m.materials[i * 4], metal = m.materials.empty() ? m.material.metal : m.materials[i * 4 + 1];
+          return rough < .4f || metal > .3f || (snow_bin > 0 && n.y > .3) ? 0. : 1.;
+        },
+        [&](V3 p, V3 out) {  // walls bear it at the foot, where they are splashed, and little above
+          const double foot = 1 - eased((p.y - ground - .2) / 1.3);
+          return plant::MossPlace{.6 * foot, std::max({.3, foot, .8 * eased((out.y - .2) / .3)})};
+        },
+        .25});
+      continue;
+    }
     scene.instances[key].push_back(in);
   }
+  moss_.sweep();
+  present_climbers(ctx, sites, scene);
   present_roads(ctx, roads, sites, scene);
   present_bridges(ctx, find_bridges(ctx, roads), scene);
   present_lights(ctx, roads, sites, scene);

@@ -10,6 +10,9 @@
 #include <unordered_map>
 
 #include "tessera/kernel.hpp"
+#include "climb.hpp"
+#include "lichen.hpp"
+#include "tessera/plant/climber.hpp"
 #include "tessera/plant/plant.hpp"
 #include "turf.hpp"
 
@@ -162,10 +165,12 @@ class Flora : public Engine {
     d["name"] = "flora";
     d["version"] = kVersion;
     d["summary"] = "Vegetation placement by species mix, density, clustering and site rules.";
-    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "hydro.depth", "hydro.wetness", "settlement.sites", "settlement.roads", "stone.instances", "stone.face", "settlement.edge", "planet.state", "weather.state", "weather.temperature", "weather.snow", "weather.wind", "fire.fires"});
+    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "hydro.depth", "hydro.wetness", "settlement.sites", "settlement.roads", "stone.instances", "stone.face", "settlement.edge", "planet.state", "weather.state", "weather.temperature", "weather.snow", "weather.wind", "fire.fires", "people.agents", "fauna.animals", "fauna.riders", "physics.bodies", "game clock"});
     declare(d, R"J({
       "flora.instances":{"kind":"rows","for":"engines","holds":["kind, index into kinds","x, m","z, m","height, m"],"when":"every operation, growth and burning"},
-      "flora.turf":{"kind":"channel","for":"engines","holds":["cover asked for, share of the ground seen from above","height, m","dry, 0 green .. 1 straw","flowers, share seen from above"],"range":[0,2],"when":"flora.turf, reset, erase and burning"}})J");
+      "flora.turf":{"kind":"channel","for":"engines","holds":["cover asked for, share of the ground seen from above","height, m","dry, 0 green .. 1 straw","flowers, share seen from above"],"range":[0,2],"when":"flora.turf, reset, erase and burning"},
+      "flora.climbers":{"kind":"rows","for":"engines","holds":["kind: 0 ivy, 1 boston_ivy, 2 virginia_creeper","x of the root, m","z, m","metres its runners have come","density of shoots and leaves, 0..2","seed","what it climbs: 0 building, 1 bare rock, 2 stone"],"when":"flora.climb, grow, reset, erase and burning"},
+      "flora.moss":{"kind":"channel","for":"engines","holds":["how far moss and lichens have come on rock and buildings there","kind, 0 a mix, else 1 + index: cushion_moss, feather_moss, star_moss, silver_lichen, golden_lichen, reindeer_lichen","damp","shade","side the midday sun does not reach, along x","along z"],"range":[-1,6],"when":"flora.moss, grow, reset and erase"}})J");
     d["presents"] = true;
     d["kinds"] = Json::array();
     for (int k = 0; k < kKinds; ++k) {
@@ -179,11 +184,15 @@ class Flora : public Engine {
     d["styles"] = Json::list(styles);
     const char* common = R"({"style":"see styles","kind":"one species","weights":"[number per kind] or {kind:weight}","density":"1..10","sward":"least metres between low plants, 0.25..4, default 0.85; less for a closed sward","cluster":"0..10","scale":"percent, default 100","variation":"percent, default 22","seed":"int","avoid_cover":"skip painted ground, default true","shore":"only near water","slope":"max degrees, default 38","min_height":"m","max_height":"m"})";
     Json& o = d["ops"];
-    o["reset"] = op_spec("Remove all plants and turf.", Json());
+    o["reset"] = op_spec("Remove all plants, climbers, turf and moss.", Json());
     o["plant"] = op_spec("Plant at given points.", Json::parse(R"({"points":"[[x,z],...]","kind":"species","size":"metres, optional"})"));
     o["scatter"] = op_spec("Fill an area with a natural, clustered mix.", Json::parse(std::string(R"({"path":"closed [[x,z],...]","circle":"or {x,z,r}","radius":"band along path instead of a closed area",)") + std::string(common).substr(1)));
-    o["turf"] = op_spec("Cover ground with grass, asked for by how it looks. It takes the place of what turf was there and does not count as plants. Returns the cover that came of it from above, as a share of the area and of its open cells, what keeps the rest bare in cells, and the reasons when it is less than asked. Blades are drawn about the eye of render.image or present.",
+    o["turf"] = op_spec("Cover ground with grass, asked for by how it looks. It takes the place of what turf was there and does not count as plants. Returns the cover that came of it from above, as a share of the area and of its open cells, what keeps the rest bare in cells, and the reasons when it is less than asked. Blades are drawn about the eye of render.image or present; people, animals and bodies tread them down, and they rise again within seconds, the last of it over hours.",
                         Json::parse(R"J({"path":"closed [[x,z],...]; without an area the whole map","circle":"or {x,z,r}","radius":"band along path instead of a closed area","cover":"share of the ground hidden from above 0..1, default 0.9; 0 takes turf away","height":"metres 0.03..2, default 0.35","dry":"0 green .. 1 straw, default 0.15","flowers":"share seen from above 0..0.3, default 0","fade":"metres over which the edge thins out 0..50, default 1","avoid_cover":"skip painted ground, default true","slope":"max degrees, default 45","min_height":"m","max_height":"m"})J"));
+    o["moss"] = op_spec("Let moss and lichens settle on the large stones, bare rock and buildings of an area. They keep to creases, level and shaded parts; lichens take the dry and open ones. Returns how damp and shaded the area is and the cover it carries for good, which flora.grow leads to.",
+                        Json::parse(R"J({"path":"closed [[x,z],...]; without an area the whole map","circle":"or {x,z,r}","radius":"band along path instead of a closed area","cover":"how far it has come 0..1, default 0.5; 0 takes it away","kind":"mix|cushion_moss|feather_moss|star_moss|silver_lichen|golden_lichen|reindeer_lichen, default mix"})J"));
+    o["climb"] = op_spec("Plant ivy or creepers at the foot of buildings, bare rock or large stones. They hold on by themselves: runners spread over the surface, step across ledges, turn corners and keep clear of windows, doors and roofs. flora.grow lets them come farther.",
+                         Json::parse(R"J({"points":"[[x,z],...], each within 2 m of what it is to climb","path":"or closed [[x,z],...] to strew them over","circle":"or {x,z,r}","count":"with an area, 1..400, default 12","kind":"ivy|boston_ivy|virginia_creeper, default ivy; ivy is evergreen, the others redden in autumn and are bare in winter","length":"metres the runners have come, 0.2..20, default 4","density":"of shoots and leaves, 0..2, default 1","seed":"variation"})J"));
     o["forest"] = op_spec("Grow natural woodland in layers: canopy trees of every age compete for room, the undergrowth follows their shade, shrubs line the edges, flowers and grass fill the clearings, waterside trees and reeds follow the shore. Species suit the climate and the height.",
                           Json::parse(R"J({"path":"closed [[x,z],...]","circle":"or {x,z,r}","climate":"equatorial|tropical|desert|subtropical|mediterranean|temperate|boreal|snowy|subarctic|polar; default from planet.state","cover":"wooded share 0..1, default by climate","density":"1..10, undergrowth and clearings, default 5","seed":"int","avoid_cover":"skip painted ground, default true","slope":"max degrees, default 38","min_height":"m","max_height":"m"})J"));
     o["detail"] = op_spec("Read or set how finely plants are modelled. Lower levels keep fewer, larger leaves.",
@@ -191,9 +200,9 @@ class Flora : public Engine {
     o["avenue"] = op_spec("Rows along a line.", Json::parse(R"({"path":"[[x,z],...]","spacing":"metres, default 6","double":"two rows","offset":"row distance from the line","kind":"species"})"));
     o["thin"] = op_spec("Remove a share of plants in an area.", Json::parse(R"({"circle":"{x,z,r}","path":"area","percent":"default 40","filter":"species only"})"));
     o["replace"] = op_spec("Re-draw species and size in an area, keeping positions.", Json::parse(R"({"circle":"{x,z,r}","path":"area","style":"or kind/weights","filter":"species only"})"));
-    o["erase"] = op_spec("Remove plants in an area, and turf unless only one species is asked for.", Json::parse(R"({"circle":"{x,z,r}","path":"area","filter":"species only"})"));
-    o["grow"] = op_spec("Advance plant growth over years using shore wetness and temperature, and remove fire-scorched plants.", Json::parse(R"({"years":"0..200, default 1"})"));
-    o["stats"] = op_spec("Counts per species, and the cells and mean cover of turf.", Json());
+    o["erase"] = op_spec("Remove plants in an area, and climbers, turf and moss unless only one species is asked for.", Json::parse(R"({"circle":"{x,z,r}","path":"area","filter":"species only"})"));
+    o["grow"] = op_spec("Advance plant growth over years using shore wetness and temperature, let moss spread or dry up and climbers come farther, and remove fire-scorched plants.", Json::parse(R"({"years":"0..200, default 1"})"));
+    o["stats"] = op_spec("Counts per species, the cells and mean cover of turf, and how much of it is trodden down: cells with any, and m2 as if it lay flat; the cells and mean cover of moss; the number of climbers.", Json());
     o["look"] = op_spec("Read or change how a species looks: any plant design (broadleaf, conifer, palm, shrub, herb, succulent). Returns every look and the archetype catalogue.",
                         Json::parse(R"J({"kind":"species to change, optional","plant":"preset name or {preset|archetype, params, colors}","reset":"bool: back to the default look"})J"));
     return d;
@@ -205,10 +214,14 @@ class Flora : public Engine {
     if (op == "reset") {
       write(ctx, {});
       if (Channel* turf = ctx.find("flora.turf")) std::fill(turf->data.begin(), turf->data.end(), 0.f), ctx.touch("flora.turf");
+      turf_.trodden.clear();
+      clear_moss(ctx, nullptr), clear_climbers(ctx, nullptr);
       return stats(ctx);
     }
     if (op == "stats") return stats(ctx);
     if (op == "turf") return turf_.lay(ctx, a);
+    if (op == "climb") return plant_climbers(ctx, a);
+    if (op == "moss") return lay_moss(ctx, crowns(trees), a);
     if (op == "look") {
       if (a.has("kind")) {
         int k = kind_of(a.get("kind"));
@@ -238,6 +251,8 @@ class Flora : public Engine {
         if (next > t.size + 1e-4) t.size = next, ++grown;
       }
       if (burned || grown) write(ctx, trees);
+      grow_moss(ctx, crowns(trees), years);
+      grown += grow_climbers(ctx, years);
       Json r = stats(ctx);
       r["grown"] = grown, r["burned"] = burned;
       return r;
@@ -266,7 +281,7 @@ class Flora : public Engine {
       std::vector<uint8_t> chosen(size_t(ctx.n) * ctx.n, 0);
       const std::vector<Area> area = read_area(ctx.n, a, 4);
       for (const Area& c : area) chosen[c.k] = 1;
-      if (op == "erase" && o.filter < 0) Turf::clear(ctx, area);
+      if (op == "erase" && o.filter < 0) Turf::clear(ctx, area), clear_moss(ctx, &area), clear_climbers(ctx, &area);
       Rng random(o.seed);
       std::vector<Tree> out;
       for (const Tree& t : trees) {
@@ -302,17 +317,18 @@ class Flora : public Engine {
   }
 
   bool tick(Context& ctx, double dt) override {
+    const bool rising = turf_.trodden.tick(ctx, dt);
     fire_clock_ += dt;
-    if (fire_clock_ < 1.0) return false;
+    if (fire_clock_ < 1.0) return rising;
     fire_clock_ = 0;
     auto it = ctx.records.find("fire.fires");
-    if (it == ctx.records.end() || !it->second.size()) return false;
+    if (it == ctx.records.end() || !it->second.size()) return rising;
     std::vector<Tree> trees = read(ctx);
     if (scorch(ctx, trees) > 0) {
       write(ctx, trees);
       return true;
     }
-    return false;
+    return rising;
   }
 
   void present(Context& ctx, Scene& scene) override {
@@ -398,9 +414,11 @@ class Flora : public Engine {
     s["looks"] = looks;
     s["detail"] = detail_;
     s["turf_reach"] = turf_.reach;
+    s["trodden"] = turf_.trodden.save();
     return s;
   }
-  void load(Context&, const Json& s) override {
+  void load(Context& ctx, const Json& s) override {
+    turf_.trodden.load(s.get("trodden"), ctx.n);
     detail_ = clamp(s.num("detail", 0), 0, 1);
     turf_.reach = clamp(s.num("turf_reach", 1), .25, 4);
     for (int k = 0; k < kKinds; ++k) {
@@ -432,7 +450,7 @@ class Flora : public Engine {
       hot.push_back({f.num("x", 0), f.num("z", 0), reach * reach});
     }
     if (hot.empty()) return 0;
-    for (const Heat& h : hot) Turf::burn(ctx, h.x, h.z, std::sqrt(h.r2));
+    for (const Heat& h : hot) Turf::burn(ctx, h.x, h.z, std::sqrt(h.r2)), burn_climbers(ctx, h.x, h.z, std::sqrt(h.r2));
     std::vector<Tree> kept;
     kept.reserve(trees.size());
     int burned = 0;
@@ -459,6 +477,12 @@ class Flora : public Engine {
     const Design& d = looks_[size_t(kind)];
     const char* width = d.type == "broadleaf" ? "crown_width" : d.type == "conifer" || d.type == "shrub" ? "width" : d.type == "palm" ? "frond_length" : "";
     return size * (*width ? d.get(width) : .5) * (d.type == "palm" ? .9 : .5);
+  }
+  std::vector<Crown> crowns(const std::vector<Tree>& trees) const {
+    std::vector<Crown> out;
+    for (const Tree& t : trees)
+      if (upper(t.kind)) out.push_back({t.x, t.z, crown(t.kind, t.size)});
+    return out;
   }
   double typical(int kind) const { return looks_[size_t(kind)].get("height"); }
   static std::vector<Tree> read(Context& ctx) {
@@ -774,7 +798,7 @@ class Flora : public Engine {
     for (const Tree& t : trees) ++counts[t.kind];
     for (int k = 0; k < kKinds; ++k)
       if (counts[k]) r["kinds"][kIds[k]] = counts[k];
-    r["turf"] = turf_.stats(ctx);
+    r["turf"] = turf_.stats(ctx), r["moss"] = moss_stats(ctx), r["climbers"] = plant::read_climbers(ctx).size();
     return r;
   }
 };

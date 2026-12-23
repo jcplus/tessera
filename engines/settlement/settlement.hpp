@@ -28,6 +28,8 @@
 #include <vector>
 
 #include "roadbed.hpp"
+#include "tessera/plant/climber.hpp"
+#include "tessera/plant/moss.hpp"
 #include "tessera/body/garment.hpp"
 #include "tessera/kernel.hpp"
 
@@ -355,7 +357,7 @@ struct Pane {
   int floor;
   bool shop;
 };
-std::vector<Pane> panes(const Site& b);
+std::vector<Pane> panes(const Site& b, bool doors = false);  // `doors`: with these
 // The mouth of the chimney over the middle of the house; false without one.
 bool flue(const Site& b, P3& mouth);
 
@@ -388,6 +390,9 @@ class Settlement : public Engine {
 #ifdef TESSERA_MESH_COLLISION
   static void build_colliders(Context& ctx);
 #endif
+  plant::Moss moss_;
+  plant::Climbers climbers_;
+  void present_climbers(const Context& ctx, const std::vector<Site>& sites, Scene& scene);
   double since_ = 1;  // seconds since the crossings were looked at
   // The cloth of settlement.flags, made anew when the list changes.
   std::vector<body::Flag> flags_;

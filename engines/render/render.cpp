@@ -137,7 +137,7 @@ static float3 world_pos(device const float* v, uint id, Inst in) {
   if (in.r3.z > 0.0 && p.y - in.r0.y > 0.0) {
     float lean = in.r3.x * in.r3.x + in.r3.y * in.r3.y;
     float u = min(1.0, (p.y - in.r0.y) / in.r3.z), bent = u * u * (1.5 - 0.5 * u);
-    p.x += in.r3.x * bent; p.z += in.r3.y * bent; p.y -= 0.6 * lean / in.r3.z * bent * bent / max(u, 0.05);
+    p.x += in.r3.x * bent; p.z += in.r3.y * bent; p.y -= 0.6 * lean * in.r3.z / (in.r3.z * in.r3.z + lean) * bent * bent / max(u, 0.05);
   }
   p.y += up;
   return p;
@@ -398,7 +398,7 @@ class Render : public Engine {
     if (in.tall > 0 && y - in.y > 0) {
       const float lean = in.lean_x * in.lean_x + in.lean_z * in.lean_z;
       const float u = std::min(1.f, (y - in.y) / in.tall), bent = u * u * (1.5f - .5f * u);
-      x += in.lean_x * bent, z += in.lean_z * bent, y -= .6f * lean / in.tall * bent * bent / std::max(u, .05f);
+      x += in.lean_x * bent, z += in.lean_z * bent, y -= .6f * lean * in.tall / (in.tall * in.tall + lean) * bent * bent / std::max(u, .05f);
     }
     out[0] = x, out[1] = y + in.rise_x() * rx + in.rise_z() * rz, out[2] = z;
   }
@@ -412,7 +412,7 @@ class Render : public Engine {
     if (in.tall > 0 && y - in.y > 0) {
       const float lean = in.lean_x * in.lean_x + in.lean_z * in.lean_z;
       const float u = std::min(1.f, (y - in.y) / in.tall), bent = u * u * (1.5f - .5f * u), by = (3 * u - 1.5f * u * u) / in.tall;
-      x += in.lean_x * bent, z += in.lean_z * bent, y -= .6f * lean / in.tall * bent * bent / std::max(u, .05f);
+      x += in.lean_x * bent, z += in.lean_z * bent, y -= .6f * lean * in.tall / (in.tall * in.tall + lean) * bent * bent / std::max(u, .05f);
       ny -= by * (nx * in.lean_x + nz * in.lean_z);
     }
     const float up_x = in.rise_x(), up_z = in.rise_z();

@@ -238,6 +238,18 @@ def sizes():
     return max(max(a, b) / min(a, b) - 1 for a, b in zip(most, most[1:])), min(most[:11]) / slope
 
 
+def track():
+    """Turf that lies flat for each metre a horse has gone, m2, and the share of it still seen 20 seconds later."""
+    with flat(97) as w:
+        w.call("flora.turf", cover=.9, height=.5)
+        w.call("fauna.ride", path=[[10, 48], [90, 48]], speed=12)
+        w.call("simulate", seconds=4, dt=.05)
+        gone = record(w, "fauna.riders")[0]["along"]
+        fresh = w.call("flora.stats")["turf"]["trodden"]["flat_m2"]
+        w.call("simulate", seconds=20, dt=.05)
+        return fresh / gone, w.call("flora.stats")["turf"]["trodden"]["flat_m2"] / fresh
+
+
 def told():
     """A busy half minute: kinds of events told, whether they come in order and once, and whether a second run tells the same."""
     def run():
@@ -273,6 +285,7 @@ def measure():
     count, falls, rises = struck()
     wave, grows, lost, calm, apart = splashes()
     step, small = sizes()
+    tread, lasting = track()
     kinds, order = told()
     return [
         Measure("shells whose first contact is told rightly, share", shells(), least=1),
@@ -294,6 +307,8 @@ def measure():
         Measure("splash on CPU and GPU, m apart", apart, most=.02),
         Measure("lean from one size to the next, share", step, most=.2),
         Measure("lean of a small crate against the slope of the swell", small, least=.6, most=1.5),
+        Measure("turf a horse treads down on each metre, m2", tread, least=.15, most=.8),
+        Measure("share of it that still lies 20 s later", lasting, least=.2, most=.9),
         Measure("kinds of events told", kinds, least=6),
         Measure("events in order and repeatable", order, least=1),
     ]

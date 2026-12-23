@@ -111,17 +111,20 @@ const Turf::Patch& Turf::patch(int kind, int tall, int variant) {
     c.x += (r() - .5) * .2, c.z += (r() - .5) * .2, c.turn = r() * 2 * M_PI, c.share = .78 + .22 * r();
   }
   std::vector<Sprout> corners;
+  constexpr int kParts = Trodden::kParts;
+  uint8_t part = 0;
   Above above;
   const double* levels = blooms ? kBlooms : kLevels;
   const size_t count = blooms ? std::size(kBlooms) : std::size(kLevels);
   auto face = [&](const Sprout& a, const Sprout& b, const Sprout& c) {
-    corners.push_back(a), corners.push_back(b), corners.push_back(c);
+    corners.push_back(a), corners.push_back(b), corners.push_back(c), p.part.push_back(part);
     above.add(a.at, b.at, c.at, (a.tone + b.tone + c.tone) / 3);
   };
   for (int i = 0; i < make.blades; ++i) {
     double x, z;
     spread(i, x, z);
     x += shift_x, z += shift_z, x -= std::floor(x), z -= std::floor(z);
+    part = uint8_t(std::min(kParts - 1, int(z * kParts)) * kParts + std::min(kParts - 1, int(x * kParts)));
     if (blooms) {
       const double size = .021 * make.width * (.8 + .4 * r()), y = high * (.86 + .2 * r()), turn = r() * 2 * M_PI, tip = .15 + .5 * r();
       const V3 up = unit({std::sin(turn) * std::sin(tip), std::cos(tip), std::cos(turn) * std::sin(tip)});
@@ -186,8 +189,8 @@ const Turf::Patch& Turf::patch(int kind, int tall, int variant) {
   return p;
 }
 
-const Mesh& Turf::cut(int kind, int tall, int level, int variant) {
-  auto [it, fresh] = cuts_.try_emplace(((kind * 16 + tall) * 16 + level) * 16 + variant);
+const Mesh& Turf::cut(int kind, int tall, int level, int variant, int part) {
+  auto [it, fresh] = cuts_.try_emplace((((kind * 16 + tall) * 16 + level) * 16 + variant) * 32 + part + 1);
   Mesh& m = it->second;
   if (!fresh) return m;
   const Patch& p = patch(kind, tall, variant);
@@ -195,6 +198,23 @@ const Mesh& Turf::cut(int kind, int tall, int level, int variant) {
   const size_t end = p.until[size_t(level)];
   m.indices.resize(end), m.positions.resize(end * 3), m.normals.resize(end * 3), m.colors.resize(end * 3);
   m.name = std::string("flora.turf.") + kMakes[kind].id + "." + std::to_string(int(std::lround(kTall[tall] * 100))) + "." + std::to_string(level) + "." + std::to_string(variant);
+  if (part >= 0) {
+    float top = 0;
+    for (size_t v = 1; v < m.positions.size(); v += 3) top = std::max(top, m.positions[v]);
+    size_t kept = 0;
+    auto keep = [&](std::vector<float>& values, size_t from) { std::copy_n(values.begin() + long(from * 9), 9, values.begin() + long(kept * 9)); };
+    for (size_t f = 0; f < end / 3; ++f)
+      if (p.part[f] == part) keep(m.positions, f), keep(m.normals, f), keep(m.colors, f), ++kept;
+    m.positions.resize(kept * 9), m.normals.resize(kept * 9), m.colors.resize(kept * 9), m.indices.resize(kept * 3);
+    if (kept) {  // a speck as high as the whole, so that the wind bends both alike
+      for (int i = 0; i < 3; ++i) {
+        m.indices.push_back(uint32_t(m.indices.size()));
+        m.positions.insert(m.positions.end(), {0, top, 0}), m.normals.insert(m.normals.end(), {0, 1, 0}), m.colors.insert(m.colors.end(), {1, 1, 1});
+      }
+    }
+    m.name += "." + std::to_string(part);
+    return m;
+  }
   if (kind == kTufts) {  // four metres each way
     Mesh wide = m;
     wide.positions.clear(), wide.normals.clear(), wide.colors.clear(), wide.indices.clear();
@@ -348,6 +368,7 @@ Json Turf::stats(Context& ctx) {
       ++cells, sum += std::min(double(t[0]), most[tall]);
     }
   }
+  r["trodden"] = trodden.stats();
   r["cells"] = cells, r["cover"] = cells ? sum / double(cells) : 0.0;
   return r;
 }
@@ -416,8 +437,9 @@ void Turf::present(Context& ctx, Scene& scene) {
     return std::min(in, out);
   };
   std::unordered_map<const Mesh*, std::vector<Instance>*> lists;
-  auto put = [&](int kind, int tall, int level, int variant, Instance in, const Cell& c, const Look& l, double wx, double wz, double up) {
-    const Mesh& m = cut(kind, tall, level, variant);
+  auto put = [&](int kind, int tall, int level, int variant, Instance in, const Cell& c, const Look& l, double wx, double wz, double up, int part = -1, Trodden::Lie lie = {}) {
+    const Mesh& m = cut(kind, tall, level, variant, part);
+    if (m.indices.empty()) return;
     auto [own, first] = lists.try_emplace(&m, nullptr);
     if (first && scene.wants(m.name)) own->second = &scene.instances[m.name], scene.add(m);
     if (!own->second) return;
@@ -429,6 +451,14 @@ void Turf::present(Context& ctx, Scene& scene) {
       const double aside = c.height * up * load / (1 + std::fabs(load)) / std::max(1e-6, speed);
       in.lean_x = float(v[0] * aside), in.lean_z = float(v[1] * aside);
     }
+    if (lie.down > 0) {  // it turns about its root
+      const double rise = 1 - .9 * lie.down, along = .75 * c.height * up * std::sqrt(1 - rise * rise);
+      in.sy *= float(rise);
+      // Low down, those that stand about keep the light off it.
+      const float dim = float(1 - .36 * lie.down * std::min(1.0, c.height / .4));
+      in.r *= dim, in.g *= dim, in.b *= dim;
+      in.lean_x = float(in.lean_x * rise + lie.x * along), in.lean_z = float(in.lean_z * rise + lie.z * along);
+    }
     if (snow && snow->n == n) {
       const float w = float(clamp(snow->data[size_t(ctx.index(wx, wz))] * 20, 0, .85));
       in.r += (.85f - in.r) * w, in.g += (.86f - in.g) * w, in.b += (.9f - in.b) * w;
@@ -436,6 +466,18 @@ void Turf::present(Context& ctx, Scene& scene) {
     own->second->push_back(in);
   };
   auto quarter = [](int x, int z) { return float(int(chance(x, z, 3) * 4) * M_PI / 2); };
+  // A metre someone trod on goes part by part, each as it lies there.
+  auto lay_out = [&](int kind, int tall, int level, int variant, const Instance& in, const Cell& c, const Look& l, int x, int z, double up) {
+    const auto* lies = trodden.at(z * n + x);
+    if (!lies) return put(kind, tall, level, variant, in, c, l, x, z, up);
+    constexpr int kParts = Trodden::kParts;
+    const int turns = int(std::lround(in.yaw / (M_PI / 2)));
+    for (int part = 0; part < kParts * kParts; ++part) {
+      int i = part % kParts, j = part / kParts;
+      for (int t = 0; t < turns; ++t) std::swap(i, j), j = kParts - 1 - j;
+      put(kind, tall, level, variant, in, c, l, x, z, up, part, (*lies)[size_t(j * kParts + i)]);
+    }
+  };
   auto coloured = [](Instance& in, const float* c) { in.r = c[0], in.g = c[1], in.b = c[2]; };
   const double ex = scene.eye[0], ey = scene.eye[1], ez = scene.eye[2];
   auto range = [&](double far, int step, int& x0, int& x1, int& z0, int& z1) {
@@ -469,7 +511,7 @@ void Turf::present(Context& ctx, Scene& scene) {
       const double ragged = 1 + .33 * chance(x, z, 9);
       for (int kind : {kNear, kMiddle, kWide}) {
         const double up = level < 0 ? 0 : kind == kWide ? std::min(stature(kind, far), stature(kind, std::max(far * ragged, kMakes[kWide].to * .6 * reach))) : stature(kind, far);
-        if (up > .01) put(kind, tall, level, variant, in, *c, l, x, z, up);
+        if (up > .01) lay_out(kind, tall, level, variant, in, *c, l, x, z, up);
       }
       if (c->flowers <= 0) continue;
       // Flowers stand in drifts.
@@ -478,7 +520,7 @@ void Turf::present(Context& ctx, Scene& scene) {
       coloured(in, l.petals);
       for (int kind : {kFlowers, kWideFlowers}) {
         const double up = kind == kWideFlowers ? std::min(stature(kind, far), stature(kind, std::max(far * ragged, kMakes[kind].to * .45 * reach))) : stature(kind, far);
-        if (up > .01) put(kind, tall, bloom, variant, in, *c, l, x, z, up);
+        if (up > .01) lay_out(kind, tall, bloom, variant, in, *c, l, x, z, up);
       }
     }
   // Four metres at a time farther off, where all of it is alike.

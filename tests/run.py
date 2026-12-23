@@ -504,6 +504,10 @@ def gpu_turf_matches_cpu():
             w.call("channel", name="terrain.height", values=[.4 * (i % 65) + .2 * (i // 65) for i in range(65 * 65)])
             w.call("weather.set", wind_speed=9, wind_dir=1, cloud=0, hour=14)
             w.call("flora.turf", cover=.8, height=.6, flowers=.05)
+            w.call("physics.add", position=[33, 21, 32], size=[1.4, .6, .8], velocity=[-2, 0, 1])  # part of it trodden down
+            for _ in range(20):
+                w.tick(.05)
+            assert w.call("flora.stats")["turf"]["trodden"]["flat_m2"] > .5
             r = w.call("render.image", target=[32, 19.5, 32], distance=6, pitch=25, width=192, height=128, supersample=2, encode="base64")
             assert r["device"] == device and r["triangles"] > 50000, r["triangles"]
             images.append(png_ok(base64.b64decode(r["png_base64"]), pixels=True))
@@ -4886,6 +4890,9 @@ def outputs_are_what_is_declared():
         w.call("settlement.flag", x=20, z=20)
         w.call("flora.scatter", path=[[60, 90], [90, 90], [90, 120], [60, 120]], kind="oak", density=6)
         w.call("flora.turf", circle=dict(x=75, z=60, r=9), flowers=.05)
+        w.call("flora.moss", cover=.5)
+        home = w.call("record", name="settlement.sites")["value"][0]
+        assert w.call("flora.climb", circle=dict(x=home["x"], z=home["z"], r=9), count=3)["planted"]
         w.call("weather.advance", hours=3)
         w.call("weather.set", temperature=14, wind_speed=1, fog=.8, rain=.5)
         w.call("weather.advance", hours=1)
@@ -5587,6 +5594,253 @@ def blades(w, eye):
     return stand, seen
 
 
+def corners(w, name):
+    """Triangles of a mesh, each corner as its place."""
+    at, tris = list(w.view(name, "positions")[0]), list(w.view(name, "indices")[0])
+    return [tuple(tuple(at[i * 3:i * 3 + 3]) for i in tris[f:f + 3]) for f in range(0, len(tris), 3)]
+
+
+def green(w, name, pick):
+    """Share of the area picked by middle and normal of its triangles that is greener than red and blue."""
+    colors, tris = w.view(name, "colors")[0], list(w.view(name, "indices")[0])
+    grown = whole = 0
+    for f, (a, b, c) in enumerate(corners(w, name)):
+        u, v = [q - p for p, q in zip(a, b)], [q - p for p, q in zip(a, c)]
+        n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+        area = math.hypot(*n)
+        if area < 1e-9 or not pick([sum(q) / 3 for q in zip(a, b, c)], [q / area for q in n]):
+            continue
+        r, g, blue = (sum(colors[i * 3 + k] for i in tris[f * 3:f * 3 + 3]) for k in range(3))
+        whole += area
+        grown += area * (g > r * 1.05 and g > blue * 1.2)
+    return grown / whole
+
+
+@test
+def moss_settles_on_stones_and_walls():
+    def names(w, eye=None):
+        return [m["name"] for m in w.call("present", engines=["stone", "settlement"], **({"eye": eye} if eye else {}))["meshes"]]
+    with Tessera(size=65, seed=3) as w:
+        w.call("channel", name="terrain.height", fill=1)
+        w.call("stone.place", points=[[20, 20]], form="boulder", size=3)
+        w.call("settlement.place", mode="single", type="house", x=44, z=44, yaw=0)
+        plain = names(w)
+        assert "stone.large" in plain and not [n for n in plain if "mossy" in n]
+        bare = len(corners(w, "stone.large"))
+        for bad in (dict(cover=1.5), dict(cover=-1), dict(kind="ivy"), dict(cover=float("nan"))):
+            try:
+                w.call("flora.moss", **bad)
+                assert False, bad
+            except TesseraError:
+                pass
+        assert w.call("flora.stats")["moss"]["cells"] == 0
+        w.call("flora.moss", cover=.6, kind="cushion_moss")
+        far = names(w)
+        rock = next(n for n in far if n.startswith("stone.mossy."))
+        house = next(n for n in far if n.startswith("settlement.mossy."))
+        assert "stone.large" not in far and not [n for n in far if "shoots" in n]
+        # The cover is the surface itself: finer, raised by centimetres, and no
+        # side of a triangle is left open where the bare stone had none.
+        fine = corners(w, rock)
+        assert len(fine) > 3 * bare, (len(fine), bare)
+        sides = {}
+        for t in fine:
+            for a, b in ((t[0], t[1]), (t[1], t[2]), (t[2], t[0])):
+                sides[frozenset((a, b))] = sides.get(frozenset((a, b)), 0) + 1
+        loose = [s for s, count in sides.items() if count == 1 and min(p[1] for p in s) > 1.05]
+        assert not loose, loose[:3]
+        # Walls bear it at the foot, more on the side without sun; panes keep clear.
+        low = green(w, house, lambda at, n: abs(n[1]) < .2 and at[1] < 1.7)
+        high = green(w, house, lambda at, n: abs(n[1]) < .2 and at[1] > 3)
+        assert low > .3 and low > 3 * high, (low, high)
+        # Near by it is finer and single shoots stand on it; the same again for the same eye.
+        near = names(w, [20, 3, 22.5])
+        assert rock + ".shoots" in near and len(corners(w, rock)) > 2 * len(fine)
+        once = list(w.view(rock, "positions")[0])
+        with Tessera(size=65) as v:
+            v.call("load", data=w.call("save"))
+            assert names(v, [20, 3, 22.5]) == near and list(v.view(rock, "positions")[0]) == once
+            assert v.call("flora.stats")["moss"] == w.call("flora.stats")["moss"]
+        # Gone with the area erased, and with a reset.
+        w.call("flora.erase", circle=dict(x=20, z=20, r=6))
+        assert "stone.large" in names(w)
+        w.call("flora.reset")
+        assert w.call("flora.stats")["moss"]["cells"] == 0 and names(w) == plain
+
+
+@test
+def moss_follows_damp_and_shade():
+    def world(climate=None, **anchor):
+        w = Tessera(size=65, seed=3)
+        w.call("channel", name="terrain.height", fill=1)
+        if climate:
+            w.call("planet.anchor", climate=climate, **anchor)
+        return w
+    with world("temperate") as w, world("desert") as d:
+        wet, dry = (v.call("flora.moss", circle=dict(x=32, z=32, r=10), cover=.4) for v in (w, d))
+        assert wet["damp"] > dry["damp"] + .3 and wet["room"] > dry["room"] + .4, (wet, dry)
+        before = w.call("flora.stats")["moss"]
+        for v in (w, d):
+            v.call("flora.grow", years=40)
+        lush, thin = w.call("flora.stats")["moss"], d.call("flora.stats")["moss"]
+        assert lush["cover"] > .5 and lush["cells"] > before["cells"] * 1.3, (before, lush)
+        assert thin["cover"] < .1, thin
+        w.call("flora.moss", cover=0)
+        w.call("flora.grow", years=40)
+        assert w.call("flora.stats")["moss"]["cells"] == 0, "none comes from nothing"
+    # The dark side is north above the equator and south below it.
+    away = []
+    for side in ("north", "south"):
+        with world("temperate", hemisphere=side) as w:
+            w.call("flora.moss", cover=.5)
+            away.append(w.channel("flora.moss")[0][5])
+    assert away[0] < -.5 and away[1] > .5, away
+    # Shade of a crown.
+    with world() as w:
+        w.call("flora.plant", points=[[20, 20]], species="oak", size=1.2)
+        w.call("flora.moss", cover=.5)
+        moss = w.channel("flora.moss")[0]
+        under, open_ = moss[(20 * 65 + 20) * 6 + 3], moss[(50 * 65 + 50) * 6 + 3]
+        assert under > open_ + .2, (under, open_)
+
+
+@test
+def gpu_moss_matches_cpu():
+    with Tessera(size=33, device="auto") as probe:
+        if probe.call("devices")["in_use"] != "gpu":
+            return
+    images = []
+    for device in ("cpu", "gpu"):
+        with Tessera(size=65, seed=2, device=device) as w:
+            w.call("channel", name="terrain.height", fill=1)
+            w.call("weather.set", cloud=0, hour=14)
+            w.call("stone.place", points=[[32, 32]], form="boulder", size=2)
+            w.call("flora.moss", cover=.6)
+            r = w.call("render.image", target=[32, 1.8, 32], distance=2.6, pitch=25, width=192, height=128, supersample=2, encode="base64")
+            assert r["device"] == device and r["triangles"] > 10000, r["triangles"]
+            images.append(png_ok(base64.b64decode(r["png_base64"]), pixels=True))
+    diff = sum(abs(a - b) for a, b in zip(*images)) / len(images[0])
+    assert diff < 8, diff
+
+
+def climbing(w, engine, eye=None):
+    """name -> corners of what climbs, drawn by an engine."""
+    ms = w.call("present", engines=[engine], **({"eye": eye} if eye else {}))["meshes"]
+    out = {}
+    for m in ms:
+        if ".climber." in m["name"]:
+            at = list(w.view(m["name"], "positions")[0])
+            out[m["name"]] = [tuple(at[i:i + 3]) for i in range(0, len(at), 3)]
+    return out
+
+
+@test
+def climbers_hold_on_to_walls_and_keep_windows_clear():
+    def house(**kw):
+        w = Tessera(size=65, seed=3, **kw)
+        w.call("channel", name="terrain.height", fill=1)
+        w.call("settlement.place", mode="single", type="house", x=32, z=32, yaw=0, w=9, d=8)
+        return w
+    with house() as w:
+        for bad in (dict(), dict(points=[[32, 36.3]], kind="oak"), dict(points=[[32, 36.3]], length=50), dict(points=[[32, 36.3]], density=-1),
+                    dict(points=[[32, 36.3]], length=float("nan")), dict(circle=dict(x=32, z=32, r=9), count=0)):
+            try:
+                w.call("flora.climb", **bad)
+                assert False, bad
+            except TesseraError:
+                pass
+        told = w.call("flora.climb", points=[[10, 10]])
+        assert told["planted"] == 0 and told["refused"] == 1 and told["reason"], told
+        assert w.call("flora.stats")["climbers"] == 0 and not climbing(w, "settlement")
+        told = w.call("flora.climb", points=[[34.5, 36.3]], length=3, seed=5)
+        assert told["planted"] == 1 and told["on"]["building"] == 1, told
+        young = climbing(w, "settlement")
+        leaves = young["settlement.climber.0.leaves"]
+        assert len(leaves) > 1000 and "settlement.climber.0.stems" in young
+        # All of it lies close on the wall, above the ground and below the eaves.
+        top = 1 + w.call("record", name="settlement.sites")["value"][0]["facade"]["height"]
+        for x, y, z in leaves + young["settlement.climber.0.stems"]:
+            assert 35.8 < z < 36.6 and .98 < y < top + .1, (x, y, z)
+        # Older, it holds the same stems in the same places, and more.
+        w.call("weather.set", temperature=15)
+        w.call("flora.grow", years=6)
+        assert w.call("record", name="flora.climbers")["value"][0][3] > 5
+        old = climbing(w, "settlement")
+        assert len(old["settlement.climber.0.leaves"]) > 1.5 * len(leaves)
+        ways = {(round(x, 1), round(y, 1)) for x, y, z in old["settlement.climber.0.stems"]}
+        kept = [(round(x, 1), round(y, 1)) for x, y, z in young["settlement.climber.0.stems"]]
+        assert sum(k in ways for k in kept) > .95 * len(kept)
+        # Kept in a snapshot, drawn the same.
+        with Tessera(size=65) as v:
+            v.call("load", data=w.call("save"))
+            assert climbing(v, "settlement") == climbing(w, "settlement")
+        near, far = (climbing(w, "settlement", eye)["settlement.climber.0.leaves"] for eye in ([34.5, 2.5, 39], [34.5, 3, 64]))
+        assert len(near) > 1.5 * len(old["settlement.climber.0.leaves"]) and len(far) <= len(old["settlement.climber.0.leaves"])
+        w.call("flora.erase", circle=dict(x=34, z=36, r=3))
+        assert w.call("flora.stats")["climbers"] == 0 and not climbing(w, "settlement")
+        # Strewn about a house they stand apart; fire takes them.
+        told = w.call("flora.climb", circle=dict(x=32, z=32, r=8), count=8, length=1)
+        roots = [r[1:3] for r in w.call("record", name="flora.climbers")["value"]]
+        assert told["planted"] == 8 and min(math.dist(a, b) for i, a in enumerate(roots) for b in roots[:i]) >= 1.49
+        w.call("fire.light", x=roots[0][0], z=roots[0][1], kw=400)
+        for _ in range(4):
+            w.tick(.5)
+        assert w.call("flora.stats")["climbers"] < 8
+
+
+@test
+def climbers_leave_openings_free():
+    # Every wall overgrown: seen from straight ahead, no blade lies over glass or door.
+    with Tessera(size=65, seed=3) as w:
+        w.call("channel", name="terrain.height", fill=1)
+        w.call("settlement.place", mode="single", type="house", x=32, z=32, yaw=0, w=9, d=8)
+        mesh = next(m["name"] for m in w.call("present", engines=["settlement"])["meshes"] if m["name"].startswith("settlement.house"))
+        at, rough = list(w.view(mesh, "positions")[0]), list(w.view(mesh, "materials")[0])[::4]
+        glass = []
+        tris = list(w.view(mesh, "indices")[0])
+        for f in range(0, len(tris), 3):
+            p = [at[i * 3:i * 3 + 3] for i in tris[f:f + 3]]
+            if max(rough[i] for i in tris[f:f + 3]) < .2 and max(abs(q[2] - p[0][2]) for q in p) < .01 and p[0][2] > 3:
+                xs, ys = zip(*[(q[0] + 32, q[1] + 1) for q in p])
+                glass.append((min(xs), max(xs), min(ys), max(ys)))
+        assert len(glass) > 6
+        w.call("flora.climb", points=[[29, 36.3], [34.5, 36.3]], length=9)
+        leaves = [p for name, ps in climbing(w, "settlement").items() if name.endswith("leaves") for p in ps if p[2] > 35.8]
+        assert len(leaves) > 8000 and max(p[1] for p in leaves) > 4.5
+        over = sum(any(a < x < b and c < y < d for a, b, c, d in glass) for x, y, z in leaves)
+        assert over == 0, (over, len(leaves))
+
+
+@test
+def climbers_on_rock_and_through_the_year():
+    with Tessera(size=65, seed=3) as w:
+        w.call("channel", name="terrain.height", fill=1)
+        w.call("stone.cliff", path=[[8, 45], [56, 45]], height=6, side="right")
+        w.call("stone.place", points=[[20, 20]], form="boulder", size=3)
+        w.call("flora.climb", points=[[30, 44]], kind="boston_ivy", length=6)
+        told = w.call("flora.climb", points=[[18.3, 20]], length=2)
+        assert told["on"]["stone"] == 1, told
+        def seen():
+            return climbing(w, "stone")
+        w.call("weather.set", hour=12, day_of_year=180, temperature=18)
+        summer = seen()
+        assert len(summer["stone.climber.0.leaves"]) > 1000 and max(p[1] for p in summer["stone.climber.0.leaves"]) > 4
+        assert len(summer["stone.climber.1.leaves"]) > 200
+        def red():
+            c = w.view("stone.climber.0.leaves", "colors")[0]
+            return sum(c[i] > c[i + 1] for i in range(0, len(c), 3)) / (len(c) / 3)
+        assert red() < .05
+        for day, season in ((285, "autumn"), (15, "winter")):
+            w.call("weather.set", day_of_year=day)
+            assert w.call("weather.state")["season"] == season
+            now = seen()
+            assert "stone.climber.1.leaves" in now, "ivy is evergreen"
+            if season == "autumn":
+                assert red() > .7
+            else:
+                assert "stone.climber.0.leaves" not in now and "stone.climber.0.stems" in now
+
+
 @test
 def turf_covers_what_was_asked():
     def hidden(seen, x, z):
@@ -5675,6 +5929,93 @@ def turf_reaches_across_and_never_jumps():
             most = max(abs(after.get(k, 0) - before.get(k, 0)) for k in set(before) | set(after))
             assert most < .35 * .3, (step, most)
             before = after
+
+
+def lies(w, eye):
+    """Turf near an eye part by part where someone trod: (x, z, part) -> height against the usual, lean along x and z."""
+    out, whole = {}, {}
+    for m in w.call("present", engines=["flora"], eye=eye)["meshes"]:
+        name = m["name"].split(".")
+        if name[:3] != ["flora", "turf", "near"]:
+            continue
+        rows, corners = w.view(m["name"], "instances")[0], len(w.view(m["name"], "positions")[0]) // 3
+        for i in range(0, len(rows), 19):
+            at = round(rows[i]), round(rows[i + 2])
+            if len(name) == 6:
+                whole[at] = corners
+            else:
+                out[at + (int(name[6]),)] = rows[i + 5], rows[i + 13], rows[i + 14], corners
+    return out, whole
+
+
+@test
+def turf_is_trodden_down_and_rises_again():
+    def world(**kw):
+        w = Tessera(size=65, seed=2, **kw)
+        w.call("channel", name="terrain.height", fill=1)
+        w.call("weather.set", wind_speed=0)
+        w.call("flora.turf", cover=.9, height=.48)
+        return w
+
+    def flat(w):
+        return w.call("flora.stats")["turf"]["trodden"]["flat_m2"]
+
+    def run(w, seconds):
+        for _ in range(round(seconds / .05)):
+            w.tick(.05)
+
+    with world() as w:
+        before = lies(w, [32, 2, 32])
+        assert not before[0] and flat(w) == 0
+        box = w.call("physics.add", position=[32.5, 8, 32.5], size=[1, 1, 1], material="stone")["id"]
+        w.tick(.05)
+        assert flat(w) == 0, "nothing is trodden from the air"
+        run(w, 3)
+        parts, whole = lies(w, [32, 2, 32])
+        assert .8 < flat(w) < 1.3, flat(w)  # a square metre, held down to the ground
+        # The four metres it touches are drawn in parts, with every blade they had, and no other is.
+        assert {k[:2] for k in parts} == {(32, 32), (33, 32), (32, 33), (33, 33)}, parts.keys()
+        for at in {k[:2] for k in parts}:
+            mine = [v for k, v in parts.items() if k[:2] == at]
+            assert sum(v[3] - 3 for v in mine) == before[1][at], at
+            full = max(v[0] for v in mine)
+            low = [v for v in mine if v[0] < .3 * full]
+            assert len(low) == 4 and all(v[1] == v[2] == 0 for v in mine if v[0] > .99 * full), (at, mine)
+        assert {k: v for k, v in before[1].items() if k in whole} == whole
+        # Free again it springs up, but not all of it until hours have gone.
+        w.call("physics.remove", id=box)
+        run(w, 1)
+        soon = flat(w)
+        run(w, 10)
+        later = flat(w)
+        assert .05 < later < soon < 1 and later < .5, (soon, later)
+        with Tessera(size=65) as v:  # a snapshot goes on alike
+            v.call("load", data=w.call("save"))
+            assert abs(flat(v) - later) < 1e-6
+            run(v, 1), run(w, 1)
+            assert abs(flat(v) - flat(w)) < 1e-5
+        w.call("weather.advance", hours=60)
+        run(w, .1)
+        assert flat(w) == 0 and not lies(w, [32, 2, 32])[0]
+    with world() as w:  # it lies the way a ball went, though the ball went far between two looks
+        w.call("physics.add", position=[20, 1.5, 32], shape="sphere", radius=.5, velocity=[15, 0, 0], material="stone")
+        for _ in range(4):
+            w.tick(.1)
+        x = record(w, "physics.bodies")[0]["position"][0]
+        assert x > 24, x
+        parts, _ = lies(w, [23, 2, 32])
+        assert {k[0] for k in parts} >= set(range(20, 25)), "no gap"
+        assert sum(v[1] for v in parts.values()) > 5 * abs(sum(v[2] for v in parts.values())) > -1
+        w.call("flora.erase", circle=dict(x=32, z=32, r=20))
+        w.tick(.05)
+        assert flat(w) == 0
+    with world() as w:  # a horse and people too
+        w.call("fauna.ride", path=[[10, 20], [55, 20]], speed=9)
+        w.call("people.spawn", x=32, z=45, count=2)
+        run(w, 3)
+        parts, _ = lies(w, [30, 2, 20])
+        assert all(any(k[:2] == (x, 20) for k in parts) for x in range(24, 35)), sorted(parts)
+        assert lies(w, [32, 2, 45])[0]
 
 
 @test

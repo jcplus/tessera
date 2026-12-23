@@ -1,9 +1,9 @@
 Third-party notices
 ===================
 
-Tessera contains portions derived from the works below. Each is under the MIT
-License, whose text follows the list and applies to each with its own copyright
-line. Keep this file with every copy of Tessera, in source or binary form.
+Tessera contains portions derived from the works below. Unless noted otherwise
+each is under the MIT License, whose text is at the end of this file and applies
+to each with its own copyright line. Keep this file with every copy of Tessera, in source or binary form.
 
 - swash
   https://github.com/Zicore/swash
@@ -16,6 +16,10 @@ line. Keep this file with every copy of Tessera, in source or binary form.
 - AllWeatherJS
   https://github.com/maxliebscher/AllWeatherJS
   Copyright (c) 2026 Max Liebscher and AllWeatherJS contributors
+
+- WeedsJS
+  https://github.com/maxliebscher/WeedsJS
+  Copyright (c) 2026 maxliebscher
 
 - ProcThreeTree
   https://github.com/SamG-Coder/ProcThreeTree
@@ -40,6 +44,26 @@ line. Keep this file with every copy of Tessera, in source or binary form.
 - raysynapse
   https://github.com/georgevibing/raysynapse
   Copyright (c) 2026 georgevibing and contributors
+
+- fashioncraft
+  https://github.com/opopina/fashioncraft
+  Copyright (c) 2026 erythrofr and ClothCraft contributors
+  Copyright (c) 2026 Ricardo Rivadeneira and FashionCraft contributors
+
+- three.js, in demo/ride/vendor and demo/run/vendor
+  https://github.com/mrdoob/three.js
+  Copyright 2010-2026 Three.js Authors
+
+Under the Apache License 2.0, see LICENSE
+-----------------------------------------
+
+- GNM body model, google/gnm-v4
+  https://huggingface.co/google/gnm-v4
+  Copyright 2026 Google LLC
+  Changed: src/body/human.bin is made from its weights by tools/human_base.py,
+  which removes the inside of the mouth and eyes, makes the body symmetrical,
+  derives new shape components, reduces the mesh to three levels of detail and
+  quantises the result.
 
 Optional libraries
 ------------------

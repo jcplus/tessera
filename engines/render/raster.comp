@@ -61,7 +61,7 @@ vec3 worldPos(uint vertex, uint instId) {
     float t = min(1.0, (p.y - r0.y) / r3.z), bent = t * t * (1.5 - 0.5 * t);
     p.x += r3.x * bent;
     p.z += r3.y * bent;
-    p.y -= 0.6 * lean / r3.z * bent * bent / max(t, 0.05);
+    p.y -= 0.6 * lean * r3.z / (r3.z * r3.z + lean) * bent * bent / max(t, 0.05);
   }
   p.y += up;
   return p;

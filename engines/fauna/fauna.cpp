@@ -137,7 +137,7 @@ class Fauna : public Engine {
     declare(d, R"J({
       "fauna.animals":{"kind":"rows","for":"engines","holds":["species, id from kinds","x, m","y, m","z, m","yaw, radians","what it does","length, m","width without wings, m","height, m","middle of that above y, m","speed ahead, m/s"],
         "when":"every 0.2 s while they move, each tick while there are bodies"},
-      "fauna.riders":{"kind":"rows","for":"host","holds":{"id":"from fauna.ride","x":"m","y":"m","z":"m","yaw":"radians","speed":"m/s","clip":"the gait","along":"m of its path gone"},
+      "fauna.riders":{"kind":"rows","for":"engines","holds":{"id":"from fauna.ride","x":"m","y":"m","z":"m","yaw":"radians","speed":"m/s","clip":"the gait","along":"m of its path gone","length":"of the mount, m","width":"m"},
         "when":"each tick while there is a mount"},
       "fauna.dust":{"kind":"table","for":"host","holds":["x, m","y, m","z, m","radius, m","thickness 0..0.5"],
         "when":"each tick while dust hangs in the air"}})J");
@@ -484,25 +484,12 @@ class Fauna : public Engine {
     next_group_ = g;
   }
 
-  // Length, width and height of the trunk with head and legs, and how high its
-  // middle is over the place of the animal.
-  static std::array<double, 4> room_of(const Design& d) {
-    if (d.type == "winged") return {d.get("body"), .45 * d.get("body"), .45 * d.get("body"), 0};
-    if (d.type == "finned") return {d.get("length"), d.get("width") * d.get("length"), d.get("depth") * d.get("length"), 0};
-    if (d.type == "equine") {
-      const double high = d.get("height"), wide = .36 * high;
-      return {(d.get("length") + .35 * d.get("neck")) * high, wide, high, high / 2};
-    }
-    const double high = d.get("height"), wide = 2 * d.get("girth") * d.get("length");
-    return {d.get("length") + wide + .5 * d.get("neck") * d.get("length"), wide, high, high / 2};
-  }
-
   void publish(Context& ctx) {
     Json list = Json::array();
     for (const auto& e : animals_) {
       Json o = Json::array();
       o.push(species_[size_t(e.kind)].name), o.push(e.x), o.push(e.y), o.push(e.z), o.push(e.yaw), o.push(e.state);
-      for (double v : room_of(looks_[size_t(e.kind)])) o.push(v);
+      for (double v : fauna::room_of(looks_[size_t(e.kind)])) o.push(v);
       o.push(std::hypot(e.vx, e.vz));
       list.push(o);
     }

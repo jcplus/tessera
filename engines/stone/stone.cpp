@@ -10,6 +10,9 @@
 // (metres the rock departs from the ground, kind of rock); terrain.height
 // where cliffs are raised.
 #include "stone.hpp"
+#include "tessera/plant/climber.hpp"
+#include "tessera/plant/moss.hpp"
+#include "tessera/rock/face.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -77,7 +80,7 @@ class StoneEngine : public Engine {
     d["name"] = "stone";
     d["version"] = kVersion;
     d["summary"] = "Loose stones: boulders, scree below steep faces and rounded stones in streams, each resting on the ground or on others; cliffs of bedded and jointed rock.";
-    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.drainage", "hydro.depth", "hydro.current", "settlement.sites", "settlement.roads", "settlement.edge", "weather.temperature", "weather.snow", "weather.wet", "terrain.cover (display only)", "flora.turf (display only)", "settlement.spill (display only)", "sand.depth (display only)", "sand.moisture (display only)"});
+    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.drainage", "hydro.depth", "hydro.current", "settlement.sites", "settlement.roads", "settlement.edge", "weather.temperature", "weather.snow", "weather.wet", "terrain.cover (display only)", "flora.turf (display only)", "flora.moss (display only)", "flora.climbers (display only)", "weather.state (display only)", "settlement.spill (display only)", "sand.depth (display only)", "sand.moisture (display only)"});
     declare(d, R"J({
       "stone.instances":{"kind":"rows","for":"engines","holds":["form, index into forms","x, m","z, m","length, m","yaw, radians","rock, index into rocks",
         "wear, 0 freshly broken .. 3 rounded","variant of the mesh","metres it stands above the ground around it"],
@@ -217,17 +220,49 @@ class StoneEngine : public Engine {
   }
 
   void present(Context& ctx, Scene& scene) override {
+    present_rock(ctx, scene);
+    climbers_.sweep();
+    moss_.sweep();
+  }
+
+ private:
+  void present_rock(Context& ctx, Scene& scene) {
+    const std::vector<plant::Climber> climbers = plant::read_climbers(ctx);
+    const int season = plant::climber_season(ctx);
+    auto climb = [&](const Mesh& host, int on) {
+      uint64_t mark = 0;
+      for (size_t i = 0; i < climbers.size(); ++i) {
+        if (climbers[i].on != on) continue;
+        if (!mark) mark = mark_of(host.positions.data(), host.positions.size() * 4);
+        climbers_.add(ctx, scene, int(i), climbers[i], season, mark, [&] { return host; }, [](V3, V3 n) { return n.y > -.2 ? 9. : 0.; });
+      }
+    };
     if (ctx.find("stone.face") && ctx.find("terrain.height")) {
       Mesh face = faces_.mesh(ctx);
       face.material = {.82f, 0, 0, .28f};
-      if (!face.indices.empty()) scene.add(std::move(face));
+      climb(face, plant::kOnRock);
+      const Channel* moss = ctx.find("flora.moss");
+      if (!face.indices.empty() && moss && moss->n == ctx.n && plant::mossy(moss, ctx.n / 2., ctx.n / 2., ctx.n)) {
+        const std::vector<float> relief = face_relief(ctx);
+        const uint32_t seed = ctx.seed;
+        const V3 up = bed_up(ctx);
+        // None where the rock runs out into the ground; most in its cracks.
+        moss_.add(scene, face, *moss, seed, {
+          [&](size_t, V3 p, V3 n) { return eased(relief[size_t(ctx.index(p.x, p.z))] / .15) * (1 - snow_at(ctx, p, n)); },
+          [&](V3 p, V3) {
+            const int rock = int(clamp(ctx.find("stone.face")->cell(ctx.index(p.x, p.z))[1], 0, 2));
+            return plant::MossPlace{clamp(-rock::recess(rock, seed, p, up), 0, 1) * .8, 1};
+          }});
+      } else if (!face.indices.empty()) scene.add(std::move(face));
     }
     const std::vector<Stone> stones = read(ctx);
     if (stones.empty()) return;
     Bed bed(ctx, looks_);
     const Channel *snow = ctx.find("weather.snow"), *wet = ctx.find("weather.wet");
     std::map<int, std::string> drawn;
+    const Channel* moss = ctx.find("flora.moss");
     Mesh large;
+    std::map<int, Mesh> grown;  // by squares of 16 m, so that few are made anew as the eye moves
     large.name = "stone.large";
     large.material = {.78f, 0, 0, .32f};
     for (const Stone& s : stones) {
@@ -238,7 +273,13 @@ class StoneEngine : public Engine {
       const float damp = ctx.depth(s.x, s.z) > .01 ? .72f : wet ? 1 - .28f * wet->data[size_t(ctx.index(s.x, s.z))] : 1;
       if (s.size >= kLarge) {
         bed.lay(s, r);
-        add(ctx, large, *mesh, s, r, white, damp);
+        Mesh* into = &large;
+        if (plant::mossy(moss, s.x, s.z, s.size * .5)) {
+          const int square = int(s.z / 16) * 4096 + int(s.x / 16);
+          into = &grown[square];
+          into->name = "stone.mossy." + std::to_string(square), into->material = large.material;
+        }
+        add(ctx, *into, *mesh, s, r, white, damp);
         continue;
       }
       std::string& name = drawn[((s.form * 8 + s.rock) * kWears + s.wear) * int(kVariants) + s.variant];
@@ -255,8 +296,24 @@ class StoneEngine : public Engine {
       in.r = in.g = in.b = t + (1.5f - t) * white, in.film = (1 - damp) * 2 * (1 - white);
       scene.instances[name].push_back(in);
     }
+    if (std::any_of(climbers.begin(), climbers.end(), [](const plant::Climber& c) { return c.on == plant::kOnStone; })) {
+      Mesh all = large;
+      for (const auto& [square, stand] : grown) {
+        const uint32_t first = uint32_t(all.positions.size() / 3);
+        all.positions.insert(all.positions.end(), stand.positions.begin(), stand.positions.end());
+        all.normals.insert(all.normals.end(), stand.normals.begin(), stand.normals.end());
+        for (uint32_t i : stand.indices) all.indices.push_back(first + i);
+      }
+      climb(all, plant::kOnStone);
+    }
     if (!large.indices.empty()) scene.add(std::move(large));
+    for (const auto& [square, stand] : grown)  // thickest at the foot, where it stays damp
+      if (!stand.indices.empty()) moss_.add(scene, stand, *moss, ctx.seed, {
+        [&](size_t, V3 p, V3 n) { return 1 - snow_at(ctx, p, n); },
+        [&](V3 p, V3) { return plant::MossPlace{.7 * (1 - eased((p.y - ctx.height(p.x, p.z)) / .35)), 1}; }});
   }
+
+ public:
 
   Json save(const Context&) const override {
     Json s = Json::object(), looks = Json::object();
@@ -273,6 +330,13 @@ class StoneEngine : public Engine {
   }
 
  private:
+  static double snow_at(const Context& ctx, V3 p, V3 n) {
+    const Channel* snow = ctx.find("weather.snow");
+    return snow && snow->n == ctx.n ? clamp(snow->data[size_t(ctx.index(p.x, p.z))] * 25, 0, 1) * eased((n.y - .1) / .4) : 0;
+  }
+
+  plant::Moss moss_;
+  plant::Climbers climbers_;
   Faces faces_;
   std::vector<Design> looks_ = [] {
     std::vector<Design> v;

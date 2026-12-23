@@ -344,6 +344,8 @@ void Riding::publish(Context& ctx) const {
     Json o = Json::object();
     o["id"] = m.id, o["x"] = m.stance.x, o["y"] = m.stance.y, o["z"] = m.stance.z, o["yaw"] = m.stance.yaw;
     o["speed"] = m.v, o["clip"] = m.pace.gait, o["along"] = m.s;
+    const auto room = room_of(m.horse);
+    o["length"] = room[0], o["width"] = room[1];
     list.push(o);
   }
   if (mounts_.empty()) ctx.records.erase("fauna.riders");

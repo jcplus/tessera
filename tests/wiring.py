@@ -23,9 +23,9 @@ def names(code, known):
 
 
 def helpers(known):
-    """Kernel functions and what each reads, through the functions it calls."""
+    """Shared functions and what each reads, through the functions it calls."""
     bodies = {}
-    for path in glob.glob(os.path.join(ROOT, "src", "kernel", "*.cpp")):
+    for path in [p for part in ("kernel", "plant") for p in glob.glob(os.path.join(ROOT, "src", part, "*.cpp"))]:
         for name, body in FUNCTION.findall(text([path])):
             if name not in ("height", "depth"):  # of the context, see CONTEXT
                 bodies[name] = bodies.get(name, "") + body

@@ -254,6 +254,15 @@ Mesh building(const Site& b, SolidParts* solid, double roof_snow) {
     const double pitch = frame.pitch, L = frame.l, A = frame.a;
     const bool along_x = frame.along_x;
     auto pt = [&](double l, double y, double a) -> P3 { return along_x ? P3{m.cx + l, y, m.cz + a} : P3{m.cx + a, y, m.cz + l}; };
+    // Single sheets turn their front away from the middle of the wing.
+    auto sheet = [&](std::vector<P3> v, uint32_t col) {
+      const P3 &p = v[0], &q = v[1], &r = v[2];
+      const double u[3] = {q[0] - p[0], q[1] - p[1], q[2] - p[2]}, w[3] = {r[0] - p[0], r[1] - p[1], r[2] - p[2]};
+      const double out = (u[1] * w[2] - u[2] * w[1]) * (p[0] - m.cx) + (u[2] * w[0] - u[0] * w[2]) * (p[1] - H / 2) + (u[0] * w[1] - u[1] * w[0]) * (p[2] - m.cz);
+      if (out < 0) std::reverse(v.begin(), v.end());
+      if (v.size() == 4) kit.quad(v[0], v[1], v[2], v[3], col);
+      else kit.tri(v[0], v[1], v[2], col);
+    };
     double top = H;
     if (roof == kGable || (compound && (m.role == 1 || m.role == 3) && roof == kHip)) {
       double e = std::max(.25, s.eave), g = std::min(e, .5), r = pitch * A / 2, yE = H - e * pitch;
@@ -269,13 +278,13 @@ Mesh building(const Site& b, SolidParts* solid, double roof_snow) {
       }
       for (int sd : {-1, 1}) {
         double a = sd * (A / 2 + e);
-        kit.quad(pt(l_e0, yE, a), pt(l_e1, yE, a), pt(l_r1, top, 0), pt(l_r0, top, 0), roof_col);
-        kit.quad(pt(l_e0, yE - .2, a), pt(l_e1, yE - .2, a), pt(l_e1, yE, a), pt(l_e0, yE, a), s.trim);
+        sheet({pt(l_e0, yE, a), pt(l_e1, yE, a), pt(l_r1, top, 0), pt(l_r0, top, 0)}, roof_col);
+        sheet({pt(l_e0, yE - .2, a), pt(l_e1, yE - .2, a), pt(l_e1, yE, a), pt(l_e0, yE, a)}, s.trim);
       }
-      if (cap0) kit.tri(pt(-L / 2, H, -A / 2), pt(-L / 2, H, A / 2), pt(-L / 2, top - .05, 0), upper);
-      if (cap1) kit.tri(pt(L / 2, H, -A / 2), pt(L / 2, H, A / 2), pt(L / 2, top - .05, 0), upper);
+      if (cap0) sheet({pt(-L / 2, H, -A / 2), pt(-L / 2, H, A / 2), pt(-L / 2, top - .05, 0)}, upper);
+      if (cap1) sheet({pt(L / 2, H, -A / 2), pt(L / 2, H, A / 2), pt(L / 2, top - .05, 0)}, upper);
       if (compound && m.role == 1 && roof == kHip)
-        kit.tri(pt(-(L / 2 + e), yE, -(A / 2 + e)), pt(-(L / 2 + e), yE, A / 2 + e), pt(l_r0, top, 0), roof_col);
+        sheet({pt(-(L / 2 + e), yE, -(A / 2 + e)), pt(-(L / 2 + e), yE, A / 2 + e), pt(l_r0, top, 0)}, roof_col);
       double rc = (l_r0 + l_r1) / 2, rl = l_r1 - l_r0;
       P3 c = pt(rc, 0, 0);
       kit.box(c[0], top - .12, c[2], along_x ? rl : .3, .24, along_x ? .3 : rl, roof_col);
@@ -284,9 +293,9 @@ Mesh building(const Site& b, SolidParts* solid, double roof_snow) {
       top = H + r;
       for (int sd : {-1, 1}) {
         double a = sd * (A / 2 + e);
-        kit.quad(pt(-L / 2 - e, yE, a), pt(L / 2 + e, yE, a), pt(ridge, top, 0), pt(-ridge, top, 0), roof_col);
-        kit.tri(pt(sd * (L / 2 + e), yE, -(A / 2 + e)), pt(sd * (L / 2 + e), yE, A / 2 + e), pt(sd * ridge, top, 0), roof_col);
-        kit.quad(pt(-L / 2 - e, yE - .18, a), pt(L / 2 + e, yE - .18, a), pt(L / 2 + e, yE, a), pt(-L / 2 - e, yE, a), s.trim);
+        sheet({pt(-L / 2 - e, yE, a), pt(L / 2 + e, yE, a), pt(ridge, top, 0), pt(-ridge, top, 0)}, roof_col);
+        sheet({pt(sd * (L / 2 + e), yE, -(A / 2 + e)), pt(sd * (L / 2 + e), yE, A / 2 + e), pt(sd * ridge, top, 0)}, roof_col);
+        sheet({pt(-L / 2 - e, yE - .18, a), pt(L / 2 + e, yE - .18, a), pt(L / 2 + e, yE, a), pt(-L / 2 - e, yE, a)}, s.trim);
       }
     } else {
       uint32_t parapet = std::string(s.id) == "desert" ? s.wall : s.trim;
@@ -396,7 +405,7 @@ Mesh building(const Site& b, SolidParts* solid, double roof_snow) {
   return m;
 }
 
-std::vector<Pane> panes(const Site& b) {
+std::vector<Pane> panes(const Site& b, bool doors) {
   std::vector<Pane> out;
   if (b.type == "tower" || b.type == "keep") {
     for (int f = 0; f < b.floors; ++f)
@@ -409,7 +418,7 @@ std::vector<Pane> panes(const Site& b) {
       const Mass& m = masses[mi];
       const Faces fc{m.cx, m.cz, m.w, m.d};
       for (const Opening& o : plan_for_mass(*k, s, masses, mi).open) {
-        if (o.kind == 1) continue;
+        if (o.kind == 1 && !doors) continue;
         const P3 at = fc.at(o.face, o.u, o.y + o.h / 2, (o.kind == 2 ? .04 : .035) - kPanelInset), on = fc.at(o.face, o.u, o.y + o.h / 2, 1.0 - kPanelInset);
         const double l = std::hypot(on[0] - at[0], on[2] - at[2]);
         out.push_back({at, {(on[0] - at[0]) / l, 0, (on[2] - at[2]) / l}, o.w / 2, o.h / 2, o.floor, o.kind == 2});

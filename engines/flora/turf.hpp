@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "tessera/kernel.hpp"
+#include "trodden.hpp"
 
 namespace tessera {
 
@@ -23,6 +24,7 @@ class Turf {
   // The blades around scene.eye; without an eye only the ground shows it.
   void present(Context& ctx, Scene& scene);
 
+  Trodden trodden;  // how it lies where someone went
   double reach = 1;  // share of the usual distances to which blades are drawn
 
  private:
@@ -30,11 +32,13 @@ class Turf {
   // which they come as the cover grows.
   struct Patch {
     Mesh mesh;
+    std::vector<uint8_t> part;    // of the metre, for the root of each triangle
     std::vector<uint32_t> until;  // indices up to each level of cover
     double most = 0;              // cover with all of them
   };
   const Patch& patch(int kind, int tall, int variant);
-  const Mesh& cut(int kind, int tall, int level, int variant);
+  // All of it, or only what grows on one part of the metre.
+  const Mesh& cut(int kind, int tall, int level, int variant, int part = -1);
   // What stands on each cell: see kStands.
   const std::vector<uint8_t>& stands(Context& ctx);
 
