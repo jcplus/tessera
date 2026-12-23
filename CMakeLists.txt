@@ -61,6 +61,17 @@ file(WRITE "${joint_tables}.new" "${joint_text}")
 configure_file("${joint_tables}.new" "${joint_tables}" COPYONLY)
 target_include_directories(tessera_kernel PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 
+# The standard human and the standard horse: compiled in as byte arrays.
+foreach(who human horse)
+  set(base_out "${CMAKE_CURRENT_BINARY_DIR}/${who}_base.inc")
+  set(base_file "${CMAKE_CURRENT_SOURCE_DIR}/src/body/${who}.bin")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${base_file}")
+  file(READ "${base_file}" base_hex HEX)
+  string(REGEX REPLACE "(..)" "0x\\1," base_bytes "${base_hex}")
+  file(WRITE "${base_out}.new" "static constexpr unsigned char k_${who}_base[] = {${base_bytes}0};\n")
+  configure_file("${base_out}.new" "${base_out}" COPYONLY)
+endforeach()
+
 # Fauna species table: data file compiled in as a byte array.
 set(species_table "${CMAKE_CURRENT_BINARY_DIR}/species_table.inc")
 set(species_file "${CMAKE_CURRENT_SOURCE_DIR}/engines/fauna/species.json")

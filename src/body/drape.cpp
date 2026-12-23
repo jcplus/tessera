@@ -60,37 +60,10 @@ void Drape::lock(int owner, int joint, V3 root, V3 dir, double length, int count
   ribbons_.push_back(std::move(r));
 }
 
-void Drape::cloth(int owner, int joint, V3 root, V3 across, V3 dir, double wide, double length, int rows, const float color[3]) {
-  rows = std::max(3, rows);
-  const V3 a = unit(across), d = unit(dir);
-  constexpr int kCols = 3;
-  const double seg = length / (rows - 1), gap = wide / (kCols - 1);
-  Sheet s{int(points_.size()), rows, {color[0], color[1], color[2]}};
-  for (int i = 0; i < rows; ++i)
-    for (int k = 0; k < kCols; ++k) {
-      Point p;
-      p.owner = owner, p.joint = joint;
-      p.rest = root + a * (gap * (k - 1)) + d * (seg * i);
-      p.pinned = i == 0;
-      p.air = .8f;
-      points_.push_back(p);
-    }
-  auto id = [&](int i, int k) { return s.first + i * kCols + k; };
-  auto tie = [&](int p, int q, float keep) { links_.push_back({p, q, float(len(points_[size_t(q)].rest - points_[size_t(p)].rest)), keep}); };
-  for (int i = 0; i < rows; ++i)
-    for (int k = 0; k < kCols; ++k) {
-      if (k + 1 < kCols) tie(id(i, k), id(i, k + 1), 1);
-      if (i + 1 < rows) tie(id(i, k), id(i + 1, k), 1);
-      if (i + 1 < rows && k + 1 < kCols) tie(id(i, k), id(i + 1, k + 1), .5f), tie(id(i, k + 1), id(i + 1, k), .5f);
-      if (i + 2 < rows) tie(id(i, k), id(i + 2, k), .1f);
-    }
-  sheets_.push_back(s);
-}
-
 void Drape::guard(int owner, int joint, V3 centre, double radius) { guards_.push_back({owner, joint, centre, radius}); }
 
 void Drape::clear() {
-  points_.clear(), links_.clear(), ribbons_.clear(), sheets_.clear(), guards_.clear();
+  points_.clear(), links_.clear(), ribbons_.clear(), guards_.clear();
   placed_ = false;
 }
 
@@ -122,7 +95,7 @@ void Drape::step(double dt, const std::vector<const Skin*>& skins, const std::ve
         continue;
       }
       const V3 v = (p.at - p.before) * (1 / h);
-      // Eddies in the wake: the air is not the same along a lock or a flag.
+      // Eddies in the wake: the air is not the same all along a lock.
       const V3 eddy{noise3({p.at.x * 1.7, p.at.y * 1.7, time_ * 6}) - .5, noise3({p.at.y * 1.7, p.at.z * 1.7, time_ * 6 + 19}) - .5,
                     noise3({p.at.z * 1.7, p.at.x * 1.7, time_ * 6 + 37}) - .5};
       const V3 rel = wind - v;
@@ -181,20 +154,6 @@ Mesh Drape::mesh(const std::string& name) const {
       const uint32_t a = first + i * 2;
       b.m.indices.insert(b.m.indices.end(), {a, a + 1, a + 3, a, a + 3, a + 2});
     }
-  }
-  for (const Sheet& s : sheets_) {
-    const uint32_t first = uint32_t(b.m.positions.size() / 3);
-    for (int i = 0; i < s.rows * 3; ++i) {
-      const V3 at = points_[size_t(s.first + i)].at;
-      double c[3];
-      shade(s.color, i % 3 == 1 ? 1.1 : .9, c);
-      b.vertex(at.x, at.y, at.z, c);
-    }
-    for (int i = 0; i + 1 < s.rows; ++i)
-      for (int k = 0; k < 2; ++k) {
-        const uint32_t a = first + uint32_t(i * 3 + k);
-        b.m.indices.insert(b.m.indices.end(), {a, a + 1, a + 4, a, a + 4, a + 3});
-      }
   }
   b.m.double_sided = true;
   return std::move(b.m);

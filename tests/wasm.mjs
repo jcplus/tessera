@@ -67,7 +67,7 @@ assert(step < 18, step);  // with room for a busy machine
 const shown = median(5, () => { sea.tick(.05), sea.call("present", { engines: ["hydro"] }); }) - step;
 sea.call("present", { engines: ["weather"], meshes: ["raindrop"] });
 const drops = sea.view("raindrop", "instances"), faces = sea.view("water", "indices");
-assert(drops.count > 100 && drops.comps === 17 && drops.values instanceof Float32Array);
+assert(drops.count > 100 && drops.comps === 19 && drops.values instanceof Float32Array);
 assert(faces.values instanceof Uint32Array && faces.values.length > 193 * 193 * 5);
 console.log("the sea to draw: " + shown.toFixed(1) + " ms");
 assert(shown < 20, shown);

@@ -18,6 +18,11 @@ struct Joint {
   std::string name;
   int parent = -1;
   float offset[3] = {0, 0, 0};  // rest position relative to the parent
+  // A helper follows `share` of the turn of joint `driver` about `axis`, so
+  // that a limb twists along its length. Clips hold its rotation already.
+  int driver = -1;
+  float share = 0;
+  float axis[3] = {0, 1, 0};
 };
 struct Clip {
   std::string name;
@@ -68,6 +73,8 @@ struct Mesh {
   bool double_sided = false;
   bool casts_shadow = true;  // false for rain, snow and other effects
   bool glows = false;        // colours are light it gives off, in any light
+  bool thin = false;         // light passes through, as in blades of grass: both sides are lit by the normals as they are
+  bool steady = false;       // its instances never travel: one at another place is another one
   std::shared_ptr<const Skin> skin;  // set for rigged meshes
   void compute_normals();
 };
@@ -81,6 +88,7 @@ struct Instance {
   float film = 0;              // added to the film of the mesh
   float lean_x = 0, lean_z = 0;  // metres by which wind pushes the top aside
   float foot_l = 0, foot_r = 0;  // ground height offset (m) under left/right feet for biped IK
+  float rise_x = 0, rise_z = 0;  // slope it lies on: metres up for each metre along x and z
 };
 
 // Something that shines at night: a lit pane or a lamp. `color` is what the eye
@@ -119,6 +127,9 @@ struct Scene {
   // What the asker can do with; empty for all. A name that ends in * stands
   // for all that begin so. Engines may leave out the rest, but need not.
   std::vector<std::string> engines, names;
+  // Where it is looked at from, if known, for what is drawn finer near by.
+  bool has_eye = false;
+  double eye[3] = {0, 0, 0};
   bool from_engine(const std::string& id) const;
   bool wants(const std::string& name) const;
   std::string from;  // the engine at work

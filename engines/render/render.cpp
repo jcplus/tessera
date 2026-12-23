@@ -106,6 +106,8 @@ struct Map {
 };
 static_assert(sizeof(Map) == 64);
 
+constexpr float kThin = 2;  // added to the roughness of thin meshes, whose normals are never turned round
+
 constexpr float kReach[4] = {.5f, 1.3f, 3.2f, 8};  // metres at which the sky is probed
 
 const std::string kMetal = std::string(R"(
@@ -121,15 +123,23 @@ struct Inst { float4 r0, r1, r2, r3; };
 // eye.w: the gain of the exposure.
 struct U { float4x4 vp; float4 eye; float4 sun; float4 sky; float4 ground; float4 sunc; float4 fog; Map open; float4 window; float4 slant; float4 even; float4 gas; float4 haze; float4 rim; };
 struct V { float4 pos [[position]]; float3 n; float3 c; float3 w; float3 face [[flat]]; float film; float4 mat; };
+// The slope an instance lies on, packed as in InstData.
+static float2 rise(float slope) {
+  if (slope <= 0.0) return float2(0);
+  float a = floor(slope / 4096.0);
+  return (float2(a, slope - a * 4096.0) - 2048.0) / 512.0;
+}
 static float3 world_pos(device const float* v, uint id, Inst in) {
   float3 p = float3(v[id * 14], v[id * 14 + 1], v[id * 14 + 2]) * in.r1.xyz;
   float rx = in.r0.w * p.x + in.r1.w * p.z, rz = -in.r1.w * p.x + in.r0.w * p.z;
   p = float3(rx + in.r0.x, p.y + in.r0.y, rz + in.r0.z);
+  float up = dot(rise(in.r3.w), float2(rx, rz));
   if (in.r3.z > 0.0 && p.y - in.r0.y > 0.0) {
     float lean = in.r3.x * in.r3.x + in.r3.y * in.r3.y;
     float u = min(1.0, (p.y - in.r0.y) / in.r3.z), bent = u * u * (1.5 - 0.5 * u);
     p.x += in.r3.x * bent; p.z += in.r3.y * bent; p.y -= 0.6 * lean / in.r3.z * bent * bent / max(u, 0.05);
   }
+  p.y += up;
   return p;
 }
 static float3 world_norm(device const float* v, uint id, Inst in) {
@@ -141,6 +151,7 @@ static float3 world_norm(device const float* v, uint id, Inst in) {
     float u = min(1.0, py / in.r3.z), by = (3.0 * u - 1.5 * u * u) / in.r3.z;
     n.y -= by * (n.x * in.r3.x + n.z * in.r3.y);
   }
+  n.xz -= rise(in.r3.w) * n.y;
   return n;
 }
 static float3 project(constant Map& m, float3 p) { return float3(dot(m.x.xyz, p) + m.x.w, dot(m.y.xyz, p) + m.y.w, dot(m.z.xyz, p) + m.z.w); }
@@ -205,7 +216,8 @@ fragment float4 fs(V i [[stage_in]], constant U& u [[buffer(1)]], device const f
   float4 fog = mist(around, u.eye.xyz, -normalize(toEye), length(toEye), u.sun.xyz);
   if (dot(i.n, i.n) < 1e-6) return float4(pow(clamp(((i.c + far * f) * fog.w + fog.rgb) * u.eye.w, 0.0, 1.0), float3(1 / 2.2)), 1);
   float3 n = normalize(i.n);
-  if (dot(n, i.face) * dot(i.face, toEye) < 0) n = -n;
+  if (i.mat.x > 1.5) i.mat.x -= 2;  // thin, see kThin
+  else if (dot(n, i.face) * dot(i.face, toEye) < 0) n = -n;
   float cloud = cloudlit(u, clouds, i.w), shade = dot(n, u.sun.xyz) > 0 ? sunlit(sunmap, i.w, n) : 0.0;
   // Light thrown back by the ground falls on what faces down and comes from
   // whatever hides the sky. In shadow only what the sky gave is left of it.
@@ -367,7 +379,15 @@ class Render : public Engine {
     float x = 0, y = 0, z = 0, c = 1;       // pos + cos(yaw)
     float sx = 1, sy = 1, sz = 1, sn = 0;   // scale + sin(yaw)
     float r = 1, g = 1, b = 1, film = 0;    // tint + extra film
-    float lean_x = 0, lean_z = 0, tall = 0, pad = 0;
+    float lean_x = 0, lean_z = 0, tall = 0;
+    // Slope along x and z in steps of 1/512, 12 bits each in a whole number; 0 for level.
+    float slope = 0;
+    void lie(float along_x, float along_z) {
+      auto part = [](float v) { return std::floor(std::clamp(v, -3.9f, 3.9f) * 512 + 2048.5f); };
+      slope = along_x == 0 && along_z == 0 ? 0 : part(along_x) * 4096 + part(along_z);
+    }
+    float rise_x() const { return slope > 0 ? (std::floor(slope / 4096) - 2048) / 512 : 0; }
+    float rise_z() const { return slope > 0 ? (slope - std::floor(slope / 4096) * 4096 - 2048) / 512 : 0; }
   };
   static_assert(sizeof(InstData) == 64);
 
@@ -380,7 +400,7 @@ class Render : public Engine {
       const float u = std::min(1.f, (y - in.y) / in.tall), bent = u * u * (1.5f - .5f * u);
       x += in.lean_x * bent, z += in.lean_z * bent, y -= .6f * lean / in.tall * bent * bent / std::max(u, .05f);
     }
-    out[0] = x, out[1] = y, out[2] = z;
+    out[0] = x, out[1] = y + in.rise_x() * rx + in.rise_z() * rz, out[2] = z;
   }
   static inline void xform_vertex(const float* src, const InstData& in, float dst[kVertex]) {
     float x = src[0] * in.sx, y = src[1] * in.sy, z = src[2] * in.sz;
@@ -395,8 +415,9 @@ class Render : public Engine {
       x += in.lean_x * bent, z += in.lean_z * bent, y -= .6f * lean / in.tall * bent * bent / std::max(u, .05f);
       ny -= by * (nx * in.lean_x + nz * in.lean_z);
     }
-    dst[0] = x, dst[1] = y, dst[2] = z;
-    dst[3] = nx, dst[4] = ny, dst[5] = nz;
+    const float up_x = in.rise_x(), up_z = in.rise_z();
+    dst[0] = x, dst[1] = y + up_x * rx + up_z * rz, dst[2] = z;
+    dst[3] = nx - up_x * ny, dst[4] = ny, dst[5] = nz - up_z * ny;
     dst[6] = src[6] * in.r, dst[7] = src[7] * in.g, dst[8] = src[8] * in.b;
     dst[9] = src[9] + in.film;
     dst[10] = src[10], dst[11] = src[11], dst[12] = src[12], dst[13] = src[13];
@@ -448,7 +469,7 @@ class Render : public Engine {
             reach = std::max(reach, std::hypot(double(m.positions[i]), double(m.positions[i + 1]), double(m.positions[i + 2])));
           std::map<PoseKey, std::vector<InstData>> buckets;
           for (const Instance& s : it->second) {
-            double r = reach * std::max({s.sx, s.sy, s.sz}) + 1 + std::hypot(s.lean_x, s.lean_z);
+            double r = reach * std::max({s.sx, s.sy, s.sz}) * (1 + std::hypot(s.rise_x, s.rise_z)) + 1 + std::hypot(s.lean_x, s.lean_z);
             if (in_view(s, r)) buckets[pose_key(m, s)].push_back(pack_inst(m, s));
             else if (casts) hidden_.push_back({&m, &s, r});
           }
@@ -530,7 +551,7 @@ class Render : public Engine {
       in.x = s.x, in.y = s.y, in.z = s.z, in.c = std::cos(s.yaw);
       in.sx = s.sx, in.sy = s.sy, in.sz = s.sz, in.sn = std::sin(s.yaw);
       in.r = s.r, in.g = s.g, in.b = s.b, in.film = s.film;
-      in.lean_x = s.lean_x, in.lean_z = s.lean_z;
+      in.lean_x = s.lean_x, in.lean_z = s.lean_z, in.lie(s.rise_x, s.rise_z);
       const float lean = s.lean_x * s.lean_x + s.lean_z * s.lean_z;
       in.tall = lean > 0 ? top_of(m) * s.sy : 0;
       wet |= s.film > 0;
@@ -568,7 +589,7 @@ class Render : public Engine {
         slot.bounds.lo[0] = std::min(slot.bounds.lo[0], x), slot.bounds.hi[0] = std::max(slot.bounds.hi[0], x);
         slot.bounds.lo[1] = std::min(slot.bounds.lo[1], y), slot.bounds.hi[1] = std::max(slot.bounds.hi[1], y);
         slot.bounds.lo[2] = std::min(slot.bounds.lo[2], z), slot.bounds.hi[2] = std::max(slot.bounds.hi[2], z);
-        vertices.insert(vertices.end(), {x, y, z, nx, ny, nz, r, g, b, has_f ? m.film[idx] : 0.f, mat[0], mat[1], mat[2], mat[3]});
+        vertices.insert(vertices.end(), {x, y, z, nx, ny, nz, r, g, b, has_f ? m.film[idx] : 0.f, mat[0] + (m.thin ? kThin : 0), mat[1], mat[2], mat[3]});
       }
       slots_.emplace(std::make_pair(&m, key), slot);
       return slot;
@@ -813,7 +834,8 @@ class Render : public Engine {
     float u[3] = {t1[0] - t[0], t1[1] - t[1], t1[2] - t[2]}, v[3] = {t2[0] - t[0], t2[1] - t[1], t2[2] - t[2]};
     float face[3] = {u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]};
     auto dot = [](const float* x, const float* y) { return x[0] * y[0] + x[1] * y[1] + x[2] * y[2]; };
-    if (dot(n, face) * dot(face, eye) < 0) n[0] = -n[0], n[1] = -n[1], n[2] = -n[2];
+    if (a[10] > 1.5f) a[10] -= kThin;
+    else if (dot(n, face) * dot(face, eye) < 0) n[0] = -n[0], n[1] = -n[1], n[2] = -n[2];
     const float far = std::sqrt(dot(eye, eye)), d = far * L.density;
     float air[3];
     L.air(-dot(eye, L.sun) / std::max(far, 1e-6f), air);
@@ -1497,9 +1519,6 @@ class Render : public Engine {
     if (cloud_scale < 1 || cloud_scale > 8) throw Error("cloud_scale must be 1..8");
     double occlusion = a.num("occlusion", .75);
     if (!(occlusion >= 0 && occlusion <= 1)) throw Error("occlusion must be 0..1");
-    Scene scene;
-    if (ctx.gather) ctx.gather(scene);
-    if (scene.meshes.empty()) present(ctx, scene);
     double centre = (n - 1) / 2.0, mean = 0;
     if (const Channel* h = ctx.find("terrain.height")) {
       for (float v : h->data) mean += v;
@@ -1514,6 +1533,10 @@ class Render : public Engine {
     double dist = a.num("distance", n * 1.2), aspect = double(fr.w) / fr.h;
     bool ortho_view = a.text("projection", "perspective") == "orthographic";
     double eye[3] = {target[0] + dist * std::cos(pitch) * std::sin(yaw), target[1] + dist * std::sin(pitch), target[2] + dist * std::cos(pitch) * std::cos(yaw)};
+    Scene scene;
+    scene.has_eye = true, std::copy(eye, eye + 3, scene.eye);
+    if (ctx.gather) ctx.gather(scene);
+    if (scene.meshes.empty()) present(ctx, scene);
     double up[3] = {0, 1, 0};
     if (std::fabs(pitch) > 89.5 * M_PI / 180) up[0] = 0, up[1] = 0, up[2] = -1;
     M4 view = look_at(eye, target, up);

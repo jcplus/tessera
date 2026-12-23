@@ -121,8 +121,10 @@ void solve_foot_ik(const Skin& skin, Pose& pose, float foot_l, float foot_r) {
     const float cos_g = std::max(-1.f, std::min(1.f, (L1 * L1 + L2 * L2 - D * D) / (2.f * L1 * L2)));
     const float beta = std::acos(cos_b);
     const float knee_bend = 3.14159265f - std::acos(cos_g);
-    const float thigh_pitch = -(alpha + beta);
-    const float shin_pitch = knee_bend;
+    // The bones do not hang quite straight at rest.
+    const float rest1 = std::atan2(o1[2], -o1[1]), rest2 = std::atan2(o2[2], -o2[1]);
+    const float thigh_pitch = rest1 - (alpha + beta);
+    const float shin_pitch = knee_bend + rest2 - rest1;
     const float foot_pitch = -(thigh_pitch + shin_pitch);
     set_pitch_q(thigh_pitch, &pose.local[size_t(jh) * 4]);
     set_pitch_q(shin_pitch, &pose.local[size_t(jk) * 4]);
@@ -131,6 +133,15 @@ void solve_foot_ik(const Skin& skin, Pose& pose, float foot_l, float foot_r) {
 
   solve_leg(tl, sl, fl, foot_l);
   solve_leg(tr, sr, fr, foot_r);
+  for (size_t j = 0; j < n; ++j) {
+    const Joint& jt = skin.joints[j];
+    if (jt.driver < 0) continue;
+    const float* q = &pose.local[size_t(jt.driver) * 4];
+    const float a = 2 * std::atan2(q[0] * jt.axis[0] + q[1] * jt.axis[1] + q[2] * jt.axis[2], q[3]);
+    const float h = std::remainder(a, 6.2831853f) * jt.share * .5f;
+    for (int k = 0; k < 3; ++k) pose.local[j * 4 + size_t(k)] = jt.axis[k] * std::sin(h);
+    pose.local[j * 4 + 3] = std::cos(h);
+  }
   rebuild_world(skin, pose);
 }
 

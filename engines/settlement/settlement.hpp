@@ -9,7 +9,7 @@
 // Files: settlement.cpp (ops, records, presentation), develop.cpp (whole
 // places), lots.cpp (land between the roads), place.cpp (single roads and
 // buildings, castles), roads.cpp (routes), roadbed.cpp (cut and fill under
-// roads), bridges.cpp (river crossings), pavement.cpp (road surfaces),
+// roads), bridges.cpp (river crossings), flags.cpp (flags and banners), pavement.cpp (road surfaces),
 // lights.cpp (windows and street lamps at night), sites.cpp (records,
 // footprints, massing, facade plan), buildings.cpp (geometry), ground.cpp
 // (ground checks and levelling).
@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "roadbed.hpp"
+#include "tessera/body/garment.hpp"
 #include "tessera/kernel.hpp"
 
 namespace tessera::settlement {
@@ -388,6 +389,12 @@ class Settlement : public Engine {
   static void build_colliders(Context& ctx);
 #endif
   double since_ = 1;  // seconds since the crossings were looked at
+  // The cloth of settlement.flags, made anew when the list changes.
+  std::vector<body::Flag> flags_;
+  std::string flown_;
+  static Json raise(Context& ctx, const Json& a, int group);
+  void fly(Context& ctx, double dt);
+  void present_flags(Context& ctx, Scene& scene);
   static bool span_water(Context& ctx, const std::vector<Road>& roads);
   static std::vector<Site> read_sites(Context& ctx);
   static std::vector<Road> read_roads(Context& ctx);

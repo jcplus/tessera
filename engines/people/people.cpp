@@ -12,13 +12,14 @@
 
 #include "people_schedules.inc"
 #include "tessera/body/body.hpp"
+#include "tessera/body/garment.hpp"
 #include "tessera/body/joints.hpp"
 #include "tessera/kernel.hpp"
 
 namespace tessera {
 namespace {
 
-constexpr size_t kMax = 2000;
+constexpr size_t kMax = 2000, kLoose = 16;  // people; those with loose clothes on
 const char* kHomes[] = {"house", "farmhouse", "terrace", "shop", "inn", "apartment"};
 constexpr int kLooks = 16;
 
@@ -75,6 +76,10 @@ struct Person {
   double wait = 0;
   double down = 0;        // seconds to lie yet
   double retry = -1e9;    // when to look again for a way that was not there
+  std::string held;       // clip it stays in, where it is; empty: goes about its day
+  std::vector<body::Garment> worn;  // loose clothes
+  std::shared_ptr<body::Outfit> outfit;
+  body::Stance stood;     // where the outfit saw it last
 };
 
 // A pool of looks: 0..8 adults, 9..12 elders, 13..15 children.
@@ -90,8 +95,9 @@ std::vector<Design> make_looks(uint32_t seed) {
   for (int i = 0; i < kLooks; ++i) {
     Design d = body::preset(kinds[i]);
     auto jitter = [&](const char* name, double amount, double lo, double hi) { d.values[name] = clamp(d.get(name) + (r() - .5) * 2 * amount, lo, hi); };
-    jitter("height", .06 * d.get("height") / 1.75, .9, 2.2);
-    jitter("build", .15, 0, 1), jitter("weight", .15, 0, 1), jitter("hair", .2, 0, 1);
+    d.values["height"] = body::stature(d) * (1 + (r() - .5) * .08);
+    jitter("muscle", .15, 0, 1), jitter("weight", .15, 0, 1), jitter("hair", .2, 0, 1);
+    for (int k = 1; k <= 6; ++k) jitter(("face" + std::to_string(k)).c_str(), 1.5, -4, 4);
     d.values["sleeves"] = r() < .7 ? 1 : 0;
     d.colors["shirt"] = shirts[size_t(r() * std::size(shirts)) % std::size(shirts)];
     d.colors["trousers"] = trousers[size_t(r() * std::size(trousers)) % std::size(trousers)];
@@ -139,9 +145,17 @@ class People : public Engine {
     o["reset"] = op_spec("Remove everyone.", Json::object());
     o["populate"] = op_spec("Give every home its household: adults with reachable workplaces and occupations, plus children and elders in larger homes.", Json::parse(R"({"per_home":"people per home, default 2","max":"cap, default 400","seed":"default world seed"})"));
     o["spawn"] = op_spec("Add visitors without a home who wander around a point.", Json::parse(R"({"x":"metres","z":"metres","count":"default 1"})"));
+    o["wear"] = op_spec("Dress a person in clothes that hang loose: they lie on the body and on each other, swing as it moves and stream in the wind. At most 16 people at a time.",
+                        Json::parse(R"J({"person":"index into people.agents, default 0","garments":"list of at most 4 {kind: cape|scarf|skirt|sash, fabric: from people.fabrics, default cotton, color: sRGB, length: 0.4..1.6 of the usual, width: 0.5..1.6 of the usual}; empty takes them off"})J"));
+    o["hold"] = op_spec("Keep a person in place in one clip, or let them go about their day again.",
+                        Json::parse(R"J({"person":"index into people.agents, default 0","clip":"idle|walk|run|work|wave|sit|lie|ride, or false to let go","yaw":"degrees to turn to, optional"})J"));
+    o["fabrics"] = op_spec("Kinds of loose clothes and the fabrics they are cut from: weight, thickness, give under 100 N/m along and across, resistance to shear and bending, friction. With a wind, also how far from upright a strip of each leans that hangs by its end in even air, and its longest thread.",
+                           Json::parse(R"J({"wind":"m/s, 0..20, optional","length":"of the strip, 0.2..2 m, default 0.8","fabric":"only this one"})J"));
     o["stats"] = op_spec("Counts by activity, household, age group, occupation and outdoor share.", Json::object());
     o["looks"] = op_spec("Read or replace the pool of looks people are drawn from (biped bodies). Returns the pool and the biped catalogue.",
                          Json::parse(R"J({"bodies":"list of preset names or {preset|archetype:\"biped\", params, colors}","reset":"bool: back to the pool made from the world seed"})J"));
+    o["measure"] = op_spec("Girths and lengths of a biped in metres, standing straight and undressed: what its parameters ask for and what the body has.",
+                           Json::parse(R"J({"body":"preset name or {preset|archetype:\"biped\", params}"})J"));
     o["schedule"] = op_spec("The data-driven day plan by age group, occupation map and current weather/season adjustments.", Json::object());
     o["joints"] = op_spec("The biped joint table: every joint's degrees of freedom about anatomical axes in degrees from the default pose, with range, comfort angle and stiffness (null where not yet set), the couplings between them and the counts still unset.",
                           Json::object());
@@ -256,6 +270,10 @@ class People : public Engine {
       return out;
     }
     if (op == "stats") return stats();
+    if (op == "measure") {
+      if (!a.has("body")) throw Error("measure needs a body");
+      return body::measures(body::read(a.get("body")));
+    }
     if (op == "joints") return body::joint_table("biped");
     if (op == "passive") return body::passive_state("biped", a.get("pose"));
     if (op == "looks") {
@@ -269,6 +287,7 @@ class People : public Engine {
         }
         looks_ = pool, custom_ = true;
       } else if (a.flag("reset", false)) looks_.clear(), custom_ = false;
+      for (Person& e : people_) e.outfit.reset();  // it was cut for the body they had
       if (looks_.empty()) looks_ = make_looks(uint32_t(ctx.seed));
       Json r = Json::object(), list = Json::array();
       for (const auto& d : looks_) list.push(d.describe());
@@ -276,6 +295,34 @@ class People : public Engine {
       r["biped"] = body::describe_archetypes().get("biped");
       return r;
     }
+    if (op == "wear") {
+      Person& e = person_of(a);
+      std::vector<body::Garment> worn = body::read_garments(a.get("garments"));
+      const auto dressed = std::count_if(people_.begin(), people_.end(), [&](const Person& p) { return &p != &e && !p.worn.empty(); });
+      if (!worn.empty() && size_t(dressed) >= kLoose) throw Error("at most 16 people with loose clothes on");
+      e.worn = std::move(worn), e.outfit.reset();
+      Json out = Json::object(), list = Json::array();
+      for (const auto& g : e.worn) list.push(body::describe(g));
+      out["person"] = int(&e - people_.data()), out["garments"] = list;
+      return out;
+    }
+    if (op == "hold") {
+      Person& e = person_of(a);
+      const Json& c = a.get("clip");
+      std::string clip;
+      if (!(c.is_bool() && !c.boolean())) {
+        clip = c.is_string() ? c.string() : "";
+        if (clip.empty() || body::cached(body::preset("man"), 2)->skin->clip(clip) < 0) throw Error("unknown clip '" + clip + "'");
+      }
+      if (a.has("yaw")) e.yaw = a.num("yaw", 0) * M_PI / 180;
+      e.held = clip, e.vx = e.vz = 0;
+      if (!clip.empty()) e.activity = "idle", e.path.clear(), e.use_flow = false, e.intent = {e.x, e.z, 0, Posture::kStand};
+      publish(ctx);
+      Json out = Json::object();
+      out["person"] = int(&e - people_.data()), out["clip"] = clip.empty() ? Json(false) : Json(clip);
+      return out;
+    }
+    if (op == "fabrics") return fabrics(a);
     if (op == "schedule") {
       Json r = schedule_json_;
       WeatherCond wc = read_weather(ctx);
@@ -325,6 +372,10 @@ class People : public Engine {
           continue;
         }
       }
+      if (!e.held.empty()) {
+        ag.active = false;
+        continue;
+      }
       plan_step(ctx, e, hour, scale, dt, wc, r, px, pz);
       bool fleeing = false;
       for (const auto& fl : fires) {
@@ -371,6 +422,7 @@ class People : public Engine {
                   : Posture::kStand;
       e.intent = {e.gx, e.gz, spd, pos};
     }
+    clothe(ctx, dt);
     if (clock_ - published_ >= .2 || ctx.records.count("physics.bodies")) publish(ctx);
     return false;
   }
@@ -380,32 +432,39 @@ class People : public Engine {
     bool any = std::any_of(people_.begin(), people_.end(), [](const Person& e) { return e.activity != "home"; });
     if (!any) return;
     if (looks_.empty()) looks_ = make_looks(uint32_t(ctx.seed));
-    std::vector<bool> used(looks_.size());
-    for (const auto& e : people_)
-      if (e.activity != "home") used[size_t(e.look) % looks_.size()] = true;
-    for (size_t k = 0; k < looks_.size(); ++k) {
-      if (!used[k]) continue;
-      Mesh m = *body::cached(looks_[k]);
-      m.name = "person_" + std::to_string(k);
-      m.material = {.85f, 0, .55f, .15f};  // cloth sheen
+    // As fine as it is seen: the nearest few whole, a crowd coarse.
+    const auto level_of = [&](const Person& e) {
+      if (!scene.has_eye) return 1;
+      const double d = std::hypot(e.x - scene.eye[0], e.y + 1 - scene.eye[1], e.z - scene.eye[2]);
+      return d < 4 ? 0 : d < 13 ? 1 : 2;
+    };
+    std::map<std::pair<size_t, int>, std::vector<size_t>> seen;
+    for (size_t i = 0; i < people_.size(); ++i)
+      if (people_[i].activity != "home") seen[{size_t(people_[i].look) % looks_.size(), level_of(people_[i])}].push_back(i);
+    for (const auto& [which, who] : seen) {
+      Mesh m = *body::cached(looks_[which.first], which.second);
+      m.name = "person_" + std::to_string(which.first) + (which.second == 1 ? "" : which.second == 0 ? "_near" : "_far");
       auto& list = scene.instances[m.name];
-      for (size_t i = 0; i < people_.size(); ++i) {
+      for (size_t i : who) {
         const Person& e = people_[i];
-        if (e.activity == "home" || size_t(e.look) % looks_.size() != k) continue;
         Instance in;
         // Sample ground under left (+X local) and right (-X local) feet for two-bone leg IK.
-        const double lx = std::cos(e.yaw) * .13, lz = -std::sin(e.yaw) * .13;
+        const double lx = std::cos(e.yaw) * .1, lz = -std::sin(e.yaw) * .1;
         const double y_l = nav::walk_height(ctx, e.x + lx, e.z + lz);
         const double y_r = nav::walk_height(ctx, e.x - lx, e.z - lz);
         in.x = float(e.x), in.y = float(e.y), in.z = float(e.z), in.yaw = float(e.yaw);
         if (e.down <= 0) in.foot_l = float(clamp(y_l - e.y, -.45, .45)), in.foot_r = float(clamp(y_r - e.y, -.45, .45));
         double t = clock_ + i * 1.37;
-        in.clip = m.skin->clip(clip_of(e.intent, t));
+        in.clip = m.skin->clip(clip_name(e, t));
         in.time = float(t);
         list.push_back(in);
       }
       scene.add(std::move(m));
     }
+    MeshBuilder sewn;
+    for (const Person& e : people_)
+      if (e.activity != "home" && e.outfit && e.outfit->dressed()) e.outfit->draw(sewn);
+    if (!sewn.m.indices.empty()) scene.add(sewn.done("people.cloth"));
   }
 
   Json save(const Context&) const override {
@@ -415,7 +474,10 @@ class People : public Engine {
       o.push(e.activity), o.push(e.goal), o.push(double(e.household)), o.push(double(e.workplace));
       o.push(e.age), o.push(e.occupation), o.push(e.rain_tol), o.push(e.down);
       for (double v : {e.vx, e.vz, e.gx, e.gz, std::max(-1.0, e.retry), double(e.next)}) o.push(v);
-      o.push(e.use_flow), o.push(Json::list(e.path));
+      o.push(e.use_flow), o.push(Json::list(e.path)), o.push(e.held);
+      Json worn = Json::array();
+      for (const auto& g : e.worn) worn.push(body::describe(g));
+      o.push(worn);
       list.push(o);
     }
     s["people"] = list, s["clock"] = clock_;
@@ -442,6 +504,7 @@ class People : public Engine {
           e.down = o[18].number(), e.vx = o[19].number(), e.vz = o[20].number(), e.gx = o[21].number(), e.gz = o[22].number(), e.retry = o[23].number();
           for (const Json& k : o[26].items()) e.path.push_back(std::clamp(int(k.number()), 0, ctx.n * ctx.n - 1));
           e.next = std::min(size_t(std::max(0., o[24].number())), e.path.size()), e.use_flow = o[25].boolean();
+          if (o.size() >= 29) e.held = o[27].string(), e.worn = body::read_garments(o[28]);
         }
       } else {
         e.household = e.home;
@@ -456,6 +519,82 @@ class People : public Engine {
   }
 
  private:
+  Person& person_of(const Json& a) {
+    const int i = a.integer("person", 0);
+    if (i < 0 || size_t(i) >= people_.size()) throw Error("no person of that number");
+    return people_[size_t(i)];
+  }
+  static std::string clip_name(const Person& e, double t) { return e.held.empty() || e.down > 0 ? clip_of(e.intent, t) : e.held; }
+
+  // Loose clothes go with the body and the air.
+  void clothe(Context& ctx, double dt) {
+    if (std::none_of(people_.begin(), people_.end(), [](const Person& e) { return !e.worn.empty(); })) return;
+    if (looks_.empty()) looks_ = make_looks(uint32_t(ctx.seed));
+    const auto it = ctx.records.find("weather.state");
+    const Json weather = it == ctx.records.end() ? Json() : it->second;
+    const Gusts gusts(weather);
+    const double to = weather.is_object() ? weather.num("wind_dir", 0) : 0, blow = weather.is_object() ? weather.num("wind_speed", 0) : 0;
+    const int parts = std::max(1, int(std::ceil(dt / .02 - 1e-9)));
+    for (size_t i = 0; i < people_.size(); ++i) {
+      Person& e = people_[i];
+      if (e.worn.empty()) continue;
+      if (e.activity == "home") {
+        e.outfit.reset();
+        continue;
+      }
+      const Design& d = looks_[size_t(e.look) % looks_.size()];
+      const auto mesh = body::cached(d, 2);
+      const body::Stance now{e.x, e.y, e.z, e.yaw};
+      if (!e.outfit) e.outfit = std::make_shared<body::Outfit>(d, e.worn), e.stood = now;
+      const double far = std::hypot(now.x - e.stood.x, now.y - e.stood.y, now.z - e.stood.z);
+      if (far > 1 + 10 * dt) e.outfit->carry(now), e.stood = now;  // set down elsewhere
+      const V3 air = V3{std::cos(to), 0, std::sin(to)} * (blow * gusts.wind(e.x, e.z));
+      const double turn = std::remainder(now.yaw - e.stood.yaw, 2 * M_PI);
+      for (int p = 1; p <= parts; ++p) {
+        const double u = double(p) / parts, t = clock_ - dt * (1 - u) + double(i) * 1.37;
+        const body::Stance at{e.stood.x + (now.x - e.stood.x) * u, e.stood.y + (now.y - e.stood.y) * u, e.stood.z + (now.z - e.stood.z) * u, e.stood.yaw + turn * u};
+        e.outfit->step(dt / parts, pose_of(*mesh->skin, mesh->skin->clip(clip_name(e, t)), t), at, [air](V3) { return air; });
+      }
+      e.stood = now;
+    }
+  }
+
+  // The fabrics; with a wind, how far a strip of each that hangs by its end
+  // leans in it: so far that its weight and the push of the air are even.
+  static Json fabrics(const Json& a) {
+    Json out = body::describe_garments();
+    if (!a.has("wind")) return out;
+    const double wind = a.num("wind", 0), length = a.num("length", .8);
+    if (!(wind >= 0 && wind <= 20) || !(length >= .2 && length <= 2)) throw Error("wind must be 0..20 m/s and length 0.2..2 m");
+    const std::string only = a.text("fabric", "");
+    if (!only.empty() && !body::fabric(only)) throw Error("unknown fabric '" + only + "'");
+    Json lean = Json::object();
+    for (const body::Fabric& f : body::fabrics()) {
+      if (!only.empty() && f.id != only) continue;
+      body::Garment g;
+      g.fabric = f.id;
+      body::Flag strip(g, {0, 0, 0}, length, length / 4, true, 0);
+      const body::Air air = [wind](V3) { return V3{wind, 0, 0}; };
+      V3 end{0, 0, 0};
+      double worst = 0;
+      constexpr int kSettle = 180, kSeen = 240;
+      for (int k = 0; k < kSettle + kSeen; ++k) {
+        strip.step(1 / 60., air);
+        if (k < kSettle) continue;
+        const body::Cloth::Grid grid = strip.cloth().grids()[0];
+        V3 sum{0, 0, 0};
+        for (int c = 0; c < grid.cols; ++c) sum = sum + strip.cloth().at()[size_t(grid.first + (grid.rows - 1) * grid.cols + c)];
+        end = end + sum * (1. / grid.cols / kSeen);
+        worst = std::max(worst, strip.cloth().stretch());
+      }
+      Json o = Json::object();
+      o["degrees"] = std::atan2(end.x, -end.y) * 180 / M_PI, o["stretch"] = worst;
+      lean[f.id] = o;
+    }
+    out["lean"] = lean;
+    return out;
+  }
+
   Json schedule_json_;
   std::map<std::string, std::string> occupations_;
   std::map<std::string, std::vector<ScheduleSlot>> schedules_;

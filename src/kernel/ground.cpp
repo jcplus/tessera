@@ -48,6 +48,23 @@ void bare_ground(double x, double z, double rise, double tone, double out[3]) {
 
 }  // namespace
 
+void turf_colour(double x, double z, double dry, double out[3]) {
+  static const double kGreen[2][3] = {{.135, .235, .045}, {.235, .345, .075}}, kStraw[3] = {.47, .39, .16};
+  const double lush = clamp(.5 + .5 * wave(x, z, 23, 6) + .2 * wave(x, z, 9, 7), 0, 1);
+  // It dries in patches.
+  const double straw = clamp(dry + .9 * dry * (1 - dry) * wave(x, z, 11, 9), 0, 1), light = 1 + .12 * ground_tone(x, z);
+  for (int k = 0; k < 3; ++k) {
+    const double green = kGreen[0][k] + (kGreen[1][k] - kGreen[0][k]) * lush;
+    out[k] = (green + (kStraw[k] - green) * straw) * light;
+  }
+}
+
+double turf_bloom(double x, double z, double out[3]) {
+  const bool yellow = wave(x, z, 9.7, 10) > .2;
+  out[0] = .80, out[1] = yellow ? .62 : .78, out[2] = yellow ? .10 : .70;
+  return 2 * eased(.5 + wave(x, z, 6.1, 11));
+}
+
 std::vector<float> face_relief(const Context& ctx) {
   const Channel* face = ctx.find("stone.face");
   if (!face || face->n != ctx.n || face->comps != 2) return {};
@@ -76,6 +93,7 @@ Mesh ground_mesh(const Context& ctx, bool level) {
   const Channel* sand = ctx.find("sand.depth");          // metres of loose sand
   const Channel* damp = ctx.find("sand.moisture");
   const Channel* wet = ctx.find("weather.wet");
+  const Channel* turf = ctx.find("flora.turf");
   Mesh m;
   m.name = "terrain";
   m.positions.resize(size_t(n) * n * 3);
@@ -109,9 +127,19 @@ Mesh ground_mesh(const Context& ctx, bool level) {
       const double white = snow && snow->n == n ? clamp(snow->data[k] * 25, 0, 1) : 0;
       m.film[k] = float((1 - white) * std::max(wet ? .35 * wet->data[k] * (1 - beach) : 0, .9 * beach * eased((soaked - .6) / .4)));
     }
+    double grown = 0, grass[3] = {0, 0, 0};
+    if (turf && turf->comps == 4 && turf->cell(k)[0] > 0 && !(depth && depth->data[k] > .04f)) {
+      const float* t = turf->cell(k);
+      grown = t[0] * (level ? 1 : step(.55, .7, ny));
+      turf_colour(x, z, t[2], grass);
+      double bloom[3];
+      const double share = t[3] > 0 ? t[3] * turf_bloom(x, z, bloom) : 0;
+      for (int j = 0; j < 3; ++j) grass[j] = std::pow(clamp(share > 0 ? grass[j] + (bloom[j] - grass[j]) * share : grass[j], 0, 1), 1 / 2.2);
+    }
     for (int j = 0; j < 3; ++j) {
       double c = rgb[j] * tint[j];
       if (cover) c = c * (1 - a) + cover->cell(k)[j] * (1 + .1 * tone) * a;
+      c += (grass[j] - c) * grown;
       if (wet) c *= 1 - .24 * wet->data[k];  // wet ground is darker
       if (beach > 0) c += (kSand[j] * (1 - .42 * soaked) - c) * beach;
       if (spill) c += (spill->cell(k)[j] - c) * spill->cell(k)[3];

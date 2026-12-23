@@ -2,7 +2,7 @@
 // dust. Nothing in the world is shaped or moved here.
 import * as THREE from "three";
 
-const ROW = 17;  // numbers of a place: x y z yaw, scale, tint, clip, time, film, lean x z, feet
+const ROW = 19;  // numbers of a place: x y z yaw, scale, tint, clip, time, film, lean x z, feet, slope x z
 const SHUTTER = 1 / 40;  // s the lens is open, for the blur of what rushes by
 const worker = new Worker("worker.mjs", { type: "module" });
 const hud = document.getElementById("hud"), fade = document.getElementById("fade"), canvas = document.getElementById("view");

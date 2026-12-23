@@ -1,8 +1,10 @@
 #include <algorithm>
 #include <cmath>
+#include <tuple>
 
 #include "fauna.hpp"
 #include "tessera/kernel/grid.hpp"
+#include "tessera/kernel/gust.hpp"
 
 namespace tessera::fauna {
 
@@ -18,20 +20,6 @@ V3 at_length(const std::vector<Vec2>& p, const std::vector<double>& along, doubl
   const size_t b = std::clamp<size_t>(i, 1, p.size() - 1), a = b - 1;
   const double span = along[b] - along[a], t = span > 0 ? (s - along[a]) / span : 0;
   return {p[a].x + (p[b].x - p[a].x) * t, 0, p[a].z + (p[b].z - p[a].z) * t};
-}
-
-// Gait by Froude number, speed^2 / (g leg).
-const char* gait(double v, double height) {
-  if (v < .1) return "idle";
-  const double fr = v * v / (9.81 * .6 * height);
-  return fr < .45 ? "walk" : fr < 2.2 ? "trot" : "gallop";
-}
-
-double stride_of(const std::string& clip, double height) {
-  const double leg = .6 * height;
-  if (clip == "walk") return 4 * leg * std::sin(.32);
-  if (clip == "trot") return 4 * leg * std::sin(.45);
-  return body::gallop_stride(height);
 }
 
 void linear(uint32_t hex, double f, float out[3]) {
@@ -68,7 +56,7 @@ Json Riding::add(Context& ctx, const Json& a) {
   m.loop = a.flag("loop", false), m.mane = a.flag("mane", true);
   m.v = a.flag("running", true) ? m.speed : 0;
   m.horse = a.has("horse") ? body::read(a.get("horse")) : body::preset("horse");
-  if (m.horse.type != "quadruped") throw Error("a mount needs a quadruped body");
+  if (m.horse.type != "equine") throw Error("a mount needs an equine body");
   const Json& r = a.get("rider");
   m.ridden = !(r.is_bool() && !r.boolean());
   if (m.ridden) {
@@ -76,9 +64,27 @@ Json Riding::add(Context& ctx, const Json& a) {
     if (m.rider.type != "biped") throw Error("a rider needs a biped body");
   }
   const Json& c = a.get("cloth");
-  if (!(c.is_bool() && !c.boolean())) m.cloth = c.is_number() ? uint32_t(c.number()) & 0xffffff : 0x8a2f24;
-  m.horse_mesh = body::cached(m.horse);
-  if (m.ridden) m.rider_mesh = body::cached(m.rider);
+  if (c.is_array()) m.worn = body::read_garments(c);
+  else if (!(c.is_bool() && !c.boolean())) {
+    const uint32_t hue = c.is_number() ? uint32_t(c.number()) & 0xffffff : 0x8a2f24;
+    const uint32_t dark = (hue >> 16) * 9 / 10 << 16 | (hue >> 8 & 255) * 9 / 10 << 8 | (hue & 255) * 9 / 10;
+    m.worn = {{"cape", "cotton", hue, 1, 1}, {"scarf", "cotton", dark, 1, 1}, {"sash", "cotton", dark, 1, 1}};
+  }
+  if (!m.ridden) m.worn.clear();
+  Design under = m.horse;
+  {  // mane and tail stream: they are not part of the body
+    Design bare = m.horse;
+    bare.values["mane"] = m.mane && m.horse.get("mane_up") > .5 ? m.horse.get("mane") : 0, bare.values["tail"] = 0;
+    m.horse_mesh = body::cached(bare);
+    under = bare;
+  }
+  if (m.ridden) {  // long hair streams: only its roots are part of the body
+    Design close = m.rider;
+    close.values["hair_length"] = std::min(m.rider.get("hair_length"), .07);
+    m.rider_mesh = body::cached(close);
+    if (!m.worn.empty()) m.outfit = std::make_unique<body::Outfit>(close, m.worn, &under);
+  }
+  m.tack = body::tack(m.horse);
   m.id = next_++;
   place(ctx, m, 0);
   mounts_.push_back(std::move(m));
@@ -122,7 +128,7 @@ void Riding::clear() {
 
 Pose Riding::horse_pose(const Mount& m) const {
   const Skin& s = *m.horse_mesh->skin;
-  return pose_of(s, s.clip(m.clip), m.time);
+  return pose_of(s, s.clip(m.pace.clip), m.time);
 }
 Pose Riding::rider_pose(const Mount& m) const {
   const Skin& s = *m.rider_mesh->skin;
@@ -134,18 +140,22 @@ void Riding::place(Context& ctx, Mount& m, double dt) {
   const double want = !m.loop && total - m.s <= m.v * m.v / (2 * kStiffest) + .05 ? 0 : m.speed;
   m.v += clamp(want - m.v, -kStiffest * dt, kStiffest * dt);
   if (!m.loop && total - m.s < .1) m.v = 0;
-  const double went = m.v * dt, height = m.horse.get("height");
+  const double went = m.v * dt;
+  bool back_to_start = false;
   m.s += went;
   if (m.s >= total) {
-    if (m.loop) dressed_ = false;  // set down at the start anew, hair and all
+    if (m.loop) dressed_ = false;  // set down at the start anew
+    back_to_start = m.loop;
     m.s = m.loop ? std::fmod(m.s, total) : total;
   }
-  const std::string clip = gait(m.v, height);
-  if (clip == "idle") m.phase += dt / 5;
-  else m.phase += went / stride_of(clip, height);
+  // The stride it has is kept until another fits the speed clearly better.
+  body::Pace pace = body::pace_of(m.horse, m.v);
+  if (pace.clip != m.pace.clip && pace.gait == m.pace.gait && body::pace_of(m.horse, m.v * 1.03).clip != body::pace_of(m.horse, m.v * .97).clip) pace = m.pace;
+  if (pace.gait == "idle") m.phase += dt / length_of(*m.horse_mesh, m.horse_mesh->skin->clip("idle"));
+  else m.phase += went / pace.stride;
   m.phase -= std::floor(m.phase);
-  m.clip = clip;
-  m.time = m.phase * length_of(*m.horse_mesh, m.horse_mesh->skin->clip(clip));
+  m.pace = pace;
+  m.time = m.phase * length_of(*m.horse_mesh, m.horse_mesh->skin->clip(pace.clip));
   const V3 at = at_length(m.path, m.along, m.s);
   const V3 ahead = at_length(m.path, m.along, std::min(total, m.s + 1.5)), back = at_length(m.path, m.along, std::max(0.0, m.s - .5));
   m.stance = {at.x, ctx.height(at.x, at.z), at.z, std::atan2(ahead.x - back.x, ahead.z - back.z)};
@@ -153,12 +163,11 @@ void Riding::place(Context& ctx, Mount& m, double dt) {
     // The seat is on the back behind the withers and goes as the back goes.
     const Skin& s = *m.horse_mesh->skin;
     const int chest = body::joint_of(s, "chest");
-    const std::vector<V3> rest = body::rest_joints(s);
-    const double girth = m.horse.get("girth") * m.horse.get("length");
-    const V3 seat = body::carried(s, horse_pose(m), chest, rest[size_t(chest)] + V3{0, girth * .96 + .08, .04});
+    const V3 seat = body::carried(s, horse_pose(m), chest, m.tack.back + V3{0, .09, 0});
     const V3 w = m.stance.point(seat);
     m.seat = {w.x, w.y, w.z, m.stance.yaw};
-    m.rider_time = m.clip == "idle" ? 0 : m.phase * length_of(*m.rider_mesh, m.rider_mesh->skin->clip("ride"));
+    if (back_to_start && m.outfit) m.outfit->carry(m.seat);
+    m.rider_time = m.pace.gait == "idle" ? 0 : m.phase * length_of(*m.rider_mesh, m.rider_mesh->skin->clip("ride"));
   }
 }
 
@@ -170,66 +179,65 @@ void Riding::dress() {
     const Mount& m = mounts_[i];
     const Skin& s = *m.horse_mesh->skin;
     const std::vector<V3> rest = body::rest_joints(s);
-    auto at = [&](const char* n) { return rest[size_t(body::joint_of(s, n))]; };
-    const int owner = int(i * 2), neck = body::joint_of(s, "neck"), head = body::joint_of(s, "head");
-    const double L = m.horse.get("length"), R = m.horse.get("girth") * L;
-    const uint32_t hair = colour_of(m.horse, "accent", 0x141012);
+    const body::Tack& t = m.tack;
+    const int owner = int(i * 2), head = body::joint_of(s, "head"), tail = body::joint_of(s, "tail1");
+    const double tall = m.horse.get("height") / 1.6;
+    const uint32_t hair = m.horse.color("accent");
     float colour[3];
-    if (m.mane) {
-      const V3 nb = rest[size_t(neck)], hb = rest[size_t(head)];
-      const V3 up = unit(cross(hb - nb, V3{1, 0, 0}) * -1);
-      const V3 crest = up.y < 0 ? up * -1 : up;
-      const double nr = R * .5 * m.horse.get("neck_girth");
-      for (double t : {.1, .45, .8}) drape_.guard(owner, neck, nb + (hb - nb) * t, nr * (1.02 - .25 * t));
-      for (int k = 0; k < 130; ++k) {
-        const double t = (k + r()) / 130, side = k % 2 ? 1 : -1;
-        const V3 root = nb + (hb - nb) * t + crest * (nr * (1.02 - .25 * t)) + V3{side * nr * .12, 0, 0};
-        linear(hair, .8 + .5 * r(), colour);
-        drape_.lock(owner, neck, root, {side * (.45 + spread(.3)), .2, -.9}, R * (1.1 + .6 * r()), 7, .042, .1, colour);
+    // A place on the crest, 0 at the withers and 1 at the poll, and its joint.
+    const V3 bend = rest[size_t(body::joint_of(s, "neck2"))];
+    auto ridge = [&](double x) {
+      const double at = clamp(x, 0, .9999) * double(t.crest.size() - 1);
+      const size_t a = size_t(at);
+      const V3 p = t.crest[a] + (t.crest[a + 1] - t.crest[a]) * (at - double(a)), out = unit(t.crest_out[a] + (t.crest_out[a + 1] - t.crest_out[a]) * (at - double(a)));
+      return std::tuple<V3, V3, int>{p, out, body::joint_of(s, p.z < bend.z ? "neck" : "neck2")};
+    };
+    for (double x : {.05, .28, .5, .72, .95}) {
+      const auto [p, out, joint] = ridge(x);
+      drape_.guard(owner, joint, p - out * (t.neck * .92), t.neck * .9);
+    }
+    const double mane = m.horse.get("mane");
+    if (m.mane && mane > .01 && m.horse.get("mane_up") < .5) {
+      const V3 run = unit(t.crest.back() - t.crest.front());
+      for (int k = 0; k < 170; ++k) {
+        const auto [p, out, joint] = ridge((k + r()) / 170);
+        const double side = r() < .3 ? 1 : -1;
+        linear(hair, .7 + .7 * r(), colour);
+        drape_.lock(owner, joint, p + V3{side * .012 * tall, 0, 0} - out * (.006 * tall), unit(V3{side * (.5 + spread(.3)), .25, 0} + run * -.6), mane * tall * (.9 + .5 * r()), 7, .034 * tall, .1, colour);
       }
-      for (int k = 0; k < 8; ++k) {  // forelock
-        linear(hair, .8 + .5 * r(), colour);
-        drape_.lock(owner, head, rest[size_t(head)] + V3{spread(.08), R * .55, .06}, {spread(.5), -.3, .6}, R * .7, 5, .025, .2, colour);
+      for (int k = 0; k < 14; ++k) {  // forelock
+        linear(hair, .7 + .7 * r(), colour);
+        drape_.lock(owner, head, t.brow + V3{spread(.05), .004, .005 + spread(.02)} * tall, {spread(.5), .1, 1}, mane * tall * (.6 + .3 * r()), 6, .024 * tall, .2, colour);
       }
     }
-    const int tail = body::joint_of(s, "tail1");
-    if (tail >= 0) {
-      const V3 root = at("tail1");
-      for (int k = 0; k < 150; ++k) {
-        linear(hair, .7 + .6 * r(), colour);
-        const V3 from = root + V3{spread(R * .3), spread(R * .25) - .02, -r() * R * .45};
-        drape_.lock(owner, tail, from, {spread(.45), -.25 + spread(.4), -1}, L * (.55 + .3 * r()), 10, .055, .08, colour);
+    const double length = m.horse.get("tail");
+    if (length > .01) {
+      const double tuft = m.horse.get("tail_tuft");
+      for (int k = 0; k < 170; ++k) {
+        linear(hair, .6 + .7 * r(), colour);
+        const V3 from = t.dock + V3{spread(.05), spread(.05) + .005, .02 - .05 * r()} * tall;
+        drape_.lock(owner, tail, from, {spread(.4), -.25 + spread(.35), -1}, length * tall * (.75 + .4 * r()) * (tuft > .5 ? .8 : 1), 11, .042 * tall * (tuft > .5 ? .5 : 1), .08, colour);
       }
-      drape_.guard(owner, body::joint_of(s, "pelvis"), at("pelvis"), R * 1.04);
+      drape_.guard(owner, body::joint_of(s, "pelvis"), V3{0, t.dock.y - t.croup * .95, t.dock.z + t.croup * .95}, t.croup * .92);
     }
-    drape_.guard(owner, body::joint_of(s, "chest"), at("chest"), R * 1.04);
+    drape_.guard(owner, body::joint_of(s, "chest"), t.back - V3{0, t.barrel * 1.02, 0}, t.barrel);
     if (!m.ridden) continue;
     const Skin& k = *m.rider_mesh->skin;
     const std::vector<V3> body_rest = body::rest_joints(k);
-    const int rider = owner + 1, chest = body::joint_of(k, "chest"), nape = body::joint_of(k, "neck"), crown = body::joint_of(k, "head");
-    const double tall = m.rider.get("height") / 1.75;
-    const V3 nat = body_rest[size_t(nape)], hat = body_rest[size_t(crown)];
-    if (m.cloth) {
-      linear(m.cloth, 1, colour);
-      drape_.cloth(rider, chest, nat + V3{0, -.03, -.13} * tall, {1, 0, 0}, {0, -.5, -1}, .42 * tall, .95 * tall, 12, colour);
-      linear(m.cloth, .8, colour);
-      drape_.cloth(rider, nape, nat + V3{.04, .02, -.09} * tall, {.3, 1, 0}, {.15, -.1, -1}, .11 * tall, 1.15 * tall, 14, colour);
-      // Loose ends of the sash at the waist.
-      const int hips = body::joint_of(k, "pelvis");
-      for (double side : {1.0, -1.0}) {
-        linear(m.cloth, .9 + .1 * side, colour);
-        drape_.cloth(rider, hips, body_rest[size_t(hips)] + V3{side * .12, .1, -.11} * tall, {side * .3, 1, .2}, {side * .12, -.6, -1}, .13 * tall, .6 * tall, 9, colour);
-      }
+    const int rider = owner + 1, chest = body::joint_of(k, "chest"), crown = body::joint_of(k, "head");
+    const double size = body::stature(m.rider) / 1.75;
+    const V3 hat = body_rest[size_t(crown)];
+    const double long_ = m.rider.get("hair") > .05 ? m.rider.get("hair_length") : 0;
+    for (int h = 0; h < 90 && long_ > .12; ++h) {
+      linear(colour_of(m.rider, "hair", 0x3b2a1e), .7 + .6 * r(), colour);
+      // From the back of the head, ear to ear and up to the crown.
+      const double round = spread(2.6), up = .3 + 1.0 * r(), out = .088;
+      const V3 off{std::sin(round) * std::cos(up) * out, .085 + std::sin(up) * out, .012 - std::cos(round) * std::cos(up) * out * 1.1};
+      drape_.lock(rider, crown, hat + off * size, {off.x * 5, -.5, -.6}, long_ * (.75 + .5 * r()), 7, .02, .2, colour);
     }
-    const double mane_of_rider = m.rider.get("hair");
-    for (int h = 0; h < 34 && mane_of_rider > .05; ++h) {
-      linear(colour_of(m.rider, "hair", 0x3b2a1e), .8 + .5 * r(), colour);
-      const double side = spread(2);
-      drape_.lock(rider, crown, hat + V3{side * .09, .14 + spread(.08), -.05 - .04 * r()} * tall, {side * .4, -.45, -.7}, (.1 + .34 * mane_of_rider) * tall, 6, .022, .12, colour);
-    }
-    drape_.guard(rider, crown, hat + V3{0, .12, .01} * tall, .115 * tall);
-    drape_.guard(rider, chest, body_rest[size_t(chest)] + V3{0, .06, 0} * tall, .155 * tall);
-    drape_.guard(rider, body::joint_of(k, "pelvis"), body_rest[size_t(body::joint_of(k, "pelvis"))], .15 * tall);
+    drape_.guard(rider, crown, hat + V3{0, .12, .01} * size, .115 * size);
+    drape_.guard(rider, chest, body_rest[size_t(chest)] + V3{0, .06, 0} * size, .155 * size);
+    drape_.guard(rider, body::joint_of(k, "pelvis"), body_rest[size_t(body::joint_of(k, "pelvis"))], .15 * size);
   }
   dressed_ = true;
 }
@@ -243,6 +251,7 @@ void Riding::step(Context& ctx, double dt) {
     wet = clamp(it->second.num("rain", 0), 0, 1);
   }
   const V3 wind{std::cos(to) * blow, 0, std::sin(to) * blow};
+  const Gusts gusts(ctx.records.count("weather.state") ? ctx.records.at("weather.state") : Json());
   Rng r(seed_ = seed_ * 2654435761u + 1);
   std::vector<const Skin*> skins(mounts_.size() * 2, nullptr);
   std::vector<Pose> poses(mounts_.size() * 2);
@@ -260,13 +269,16 @@ void Riding::step(Context& ctx, double dt) {
       skins[i * 2] = &s, poses[i * 2] = pose, stances[i * 2] = m.stance;
       if (m.ridden) skins[i * 2 + 1] = m.rider_mesh->skin.get(), poses[i * 2 + 1] = rider_pose(m), stances[i * 2 + 1] = m.seat;
       else skins[i * 2 + 1] = &s, poses[i * 2 + 1] = pose, stances[i * 2 + 1] = m.stance;
-      if (m.clip != "gallop" && m.clip != "trot") continue;
+      if (m.outfit) {
+        const V3 air = wind * gusts.wind(m.stance.x, m.stance.z);
+        m.outfit->step(h, poses[i * 2 + 1], m.seat, [air](V3) { return air; }, &pose, &m.stance);
+      }
+      if (m.pace.gait == "idle" || m.pace.gait == "walk") continue;
       // Dust where a foot strikes: left hind, right hind, left fore, right fore.
-      static const char* const kFeet[4] = {"footh_l", "footh_r", "footf_l", "footf_r"};
-      static const double kTrot[4] = {.75, .25, .25, .75};
+      static const char* const kFeet[4] = {"hoofh_l", "hoofh_r", "hooff_l", "hooff_r"};
       const std::vector<V3> rest = body::rest_joints(s);
       for (int f = 0; f < 4; ++f) {
-        const double strike = m.clip == "gallop" ? body::kGallopStrike[f] : kTrot[f];
+        const double strike = m.pace.strike[f];
         const double a = before - strike - std::floor(before - strike), b = m.phase - strike - std::floor(m.phase - strike);
         if (b >= a) continue;  // did not pass it
         const int foot = body::joint_of(s, kFeet[f]);
@@ -310,7 +322,7 @@ void Riding::present(Scene& scene) const {
     scene.instances[name].push_back(in);
   };
   for (const Mount& m : mounts_) {
-    draw(m.horse_mesh, "mount_" + std::to_string(m.id), m.stance, m.clip, m.time);
+    draw(m.horse_mesh, "mount_" + std::to_string(m.id), m.stance, m.pace.clip, m.time);
     if (m.ridden) draw(m.rider_mesh, "rider_" + std::to_string(m.id), m.seat, "ride", m.rider_time);
   }
   if (!drape_.empty()) {
@@ -320,6 +332,10 @@ void Riding::present(Scene& scene) const {
       scene.add(std::move(mesh));
     }
   }
+  MeshBuilder sewn;
+  for (const Mount& m : mounts_)
+    if (m.outfit && m.outfit->dressed()) m.outfit->draw(sewn);
+  if (!sewn.m.indices.empty()) scene.add(sewn.done("fauna.cloth"));
 }
 
 void Riding::publish(Context& ctx) const {
@@ -327,7 +343,7 @@ void Riding::publish(Context& ctx) const {
   for (const Mount& m : mounts_) {
     Json o = Json::object();
     o["id"] = m.id, o["x"] = m.stance.x, o["y"] = m.stance.y, o["z"] = m.stance.z, o["yaw"] = m.stance.yaw;
-    o["speed"] = m.v, o["clip"] = m.clip, o["along"] = m.s;
+    o["speed"] = m.v, o["clip"] = m.pace.gait, o["along"] = m.s;
     list.push(o);
   }
   if (mounts_.empty()) ctx.records.erase("fauna.riders");
@@ -358,8 +374,9 @@ Json Riding::save() const {
     o["horse"] = m.horse.describe();
     if (m.ridden) o["rider"] = m.rider.describe();
     else o["rider"] = false;
-    if (m.cloth) o["cloth"] = double(m.cloth);
-    else o["cloth"] = false;
+    Json worn = Json::array();
+    for (const body::Garment& g : m.worn) worn.push(body::describe(g));
+    o["cloth"] = worn;
     list.push(o);
   }
   return list;

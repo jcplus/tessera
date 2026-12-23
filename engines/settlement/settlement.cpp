@@ -37,7 +37,10 @@ Json Settlement::describe() const {
     "settlement.flues":{"kind":"rows","for":"engines","holds":["x of the chimney mouth, m","y, m","z, m","index into settlement.sites"],"when":"with settlement.sites"},
     "settlement.lots":{"kind":"list","for":"host","holds":{"road":"class of the road in front","group":"settlement it belongs to","use":"what stands on it, or open",
         "front":"m along the road","area":"m2","x":"middle of the front, m","z":"m","yaw":"radians","outline":"[[x,z],...]"},
-        "when":"settlement.develop"}})J", {"terrain.height (level roads and platforms)", "flora.instances", "stone.instances"});
+        "when":"settlement.develop"},
+    "settlement.flags":{"kind":"list","for":"host","holds":{"x":"foot of the pole, m","z":"m","height":"of the pole, m","length":"of the cloth away from what holds it, m","width":"m",
+        "fabric":"id from people.fabrics","color":"sRGB","hangs":"true: a banner under an arm","yaw":"radians, the way the arm points","group":"settlement it belongs to"},
+        "when":"settlement.flag, settlement.remove"}})J", {"terrain.height (level roads and platforms)", "flora.instances", "stone.instances"});
 #ifdef TESSERA_MESH_COLLISION
   d["reads"].push("physics.bodies");
   d["writes"].push("settlement.colliders");
@@ -80,6 +83,9 @@ Json Settlement::describe() const {
     "yaw":"degrees; without it a single building turns its door to the nearest road","theme":"castle colours 0..2",
     "extent":"castle radius, default 16","seed":"castle variant","clear":"remove plants in the footprint",
     "fortify":"castle walls, default true","strict":"reject if any piece fails"})J"));
+  o["flag"] = op_spec("Put up a pole with a flag, or with a banner that hangs from an arm. The cloth flies in the wind and gusts of the weather. At most 12.", Json::parse(R"J({
+    "x":"metres","z":"metres","height":"of the pole, 1.5..20 m, default 6","length":"of the cloth away from what holds it, 0.3..4 m, default 1.5","width":"0.2..3 m, default 1",
+    "fabric":"from people.fabrics, default nylon","color":"sRGB","hangs":"bool: a banner, default false","yaw":"degrees, the way the arm of a banner points, default 0","group":"group id, default a new one"})J"));
   o["solid"] = op_spec("Manifold: export one watertight building or a local terrain boolean, without editing the map.", Json::parse(R"J({
     "index":"zero-based settlement.sites index, default 0","operation":"building (default), union, intersection, above (building minus terrain), cut (terrain minus building)",
     "margin":"local terrain patch margin in metres, 0..64, default 2","format":"mesh (indexed positions and triangles), obj or glb (base64)"})J"));
@@ -113,6 +119,7 @@ Json Settlement::call(Context& ctx, const std::string& op, const Json& a) {
     it->second = std::move(kept), ctx.touch("settlement.lots");
   };
   if (op == "reset") {
+    ctx.records.erase("settlement.flags");
     keep_lots([](const Json&) { return false; });
     write(ctx, {}, {});
     return stats(ctx);
@@ -145,14 +152,25 @@ Json Settlement::call(Context& ctx, const std::string& op, const Json& a) {
     for (auto& r : roads)
       if (r.group != g) keep_roads.push_back(r);
     keep_lots([&](const Json& lot) { return lot.integer("group", 0) != g; });
+    size_t struck = 0;
+    if (auto it = ctx.records.find("settlement.flags"); it != ctx.records.end()) {
+      Json left = Json::array();
+      for (const Json& f : it->second.items())
+        if (f.integer("group", 0) != g) left.push(f);
+        else ++struck;
+      it->second = std::move(left), ctx.touch("settlement.flags");
+    }
     write(ctx, keep, keep_roads);
     Json r = stats(ctx);
-    r["removed"] = sites.size() - keep.size() + roads.size() - keep_roads.size();
+    r["removed"] = sites.size() - keep.size() + roads.size() - keep_roads.size() + struck;
     return r;
   }
   int group = 1;
   for (auto& b : sites) group = std::max(group, b.group + 1);
   for (auto& r : roads) group = std::max(group, r.group + 1);
+  if (auto it = ctx.records.find("settlement.flags"); it != ctx.records.end())
+    for (const Json& f : it->second.items()) group = std::max(group, f.integer("group", 0) + 1);
+  if (op == "flag") return raise(ctx, a, group);
   if (op == "develop") return develop(ctx, a, sites, roads, group);
   if (op == "road") {
     const Json out = add_road(ctx, a, sites, roads, group);
@@ -172,6 +190,7 @@ bool Settlement::tick(Context& ctx, double dt) {
 #ifdef TESSERA_MESH_COLLISION
   build_colliders(ctx);
 #endif
+  fly(ctx, dt);
   since_ += dt;
   if (since_ < 1) return false;
   since_ = 0;
@@ -297,6 +316,7 @@ void Settlement::present(Context& ctx, Scene& scene) {
   present_roads(ctx, roads, sites, scene);
   present_bridges(ctx, find_bridges(ctx, roads), scene);
   present_lights(ctx, roads, sites, scene);
+  present_flags(ctx, scene);
   // Cultivated field lots: plowed soil ridges, golden crop rows, and wooden perimeter fencing.
   auto lots_it = ctx.records.find("settlement.lots");
   if (lots_it != ctx.records.end() && lots_it->second.size()) {

@@ -107,7 +107,7 @@ struct Animal {
 // Dimensionless Froude number Fr = v^2 / (g * L) chooses walk, trot or run,
 // and gives the stride matching quadruped_motion's hip swing angle A.
 struct Gait {
-  const char* clip;
+  std::string clip;
   double stride;  // metres travelled per full animation cycle
 };
 
@@ -154,7 +154,7 @@ class Fauna : public Engine {
     o["spawn"] = op_spec("Place one group near a point.", Json::parse(R"({"kind":"species name from fauna.species","count":"default herd size","x":"metres","z":"metres","radius":"default 8"})"));
     o["remove"] = op_spec("Remove animals by species and/or area.", Json::parse(R"({"kind":"species, default all","circle":"{x,z,r}"})"));
     o["ride"] = op_spec("Set a mount, with or without a rider, going along a route: it walks, trots or gallops by its speed, its hair and the rider's hair and cloth stream in the air that passes them, and its feet raise dust on dry ground.",
-                        Json::parse(R"J({"path":"[[x,z],...], at least two points","speed":"m/s, 0..20, default 9","loop":"bool: start again at the end, default it stops there","at":"metres of the path already gone","running":"bool: start at speed, default true","horse":"quadruped preset or {preset|archetype, params, colors}, default horse","rider":"biped preset or design, default man; false for none","cloth":"sRGB colour of cloak and scarf, false for none","mane":"bool, default true"})J"));
+                        Json::parse(R"J({"path":"[[x,z],...], at least two points","speed":"m/s, 0..20, default 9","loop":"bool: start again at the end, default it stops there","at":"metres of the path already gone","running":"bool: start at speed, default true","horse":"equine preset (horse, pony, draft_horse, foal, donkey, zebra) or {preset|archetype, params, colors}, default horse","rider":"biped preset or design, default man; false for none","cloth":"what the rider has on that hangs loose: a list as in people.wear, or an sRGB colour for a cape, scarf and sash, false for none","mane":"bool, default true"})J"));
     o["pace"] = op_spec("Change the speed of a mount; it walks, trots or gallops as that speed asks.", Json::parse(R"({"id":"from fauna.ride, default the first","speed":"m/s, 0..20"})"));
     o["dismiss"] = op_spec("Take a mount away.", Json::parse(R"({"id":"from fauna.ride, default all"})"));
     o["ocean"] = op_spec("Exchange of sea fish schools with the virtual ocean through the sea edges.",
@@ -184,8 +184,7 @@ class Fauna : public Engine {
         Species sp = species_from(a.get("add"));
         // Verify the body preset exists and matches the habitat archetype.
         Design look = body::preset(sp.body);
-        std::string want = sp.habitat == Air ? "winged" : sp.habitat == Water ? "finned" : "quadruped";
-        if (look.type != want) throw Error("species '" + sp.name + "' needs a " + want + " body");
+        if (!suits(sp, look)) throw Error("species '" + sp.name + "' needs a " + wanted(sp) + " body");
         int existing = find_species(sp.name);
         if (existing >= 0) species_[size_t(existing)] = sp, looks_[size_t(existing)] = look;
         else species_.push_back(sp), looks_.push_back(look);
@@ -277,8 +276,8 @@ class Fauna : public Engine {
         int k = kind_of(a.text("kind", ""));
         if (a.has("body")) {
           Design d = body::read(a.get("body"));
-          std::string want = species_[size_t(k)].habitat == Air ? "winged" : species_[size_t(k)].habitat == Water ? "finned" : "quadruped";
-          if (d.type != want) throw Error(species_[size_t(k)].name + " needs a " + want + " body");
+          const Species& sp = species_[size_t(k)];
+          if (!suits(sp, d)) throw Error(sp.name + " needs a " + wanted(sp) + " body");
           looks_[size_t(k)] = d;
         } else if (a.flag("reset", false)) looks_[size_t(k)] = body::preset(species_[size_t(k)].body);
       }
@@ -307,26 +306,35 @@ class Fauna : public Engine {
   void present(Context& ctx, Scene& scene) override {
     sync(ctx);
     riding_.present(scene);
-    std::vector<bool> used(species_.size());
+    // As fine as it is seen, for bodies that come in several levels.
+    const auto level_of = [&](const Animal& e) {
+      if (looks_[size_t(e.kind)].type != "equine") return 0;
+      if (!scene.has_eye) return 1;
+      const double d = std::hypot(e.x - scene.eye[0], e.y + 1 - scene.eye[1], e.z - scene.eye[2]);
+      return d < 10 ? 0 : d < 35 ? 1 : 2;
+    };
+    std::map<std::pair<size_t, int>, std::vector<const Animal*>> seen;
     for (const auto& e : animals_)
-      if (e.kind >= 0 && size_t(e.kind) < used.size()) used[size_t(e.kind)] = true;
-    for (size_t k = 0; k < species_.size(); ++k) {
-      if (!used[k]) continue;
-      Mesh m = *body::cached(looks_[k]);
-      m.name = "animal_" + species_[k].name;
-      m.material = species_[k].habitat == Water ? Material{.28f, .25f, 0, .85f}
-                 : species_[k].habitat == Air   ? Material{.72f, 0, .45f, .25f}
-                                                : Material{.88f, 0, .65f, .12f};
+      if (e.kind >= 0 && size_t(e.kind) < species_.size()) seen[{size_t(e.kind), level_of(e)}].push_back(&e);
+    for (const auto& [which, herd] : seen) {
+      const size_t k = which.first;
+      const bool levels = looks_[k].type == "equine";
+      Mesh m = *body::cached(looks_[k], which.second);
+      m.name = "animal_" + species_[k].name + (!levels || which.second == 1 ? "" : which.second == 0 ? "_near" : "_far");
+      if (!levels)
+        m.material = species_[k].habitat == Water ? Material{.28f, .25f, 0, .85f}
+                   : species_[k].habitat == Air   ? Material{.72f, 0, .45f, .25f}
+                                                  : Material{.88f, 0, .65f, .12f};
       const Skin& skin = *m.skin;
       auto& list = scene.instances[m.name];
-      for (const auto& e : animals_) {
-        if (e.kind != int(k)) continue;
+      for (const Animal* one : herd) {
+        const Animal& e = *one;
         std::string clip = clip_of(e);
         int ci = skin.clip(clip);
         Instance in;
         in.x = float(e.x), in.y = float(e.y), in.z = float(e.z), in.yaw = float(e.yaw);
         in.clip = ci;
-        if (species_[k].habitat == Land && (clip == "walk" || clip == "trot" || clip == "run")) {
+        if (species_[k].habitat == Land && clip != "idle" && clip != "graze") {
           double dur = (ci >= 0 && size_t(ci) < skin.clips.size()) ? double(skin.clips[size_t(ci)].duration) : 1.0;
           in.time = float(e.dist_phase * dur);
         } else {
@@ -338,6 +346,19 @@ class Fauna : public Engine {
     }
   }
 
+  static const char* wanted(const Species& sp) { return sp.habitat == Air ? "winged" : sp.habitat == Water ? "finned" : "quadruped or equine"; }
+  static bool suits(const Species& sp, const Design& d) {
+    if (sp.habitat == Land) return d.type == "quadruped" || d.type == "equine";
+    return d.type == wanted(sp);
+  }
+  Gait gait_of(const Animal& e, double v) const {
+    if (looks_[size_t(e.kind)].type == "equine") {
+      const body::Pace p = body::pace_of(looks_[size_t(e.kind)], std::max(v, .1));
+      return {p.clip, p.stride};
+    }
+    return gait_for(v, species_[size_t(e.kind)].leg_length);
+  }
+
   // Motion clip from what the animal is doing and its Froude-number gait.
   std::string clip_of(const Animal& e) const {
     const Species& sp = species_[size_t(e.kind)];
@@ -345,7 +366,7 @@ class Fauna : public Engine {
     if (sp.habitat == Air) return v > sp.walk * .6 ? (std::sin(e.phase * .2) > -.3 ? "fly" : "glide") : "idle";
     if (sp.habitat == Water) return v > sp.walk * 1.6 ? "dart" : v > .05 ? "swim" : "idle";
     if (v < .08) return (e.state == "graze" || e.state == "drink") ? "graze" : "idle";
-    return gait_for(v, sp.leg_length).clip;
+    return gait_of(e, v).clip;
   }
 
   Json save(const Context&) const override {
@@ -468,6 +489,10 @@ class Fauna : public Engine {
   static std::array<double, 4> room_of(const Design& d) {
     if (d.type == "winged") return {d.get("body"), .45 * d.get("body"), .45 * d.get("body"), 0};
     if (d.type == "finned") return {d.get("length"), d.get("width") * d.get("length"), d.get("depth") * d.get("length"), 0};
+    if (d.type == "equine") {
+      const double high = d.get("height"), wide = .36 * high;
+      return {(d.get("length") + .35 * d.get("neck")) * high, wide, high, high / 2};
+    }
     const double high = d.get("height"), wide = 2 * d.get("girth") * d.get("length");
     return {d.get("length") + wide + .5 * d.get("neck") * d.get("length"), wide, high, high / 2};
   }
@@ -913,7 +938,7 @@ class Fauna : public Engine {
           e.x = ag.x, e.z = ag.z, e.vx = ag.vx, e.vz = ag.vz;
           if (ds > 1e-5) {
             double v = ds / std::max(1e-4, dt);
-            e.dist_phase += ds / gait_for(v, sp.leg_length).stride;
+            e.dist_phase += ds / gait_of(e, v).stride;
           }
         } else {
           e.vx = e.vz = 0, e.timer = 0;

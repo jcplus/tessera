@@ -22,7 +22,7 @@ Licence: Apache License 2.0.
 | `fire` | Flames and smoke as a flow of hot gas: campfires, bonfires, burning houses, chimneys that smoke when homes cook or heat. The wind carries the smoke, land and roofs turn it aside | `libtessera_fire` |
 | `navigation` | Walkable grid, A* path finding, reachability checks | `libtessera_navigation` |
 | `fauna` | Animals: deer, sheep, foxes, flocks of birds, shoals of fish and sea fish. Placed by habitat; they roam in groups, graze, rest at night and flee from people. Sea fish swim in and out from the virtual sea and drift with the current. Looks come from the body archetypes (quadruped, winged, finned) and can be changed with `look`; motion clips follow speed | `libtessera_fauna` |
-| `people` | Residents: they live in settlement buildings, sleep, go to work, gather at the village centre in the evening and go home, walking along A* paths. Each is a biped body (men, women, young and old, build, clothing); `looks` replaces the pool of looks | `libtessera_people` |
+| `people` | Residents: they live in settlement buildings, sleep, go to work, gather at the village centre in the evening and go home, walking along A* paths. Each is a biped body (men, women, young and old, build, clothing); `looks` replaces the pool of looks, `wear` dresses a person in a cape, scarf, skirt or sash that moves with the body and the wind | `libtessera_people` |
 | `physics` | Boxes, spheres, materials, collision, buoyancy, impulses, rays and sleeping | `libtessera_physics` |
 | `render` | Shared renderer: draws the render packets of every engine into an image, with sun shadows and volumetric clouds that shade the ground; CPU software rasteriser or Metal GPU | `libtessera_render` |
 

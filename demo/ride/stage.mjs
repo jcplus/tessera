@@ -40,7 +40,7 @@ export function build(w, say = () => {}) {
   w.call("fauna.ride", {
     path: [[84, LANE], [316, LANE]], speed: PACES[3], at: 16, loop: true,
     horse: { preset: "horse", colors: coat },
-    rider: { preset: "man", colors: { shirt: 0x2d3f66, trousers: 0x3b3844, shoes: 0x3a2e24, hair: 0x2a1c12 } },
+    rider: { preset: "man", params: { hair_length: 0.34, hair: 0.6 }, colors: { shirt: 0x2d3f66, trousers: 0x3b3844, shoes: 0x3a2e24, hair: 0x2a1c12 } },
     cloth: 0xa8281e,
   });
 }

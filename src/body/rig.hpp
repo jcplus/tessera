@@ -27,6 +27,33 @@ inline Q operator*(Q a, Q b) {
 // Rotations about the model axes: +X is the creature's left, +Y up, +Z ahead.
 // A positive pitch swings a bone that points down backwards and one that
 // points ahead downwards.
+inline Q inverse(Q q) { return {-q.x, -q.y, -q.z, q.w}; }
+inline V3 turn(Q q, V3 v) {
+  const V3 u{q.x, q.y, q.z}, t = cross(u, v) * 2;
+  return v + t * q.w + cross(u, t);
+}
+// The shortest turn that takes one direction to another.
+inline Q between(V3 a, V3 b) {
+  a = unit(a), b = unit(b);
+  const double c = dot(a, b);
+  if (c < -.9999) return axis_angle(std::fabs(a.x) < .8 ? cross(a, {1, 0, 0}) : cross(a, {0, 1, 0}), 3.141592653589793);
+  const V3 v = cross(a, b);
+  Q q{v.x, v.y, v.z, 1 + c};
+  const double l = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+  return {q.x / l, q.y / l, q.z / l, q.w / l};
+}
+// The part of a turn that is about an axis.
+inline Q twist_of(Q q, V3 axis, double share) {
+  const double a = 2 * std::atan2(q.x * axis.x + q.y * axis.y + q.z * axis.z, q.w);
+  return axis_angle(axis, std::remainder(a, 6.283185307179586) * share);
+}
+// Part of the way from one turn to another, the short way round.
+inline Q toward(Q a, Q b, double t) {
+  const double s = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w < 0 ? -t : t, r = 1 - t;
+  const Q q{a.x * r + b.x * s, a.y * r + b.y * s, a.z * r + b.z * s, a.w * r + b.w * s};
+  const double l = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+  return {q.x / l, q.y / l, q.z / l, q.w / l};
+}
 inline Q pitch(double a) { return axis_angle({1, 0, 0}, a); }
 inline Q yaw(double a) { return axis_angle({0, 1, 0}, a); }
 inline Q roll(double a) { return axis_angle({0, 0, 1}, a); }
@@ -35,6 +62,13 @@ struct Bone {
   std::string name;
   int parent = -1;
   V3 head;  // joint position in the rest pose
+  // How the bone is turned from the rest pose when standing at ease: motions
+  // are told from there.
+  Q stance;
+  // A helper takes `share` of the turn of bone `driver` about `axis`.
+  int driver = -1;
+  double share = 0;
+  V3 axis{0, 1, 0};
 };
 
 // A shape segment owned by one bone, with the body region it colours.
@@ -89,6 +123,7 @@ struct Frame {
 struct ClipSpec {
   std::string name;
   double duration;
+  int frames = 16;
 };
 
 // One archetype: its parameters and regions, its skeleton and shape, and
@@ -99,11 +134,14 @@ struct Kind {
   std::vector<ClipSpec> (*clips)(const Design&, const Rig&);
   // phase 0..1 through the clip
   Frame (*motion)(const Design&, const Rig&, const std::string& clip, double phase);
+  // Its skin at a level of detail, 0 the finest; none: grown around the rig.
+  Mesh (*skin)(const Design&, int level) = nullptr;
 };
 const Kind& kind(const std::string& type);
 
 const Kind& biped_kind();
 const Kind& quadruped_kind();
+const Kind& equine_kind();
 const Kind& winged_kind();
 const Kind& finned_kind();
 

@@ -113,54 +113,7 @@ Rig quadruped_rig(const Design& d) {
 
 std::vector<ClipSpec> quadruped_clips(const Design& d, const Rig&) {
   double t = std::sqrt(std::max(.1, d.get("height")) / .9);
-  return {{"idle", 5}, {"walk", 1.0 * t}, {"trot", .62 * t}, {"run", .46 * t}, {"graze", 4}, {"gallop", .36 * t}};
-}
-
-// The transverse gallop of horses and cattle: hind, hind, fore, fore, then all
-// four in the air. Each foot is put where it has to be and the leg solved for
-// it, so a foot on the ground stays where it was set down while the body goes
-// over it, provided the body goes gallop_stride metres in one loop.
-void gallop(const Design& d, const Rig& r, double p, Frame& f) {
-  const double H = d.get("height"), stride = gallop_stride(H);
-  const double reach = stride * kGallopStance;  // m the body goes over a planted foot
-  const double nod = .07 * std::sin(kTau * (p - .1));
-  f.root = {0, -.085 * H + .028 * H * std::cos(kTau * (p - .86)), 0};
-  const int hips = r.find("pelvis");
-  if (hips >= 0) f.rot[size_t(hips)] = pitch(nod);
-  const V3 about = r.bones[size_t(std::max(0, hips))].head;
-  const struct { const char* tag; double strikes; bool fore; } legs[] = {
-      {"h_l", kGallopStrike[0], false}, {"h_r", kGallopStrike[1], false}, {"f_l", kGallopStrike[2], true}, {"f_r", kGallopStrike[3], true}};
-  for (const auto& leg : legs) {
-    const std::string tag = leg.tag;
-    const int iu = r.find("upper" + tag), il = r.find("lower" + tag), it = r.find("foot" + tag);
-    if (iu < 0 || il < 0 || it < 0) continue;
-    const V3 top = r.bones[size_t(iu)].head, knee = r.bones[size_t(il)].head, low = r.bones[size_t(it)].head;
-    const double since = p - leg.strikes - std::floor(p - leg.strikes);
-    double ahead, up = 0, curl = 0;
-    if (since < kGallopStance) ahead = reach * (.5 - since / kGallopStance);
-    else {
-      const double s = (since - kGallopStance) / (1 - kGallopStance);
-      ahead = reach * (-.5 + s * s * (3 - 2 * s));
-      up = H * (leg.fore ? .2 : .17) * std::sin(M_PI * s);
-      curl = std::sin(M_PI * s);
-    }
-    // Where the hip or shoulder is now, and where the pastern has to be.
-    const V3 arm = top - about;
-    const V3 now = about + f.root + V3{arm.x, arm.y * std::cos(nod) - arm.z * std::sin(nod), arm.y * std::sin(nod) + arm.z * std::cos(nod)};
-    const double dz = low.z + ahead - now.z, dy = low.y + up - now.y;
-    const double a = std::hypot(knee.y - top.y, knee.z - top.z), b = std::hypot(low.y - knee.y, low.z - knee.z);
-    const double far = clamp(std::hypot(dy, dz), std::fabs(a - b) + 1e-3, (a + b) * .999);
-    const double toward = std::atan2(dz, -dy);
-    const double first = toward + (leg.fore ? 1 : -1) * std::acos(clamp((a * a + far * far - b * b) / (2 * a * far), -1, 1));
-    const V3 mid{0, now.y - a * std::cos(first), now.z + a * std::sin(first)};
-    const double second = std::atan2(now.z + far * std::sin(toward) - mid.z, -(now.y - far * std::cos(toward) - mid.y));
-    const double rest1 = std::atan2(knee.z - top.z, top.y - knee.y), rest2 = std::atan2(low.z - knee.z, knee.y - low.y);
-    // A positive pitch turns a hanging bone backwards.
-    const double u = -(first - rest1) - nod, l = -(second - rest2) - nod - u;
-    f.rot[size_t(iu)] = pitch(u);
-    f.rot[size_t(il)] = pitch(l);
-    f.rot[size_t(it)] = pitch(-(nod + u + l) + (leg.fore ? .8 : .6) * curl);
-  }
+  return {{"idle", 5}, {"walk", 1.0 * t}, {"trot", .62 * t}, {"run", .46 * t}, {"graze", 4}};
 }
 
 Frame quadruped_motion(const Design& d, const Rig& r, const std::string& clip, double p) {
@@ -186,14 +139,7 @@ Frame quadruped_motion(const Design& d, const Rig& r, const std::string& clip, d
   auto tail = [&](double amp, double speed) {
     for (int i = 1; i <= 3; ++i) set("tail" + std::to_string(i), yaw(amp * std::sin(ph * speed - i * .7)));
   };
-  if (clip == "gallop") {
-    gallop(d, r, p, f);
-    // The neck reaches forward and pumps once a stride; the head stays level.
-    set("neck", pitch(.3 + .14 * std::sin(kTau * (p - .35))));
-    set("head", pitch(-.24 - .09 * std::sin(kTau * (p - .35))));
-    tail(.08, 1);
-    for (int i = 1; i <= 3; ++i) set("tail" + std::to_string(i), pitch(-.3));
-  } else if (clip == "walk") {
+  if (clip == "walk") {
     legs(0, .25, .5, .75, .32, .55);
     set("neck", pitch(.06 * std::sin(2 * ph)));
     tail(.15, 1);

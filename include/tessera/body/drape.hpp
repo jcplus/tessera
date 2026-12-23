@@ -1,4 +1,4 @@
-// What hangs from a body and flies behind it: manes, tails, hair and cloth.
+// What hangs from a body and flies behind it: manes, tails and hair.
 // Points with mass, held apart or together by links, some of them pinned to a
 // joint of a moving body, the rest pulled by their weight and by the air that
 // passes them.
@@ -32,9 +32,6 @@ class Drape {
   // A lock of hair: `count` points from a joint along `dir`, `length` long.
   // It tapers from `width` metres across. `stiff` 0..1 keeps its shape.
   void lock(int owner, int joint, V3 root, V3 dir, double length, int count, double width, double stiff, const float color[3]);
-  // A strip of cloth `wide` metres across and `length` long, hanging from the
-  // two ends of its upper edge.
-  void cloth(int owner, int joint, V3 root, V3 across, V3 dir, double wide, double length, int rows, const float color[3]);
   // Parts of the body that nothing may pass through: balls about joints.
   void guard(int owner, int joint, V3 centre, double radius);
 
@@ -43,7 +40,7 @@ class Drape {
   void step(double dt, const std::vector<const Skin*>& skins, const std::vector<Pose>& poses, const std::vector<Stance>& stances, V3 wind);
   void clear();
   bool empty() const { return points_.empty(); }
-  // Ribbons for the locks and sheets for the cloth, both sides seen.
+  // Ribbons, both sides seen.
   Mesh mesh(const std::string& name) const;
 
  private:
@@ -63,10 +60,6 @@ class Drape {
     double width;
     float color[3];
   };
-  struct Sheet {
-    int first, rows;
-    float color[3];
-  };
   struct Guard {
     int owner, joint;
     V3 centre;
@@ -75,7 +68,6 @@ class Drape {
   std::vector<Point> points_;
   std::vector<Link> links_;
   std::vector<Ribbon> ribbons_;
-  std::vector<Sheet> sheets_;
   std::vector<Guard> guards_;
   bool placed_ = false;
   double time_ = 0;

@@ -4,6 +4,7 @@ import argparse
 import base64
 import glob
 import importlib
+import itertools
 import json
 import random
 import math
@@ -29,7 +30,10 @@ from stage import SHIP, open_sea, record  # noqa: E402
 parser = argparse.ArgumentParser()
 parser.add_argument("--bin", default=os.path.join(HERE, "..", "build"))
 parser.add_argument("--gpu-check", choices=["metal", "vulkan"], help="run GPU tests only, requiring this backend")
+parser.add_argument("--part", default="1/1", help="k/n: every n-th test from the k-th, to run parts side by side")
 options = parser.parse_args()
+PART, PARTS = map(int, options.part.split("/"))
+seen = []
 BIN     = os.path.abspath(options.bin)
 EXT = ".dylib" if sys.platform == "darwin" else ".dll" if sys.platform == "win32" else ".so"
 LIB = lambda name: os.path.join(BIN, "lib" + name + EXT)  # noqa: E731
@@ -40,6 +44,9 @@ results = []
 
 def test(fn):
     if options.gpu_check and not fn.__name__.startswith("gpu_"):
+        return fn
+    seen.append(fn)
+    if (len(seen) - PART) % PARTS:
         return fn
     try:
         fn()
@@ -484,6 +491,24 @@ def gpu_shadows_match_cpu():
     assert (a["device"], b["device"]) == ("cpu", "gpu")
     far = sum(abs(p - q) > 12 for x, y in zip(cpu, gpu) for p, q in zip(x, y))
     assert far < 410 * 410 * 3 * 0.002, far
+
+
+@test
+def gpu_turf_matches_cpu():
+    with Tessera(size=33, device="auto") as probe:
+        if probe.call("devices")["in_use"] != "gpu":
+            return
+    images = []
+    for device in ("cpu", "gpu"):
+        with Tessera(size=65, seed=2, device=device) as w:  # blades on a slope, leaning in the wind
+            w.call("channel", name="terrain.height", values=[.4 * (i % 65) + .2 * (i // 65) for i in range(65 * 65)])
+            w.call("weather.set", wind_speed=9, wind_dir=1, cloud=0, hour=14)
+            w.call("flora.turf", cover=.8, height=.6, flowers=.05)
+            r = w.call("render.image", target=[32, 19.5, 32], distance=6, pitch=25, width=192, height=128, supersample=2, encode="base64")
+            assert r["device"] == device and r["triangles"] > 50000, r["triangles"]
+            images.append(png_ok(base64.b64decode(r["png_base64"]), pixels=True))
+    diff = sum(abs(a - b) for a, b in zip(*images)) / len(images[0])
+    assert diff < 8, diff
 
 
 @test
@@ -3333,9 +3358,11 @@ def bodies_follow_archetypes():
     r = Tessera("render")
     looks = Tessera(size=33).call("fauna.look")
     cat = looks["archetypes"]
-    assert set(cat) == {"biped", "quadruped", "winged", "finned"}
+    assert set(cat) == {"biped", "quadruped", "equine", "winged", "finned"}
     assert {"idle", "walk", "run", "work"} <= set(cat["biped"]["clips"])
     assert {"walk", "trot", "run", "graze"} <= set(cat["quadruped"]["clips"])
+    assert {"walk", "trot", "run", "gallop", "graze", "jump"} <= set(cat["equine"]["clips"])
+    assert {"horse", "pony", "draft_horse", "foal", "donkey", "zebra"} <= set(cat["equine"]["presets"]) and "horse" not in cat["quadruped"]["presets"]
     assert {"fly", "glide"} <= set(cat["winged"]["clips"]) and "swim" in cat["finned"]["clips"]
     presets = [p for a in cat.values() for p in a["presets"]]
     assert {"man", "woman", "old_man", "child", "deer", "sheep", "cat", "dog", "horse", "bird", "fish"} <= set(presets)
@@ -3351,7 +3378,7 @@ def bodies_follow_archetypes():
     assert run != rest and still
     # Parameters reshape the standard body; bad input is refused.
     r.call("clear")
-    r.call("submit", bodies=[{"body": {"archetype": "biped", "params": {"stoop": 1, "height": 1.6}, "colors": {"shirt": "#aa3322"}}}])
+    r.call("submit", bodies=[{"body": {"archetype": "biped", "params": {"kyphosis": 1, "height": 1.6}, "colors": {"shirt": "#aa3322"}}}])
     for bad in [{"body": "unicorn"}, {"body": {"archetype": "biped", "params": {"height": 9}}},
                 {"body": {"preset": "deer", "params": {"wings": 1}}}, {"body": {"preset": "deer", "colors": {"shirt": "#ffffff"}}},
                 {"body": {"preset": "cat", "pattern": "plaid"}}, {"body": "man", "clip": "fly"}]:
@@ -3401,6 +3428,73 @@ def bodies_follow_archetypes():
         clips = {p.get("clip") for p in placed if p["mesh"].startswith(("person_", "animal_"))}
         assert clips & {"walk", "work", "idle", "graze"}, clips
         assert len(doc["meshes"]) == len({m["name"] for m in doc["meshes"]})
+
+
+GIRTHS = ("neck", "chest", "underbust", "waist", "hip", "head", "thigh", "knee", "calf", "ankle", "upper_arm", "forearm")
+
+
+def person_mesh(params):
+    """Positions of an undressed, hairless body as a file has it, and its triangles."""
+    with Tessera("render") as r:
+        r.call("submit", bodies=[{"body": {"archetype": "biped", "params": {"clothes": 0, "hair": 0, **params}}}])
+        data = base64.b64decode([f for f in r.export(formats=["glb"])["files"] if f["path"].endswith(".glb")][0]["base64"])
+    doc = glb_json(data)
+    mesh = next(m for m in doc["meshes"] if m["name"].startswith("body."))["primitives"][0]
+    at, tris = glb_accessor(data, doc, mesh["attributes"]["POSITION"]), glb_accessor(data, doc, mesh["indices"])
+    return [at[i:i + 3] for i in range(0, len(at), 3)], [tris[i:i + 3] for i in range(0, len(tris), 3)]
+
+
+@test
+def people_have_the_measures_asked_for():
+    with Tessera("people") as w:
+        for body in ["man", "woman", "heavy_man", "old_man", "child", {"archetype": "biped", "params": {"sex": 1, "age": 50, "weight": .9}},
+                     {"archetype": "biped", "params": {"weight": 0, "muscle": 0}}]:
+            m = w.call("people.measure", body=body)
+            assert abs(m["stature"]["got"] / m["stature"]["want"] - 1) < .002
+            for k in GIRTHS:
+                assert abs(m[k]["got"] / m[k]["want"] - 1) < .025, (body, k, m[k])
+        def girth(name, **p):
+            return w.call("people.measure", body={"archetype": "biped", "params": p})[name]["got"]
+        assert girth("waist", weight=.9) > girth("waist", weight=.2) + .15
+        assert girth("upper_arm", muscle=1) > girth("upper_arm", muscle=0) * 1.1
+        assert girth("chest", sex=1, bust=1) > girth("chest", sex=1, bust=0) + .03
+        assert abs(girth("waist", waist=1.2) / girth("waist") - 1.2) < .03
+        for bad in ({}, {"body": "deer"}, {"body": {"archetype": "biped", "params": {"age": 400}}}):
+            try:
+                w.call("people.measure", bad)
+                raise AssertionError("accepted %s" % bad)
+            except TesseraError:
+                pass
+
+
+@test
+def people_of_any_shape_stay_whole():
+    tall = {}
+    for name, p in {"plain": {"height": 1.8}, "small": {"age": 2}, "tall": {"height": 2.3, "muscle": 1, "weight": 1},
+                    "bent": {"age": 95, "kyphosis": 1, "weight": 1, "height": 1.4},
+                    "odd": {"upperarm_l": 1.6, "forearm_l": 1.5, "shin_r": .7, "hand_l": 2.2, "head": 1.5, "belly": .2, "face1": 4, "face2": -4}}.items():
+        at, tris = person_mesh(p)
+        ys = [v[1] for v in at]
+        assert all(math.isfinite(c) for v in at for c in v)
+        assert abs(min(ys)) < .02, (name, min(ys))
+        tall[name] = max(ys) - min(ys)
+        # A body turned inside out would have less than its volume.
+        volume = 0
+        for a, b, c in ([at[i] for i in t] for t in tris):
+            volume += (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6
+        assert volume > .006 * tall[name] ** 3, (name, volume)
+    assert abs(tall["plain"] - 1.8) < .01 and abs(tall["tall"] - 2.3) < .015
+    assert .8 < tall["small"] < 1.0 and tall["bent"] < 1.36
+
+
+@test
+def crowds_are_coarser_far_off():
+    with Tessera(size=129) as w:
+        w.call("people.spawn", x=64, z=64, count=20)
+        def triangles(distance):
+            return w.call("render.image", width=48, height=32, target=[64, 1, 64], pitch=5, distance=distance, encode="base64")["triangles"]
+        near, mid, far = triangles(2), triangles(9), triangles(60)
+        assert near > mid > 2 * far, (near, mid, far)
 
 
 def flora_meshes(w, name):
@@ -4690,7 +4784,7 @@ def presented_lists_by_name():
         assert now["physics"]["parts"]["indices"] == told["physics"]["parts"]["indices"]
         w.call("present", meshes=["rain*"])
         drops = rows(w, "raindrop", "instances")
-        assert drops[1][1] == 17 and w.view("raindrop", "instances")[1][2] > told["raindrop"]["parts"]["instances"]
+        assert drops[1][1] == 19 and w.view("raindrop", "instances")[1][2] > told["raindrop"]["parts"]["instances"]
         # What is gone is gone, once asked for.
         w.call("weather.set", rain=0)
         assert "raindrop" not in {m["name"] for m in w.call("present", engines=["weather"])["meshes"]}
@@ -4789,7 +4883,9 @@ def outputs_are_what_is_declared():
         w.call("stone.cliff", path=[[8, 90], [30, 95], [34, 120], [10, 122]])
         w.call("stone.scatter", path=[[90, 90], [120, 90], [120, 120], [90, 120]], count=20)
         w.call("settlement.develop", density="village", style="temperate")
+        w.call("settlement.flag", x=20, z=20)
         w.call("flora.scatter", path=[[60, 90], [90, 90], [90, 120], [60, 120]], kind="oak", density=6)
+        w.call("flora.turf", circle=dict(x=75, z=60, r=9), flowers=.05)
         w.call("weather.advance", hours=3)
         w.call("weather.set", temperature=14, wind_speed=1, fog=.8, rain=.5)
         w.call("weather.advance", hours=1)
@@ -4850,6 +4946,11 @@ def scene(name):
 @test
 def scene_sailing():
     scene("sailing")
+
+
+@test
+def scene_riding():
+    scene("riding")
 
 
 @test
@@ -5184,31 +5285,132 @@ def a_mount_keeps_its_route_and_takes_the_gait_of_its_speed():
         assert w.call("fauna.dismiss", id=ride)["removed"] == 1
 
 
-@test
-def a_galloping_hoof_stays_where_it_was_set_down():
+def hoof_slides(speed, body="horse"):
+    """How far each hoof drifts while it is down: the worst over a few strides, how often one came down, the lowest place."""
     with Tessera(size=129) as w:
-        w.call("fauna.ride", path=[[10, 64], [118, 64]], speed=9, rider=False, mane=False)
-        for _ in range(20):
+        w.call("fauna.ride", path=[[10, 64], [118, 64]], speed=speed, rider=False, mane=False, horse=body)
+        for _ in range(12):
             w.tick(0.01)
-        planted, moved, sunk = 0, [], 0.0
-        before = None
-        for _ in range(45):  # more than one stride
+        rest = None
+        run, worst, landed, low = [None] * 4, 0.0, 0, 0.0
+        for _ in range(int(120 if speed > 3 else 200)):
             w.tick(0.01)
             w.call("present", engines=["fauna"])
-            at = "mount_1"
-            row = ride_rows(w, at, "instances")[0]
+            if rest is None:  # the toes: the foremost of the lowest points of each hoof
+                p = ride_rows(w, "mount_1")
+                feet = [[i for i, q in enumerate(p) if q[1] < 0.004 and (q[0] > 0) == left and (q[2] > 0) == fore] for left in (True, False) for fore in (True, False)]
+                rest = [sorted(f, key=lambda i: -p[i][2])[:3] for f in feet]
+                assert all(rest), [len(f) for f in feet]
+            row = ride_rows(w, "mount_1", "instances")[0]
             c, s = math.cos(row[3]), math.sin(row[3])
-            now = [(row[0] + c * x + s * z, row[1] + y, row[2] - s * x + c * z) for x, y, z in ride_rows(w, at, "posed")]
-            sunk = min(sunk, min(p[1] for p in now))
-            if before:
-                down = [i for i, p in enumerate(before) if p[1] < 0.02 and now[i][1] < 0.02]
-                if down:
-                    planted += 1
-                    moved.append(min(abs(now[i][0] - before[i][0]) for i in down))
-            before = now
-        # The body goes 9 cm a step; a foot on the ground stays within 2.
-        moved.sort()
-        assert planted >= 12 and moved[len(moved) // 2] < 0.02 and sunk > -0.15, (planted, moved[len(moved) // 2], sunk)
+            posed = ride_rows(w, "mount_1", "posed")
+            low = min(low, min(q[1] for q in posed))
+            for k, toes in enumerate(rest):
+                x, y, z = (sum(posed[i][a] for i in toes) / len(toes) for a in range(3))
+                if y > 0.006:
+                    run[k] = None
+                    continue
+                at = row[0] + c * x + s * z
+                if run[k] is None:
+                    run[k], landed = [at, at], landed + 1
+                run[k] = [min(run[k][0], at), max(run[k][1], at)]
+                worst = max(worst, run[k][1] - run[k][0])
+        return worst, landed, low
+
+
+@test
+def hooves_stay_where_they_are_set_down_in_every_gait():
+    for speed, body in ((1.5, "horse"), (3.2, "horse"), (5.5, "horse"), (9, "horse"), (14, "horse"), (9, "draft_horse"), (2.2, "foal"), (4, "donkey")):
+        worst, landed, low = hoof_slides(speed, body)
+        assert worst < 0.02 and landed >= 4 and low > -0.02, (body, speed, worst, landed, low)
+
+
+@test
+def a_horse_strides_longer_the_faster_it_goes():
+    # Metres gone between two landings of the same hoof grow with the speed.
+    with Tessera(size=129) as w:
+        ride = w.call("fauna.ride", path=[[4, 64], [124, 64]], speed=1.2, rider=False, mane=False)["id"]
+        gone = []
+        for speed in (1.2, 2.0, 3.0, 4.6, 6.0, 9.0, 13.0):
+            w.call("fauna.pace", id=ride, speed=speed)
+            for _ in range(60):
+                w.tick(0.04)
+            w.call("present", engines=["fauna"])
+            p = ride_rows(w, "mount_%d" % ride)
+            toe = min((i for i, q in enumerate(p) if q[0] > 0 and q[2] < 0 and q[1] < 0.004), key=lambda i: -p[i][2])
+            down, marks = True, []
+            for _ in range(300):
+                w.tick(0.01)
+                w.call("present", engines=["fauna"])
+                now = ride_rows(w, "mount_%d" % ride, "posed")[toe][1] < 0.01
+                if now and not down:
+                    marks.append(record(w, "fauna.riders")[0]["along"])
+                down = now
+                if len(marks) == 2:
+                    break
+            gone.append(marks[1] - marks[0] if len(marks) == 2 else None)
+            if w and record(w, "fauna.riders")[0]["along"] > 80:
+                w.call("fauna.dismiss", id=ride)
+                ride = w.call("fauna.ride", path=[[4, 64], [124, 64]], speed=speed, rider=False, mane=False)["id"]
+        assert all(gone) and all(a < b for a, b in zip(gone, gone[1:])), gone
+        assert 1.25 < gone[0] < 1.9 and 5 < gone[-1] < 7.5, gone
+
+
+@test
+def a_herd_of_horses_is_as_fine_as_it_is_seen():
+    with living_world() as w:
+        w.call("fauna.species", add={"name": "horse", "habitat": "land", "mover": "hoof", "body": "horse", "diet": "herbivore", "prefers": "meadow",
+                                     "walk": 1.4, "run": 9.0, "leg_length": 1.05, "fear": 18.0, "herd_min": 3, "herd_max": 3,
+                                     "hunger_rate": 0.04, "thirst_rate": 0.08})
+        w.call("fauna.spawn", kind="horse", x=48, z=48, count=1, radius=1)
+        size = {}
+        for name, away in (("animal_horse_near", 4), ("animal_horse", 20), ("animal_horse_far", 60)):
+            w.call("present", engines=["fauna"])
+            x, y, z = ride_rows(w, "animal_horse", "instances")[0][:3]
+            w.call("present", engines=["fauna"], eye=[x + away, y + 1, z])
+            size[name] = w.view(name, "positions")[1][0]
+        assert size["animal_horse_near"] > 2 * size["animal_horse"] > 5 * size["animal_horse_far"], size
+
+
+@test
+def horses_are_one_closed_skin_of_the_size_asked_for():
+    def built(body):
+        with Tessera(size=33) as w:
+            w.call("fauna.ride", path=[[6, 16], [26, 16]], speed=0, rider=False, mane=False, horse=body)
+            w.call("present", engines=["fauna"])
+            pts = ride_rows(w, "mount_1")
+            flat, _ = w.view("mount_1", "indices")
+            return pts, list(flat)
+
+    seen = {}
+    for name in ("horse", "pony", "draft_horse", "zebra"):
+        body = {"preset": name, "params": {"mane": 0, "mane_up": 0, "tail": 0}}
+        pts, tri = built(body)
+        cells, root = {}, list(range(len(pts)))
+
+        def top(i):
+            while root[i] != i:
+                i = root[i]
+            return i
+
+        for i, p in enumerate(pts):  # the same corner may be worked out from both sides, a hair apart
+            for ds in itertools.product((-0.1, 0.1), repeat=3):
+                k = cells.setdefault(tuple(math.floor(v * 1e5 + d) for v, d in zip(p, ds)), i)
+                root[top(i)] = top(k)
+        at = [top(i) for i in range(len(pts))]
+        edges = {}
+        for i in range(0, len(tri), 3):
+            a, b, c = (at[k] for k in tri[i:i + 3])
+            if len({a, b, c}) == 3:
+                for e in ((a, b), (b, c), (c, a)):
+                    edges[e] = edges.get(e, 0) + 1
+        open_ = [e for e, n in edges.items() if edges.get((e[1], e[0]), 0) != n]
+        assert not open_, (name, len(open_), len(edges))
+        assert abs(min(p[0] for p in pts) + max(p[0] for p in pts)) < 0.002, name + " is lopsided"
+        withers = max(p[1] for p in pts if abs(p[0]) < 0.03 and 0.30 * max(q[2] for q in pts) < p[2] < 0.42 * max(q[2] for q in pts))
+        seen[name] = (withers, len(tri) // 3)
+    assert abs(seen["horse"][0] - 1.6) < 0.05 and seen["pony"][0] < 1.35 and seen["draft_horse"][0] > 1.68, seen
+    assert 14000 < seen["horse"][1] < 19000, seen
 
 
 @test
@@ -5222,14 +5424,121 @@ def hair_and_cloth_stream_behind_and_dust_rises_from_dry_ground():
             w.call("present", engines=["fauna"])
             x = record(w, "fauna.riders")[0]["x"]
             points = ride_rows(w, "fauna.drape")
+            cloth = ride_rows(w, "fauna.cloth")
             dust = w.view("fauna.dust")
             back = sorted(x - p[0] for p in points)
-            return back[len(back) // 2], min(p[1] for p in points), dust[1][0] if dust else 0
+            hem = cloth[59 * 39 - 39:59 * 39]  # the last row of the cape
+            return back[len(back) // 2], min(p[1] for p in points), dust[1][0] if dust else 0, sum(p[1] for p in hem) / 39
 
     still, fast, wet = run(0, 0), run(9, 0), run(9, 1)
     # Standing, the long hair hangs; at a gallop the air holds it up and back.
     assert fast[1] > still[1] + 0.3 and fast[0] > still[0] + 0.05, ("streaming", still, fast)
+    assert fast[3] > still[3] + 0.3, ("cloth", still, fast)
     assert still[2] == 0 and fast[2] > 30 and wet[2] < fast[2] / 5, ("dust", still[2], fast[2], wet[2])
+
+
+def refused(*calls):
+    for call in calls:
+        try:
+            call()
+        except TesseraError:
+            continue
+        raise AssertionError("accepted")
+
+
+@test
+def hanging_strips_lean_in_the_wind_as_their_weight_asks():
+    with Tessera(size=33) as w:
+        for wind in (2, 4):
+            r = w.call("people.fabrics", wind=wind)
+            assert len(r["fabrics"]) == 9, r["fabrics"].keys()
+            for name, got in r["lean"].items():
+                # Weight along the strip's face against the push square to it:
+                # m g sin a = (rho Cd / 2) (v cos a)^2.
+                pull = r["fabrics"][name]["g_per_m2"] / 1000 * 9.81 / (0.5 * 1.2 * 1.2 * wind * wind)
+                want = math.degrees(math.asin((math.sqrt(pull * pull + 4) - pull) / 2))
+                assert abs(got["degrees"] / want - 1) < 0.1, (name, wind, got, want)
+                assert got["stretch"] < 0.05, (name, wind, got)
+        refused(lambda: w.call("people.fabrics", wind=50), lambda: w.call("people.fabrics", wind=1, fabric="tin"))
+
+
+def dressed(garments, wind=0, clip="idle", seconds=1.5, body="man"):
+    """One person who faces -z in clothes: where they stand and the points of the clothes."""
+    with Tessera(size=33) as w:
+        w.call("weather.set", wind_speed=wind, wind_dir=math.pi / 2, rain=0)
+        w.call("people.looks", bodies=[body])
+        w.call("people.spawn", x=16, z=16, count=1)
+        w.call("people.hold", person=0, clip=clip, yaw=180)
+        w.call("people.wear", person=0, garments=garments)
+        for _ in range(int(seconds * 60)):
+            w.tick(1 / 60)
+        at = record(w, "people.agents")[0]
+        w.call("present", engines=["people"])
+        return at, ride_rows(w, "people.cloth")
+
+
+@test
+def loose_clothes_hang_stream_and_stay_with_a_body_that_sits():
+    def low(garment, **k):
+        at, points = dressed([garment], **k)
+        assert all(math.dist(p, (at[0], at[1] + 1, at[2])) < 2 for p in points), (garment, "flew off")
+        hem = points[-39:]  # the last row of a cape
+        return at, points, sum(p[1] for p in hem) / 39 - at[1], sum(p[2] for p in hem) / 39 - at[2]
+
+    _, _, still, near = low({"kind": "cape"})
+    _, _, blown, far = low({"kind": "cape"}, wind=8)
+    assert still < 0.6 and blown > still + 0.4 and far > near + 0.4, ("cape", still, near, blown, far)
+    _, _, leather, _ = low({"kind": "cape", "fabric": "leather"}, wind=8)
+    assert leather < blown - 0.1, ("heavy leather hangs lower", leather, blown)
+    laps = []
+    for clip in ("idle", "sit"):  # over the lap it lies forward of the body
+        at, skirt = dressed([{"kind": "skirt"}], clip=clip, body="woman", seconds=0.5)
+        laps.append(sum(at[2] - p[2] > 0.2 for p in skirt))
+    assert laps[1] > 200 and laps[1] > 2 * laps[0], ("lap", laps)
+    with Tessera(size=33) as w:
+        w.call("people.spawn", x=16, z=16, count=1)
+        w.call("people.hold", person=0, clip="sit", yaw=90)
+        w.call("people.wear", garments=[{"kind": "scarf", "fabric": "wool"}])
+        where = record(w, "people.agents")[0][:3]
+        for _ in range(20):
+            w.tick(0.05)
+        assert record(w, "people.agents")[0][:3] == where
+        refused(lambda: w.call("people.wear", person=7, garments=[]), lambda: w.call("people.wear", garments=[{"kind": "tent"}]),
+                lambda: w.call("people.wear", garments=[{"kind": "cape", "fabric": "tin"}]), lambda: w.call("people.wear", garments=[{"kind": "cape", "length": 9}]),
+                lambda: w.call("people.hold", clip="swim"))
+        saved = w.call("save")
+        with Tessera(size=33) as v:
+            v.call("load", data=saved.get("state", saved))
+            v.tick(0.05)
+            v.call("present", engines=["people"])
+            assert len(ride_rows(v, "people.cloth")) > 100
+        w.call("people.wear", garments=[])
+        w.tick(0.05)
+        w.call("present", engines=["people"])
+        assert w.view("people.cloth") is None
+
+
+@test
+def flags_fly_down_the_wind_and_banners_hang():
+    def fly(wind, **k):
+        with Tessera(size=33) as w:
+            w.call("weather.set", wind_speed=wind, wind_dir=0, rain=0)
+            group = w.call("settlement.flag", x=16, z=16, height=5, length=1.6, width=1, **k)["group"]
+            for _ in range(90):
+                w.tick(1 / 30)
+            w.call("present", engines=["settlement"])
+            ground = w.call("terrain.sample", points=[[16, 16]])["heights"][0]
+            points = ride_rows(w, "settlement.cloth")
+            assert w.call("settlement.remove", group=group)["removed"] == 1
+            w.tick(0.05)
+            w.call("present", engines=["settlement"])
+            assert w.view("settlement.cloth") is None
+            refused(lambda: w.call("settlement.flag", x=-5, z=3), lambda: w.call("settlement.flag", height=1.6, width=3), lambda: w.call("settlement.flag", fabric="tin"))
+            return max(p[0] for p in points) - 16, min(p[1] for p in points) - ground
+
+    calm, windy = fly(0), fly(9)
+    assert windy[0] > 1 and calm[0] < 0.7 and windy[1] > calm[1] + 0.3, (calm, windy)
+    assert abs(fly(0, hangs=True)[1] - (5 - 0.1 - 1.6)) < 0.05
 
 
 @test
@@ -5253,6 +5562,119 @@ def a_hogback_of_tilted_beds_and_a_close_sward():
         w.call("flora.reset")
         close = w.call("flora.scatter", path=area, kind="grass", density=10, sward=0.4, seed=2)["total"]
         assert close > 2.5 * thin, (thin, close)
+
+
+def blades(w, eye):
+    """Blades of turf about an eye: (kind, x, z) -> height, and every triangle from above by eighths of a metre."""
+    stand, seen = {}, {}
+    for m in w.call("present", engines=["flora"], eye=eye)["meshes"]:
+        if not m["name"].startswith("flora.turf.") or "flowers" in m["name"]:
+            continue
+        at, places = list(w.view(m["name"], "positions")[0]), w.view(m["name"], "instances")[0]
+        top = max(at[1::3])
+        for i in range(0, len(places), 19):
+            x, y, z, yaw = places[i:i + 4]
+            stand[m["name"].split(".")[2], round(x, 2), round(z, 2)] = places[i + 5] * top
+            if abs(x - eye[0]) > 4 or abs(z - eye[2]) > 4:
+                continue
+            c, s = math.cos(yaw), math.sin(yaw)
+            flat = [(c * at[k] + s * at[k + 2] + x, c * at[k + 2] - s * at[k] + z) for k in range(0, len(at), 3)]
+            for k in range(0, len(flat), 3):
+                xs, zs = zip(*flat[k:k + 3])
+                for i8 in range(int(min(xs) * 8), int(max(xs) * 8) + 1):
+                    for k8 in range(int(min(zs) * 8), int(max(zs) * 8) + 1):
+                        seen.setdefault((i8, k8), []).append(flat[k:k + 3])
+    return stand, seen
+
+
+@test
+def turf_covers_what_was_asked():
+    def hidden(seen, x, z):
+        for a, b, c in seen.get((int(x * 8), int(z * 8)), ()):
+            turns = [(q[0] - p[0]) * (z - p[1]) - (q[1] - p[1]) * (x - p[0]) for p, q in ((a, b), (b, c), (c, a))]
+            if min(turns) >= 0 or max(turns) <= 0:
+                return True
+        return False
+
+    with Tessera(size=65) as w:
+        w.call("channel", name="terrain.height", fill=1)
+        dice = random.Random(4)
+        spots = [(29.5 + 5 * dice.random(), 29.5 + 5 * dice.random()) for _ in range(2500)]
+        for share in (.3, .6, .9):
+            told = w.call("flora.turf", cover=share, height=.35)
+            assert abs(told["cover"] - share) < .005 and "reasons" not in told, told
+            for up in (3, 11, 25):  # each kind of blade on its own
+                seen = blades(w, [32, 1 + up, 32])[1]
+                found = sum(hidden(seen, x, z) for x, z in spots) / len(spots)
+                assert abs(found - share) < .05, (share, up, found)
+        short = w.call("flora.turf", cover=.9, height=.05)
+        assert short["cover"] < .8 and any("cover at most" in r for r in short["reasons"]), short
+        for bad in (dict(cover=1.2), dict(height=0), dict(dry=-1), dict(flowers=.9), dict(circle=dict(x=-90, z=-90, r=2))):
+            before = list(w.channel("flora.turf")[0])
+            try:
+                w.call("flora.turf", **bad)
+                raise AssertionError("accepted %s" % bad)
+            except TesseraError:
+                assert list(w.channel("flora.turf")[0]) == before
+        try:
+            w.call("present", eye=[1, 2])
+            raise AssertionError("eye of two numbers")
+        except TesseraError:
+            pass
+
+
+@test
+def turf_keeps_off_what_is_there_and_goes_with_it():
+    with Tessera(size=129, seed=3) as w:
+        w.call("terrain.generate", preset="plains", amplitude=1, paint=False)
+        w.call("settlement.road", path=[[10, 40], [118, 40]], width=5)
+        w.call("terrain.brush", tool="lower", x=90, z=90, radius=14, amount=5)
+        low = w.call("terrain.sample", points=[[90, 90]])["heights"][0]
+        w.call("hydro.fill", x=90, z=90, level=low + 1.5)
+        told = w.call("flora.turf", cover=.9)
+        assert told["bare"]["road"] > 500 and told["bare"]["water"] > 50 and told["cover"] < .88 and told["reasons"], told
+        assert told["cover_where_open"] > .89
+        stand = blades(w, [64, 3, 44])[0]
+        assert len(stand) > 1500 and not [k for k in stand if k[0] != "tufts" and abs(k[2] - 40) < 2.5]
+        assert not [k for k in blades(w, [90, 3, 90])[0] if k[1:] == (90, 90)]
+        # Kept in a snapshot; burnt, dug out and reset.
+        with Tessera(size=129) as v:
+            v.call("load", data=w.call("save"))
+            assert v.call("flora.stats")["turf"] == w.call("flora.stats")["turf"]
+        cells = w.call("flora.stats")["turf"]["cells"]
+        w.call("flora.erase", circle=dict(x=30, z=100, r=6))
+        fewer = w.call("flora.stats")["turf"]["cells"]
+        assert 100 < cells - fewer < 125
+        w.call("fire.light", x=64, z=100, kw=400)
+        for _ in range(8):
+            w.tick(.5)
+        assert w.call("flora.stats")["turf"]["cells"] < fewer - 5
+        assert w.call("flora.stats")["total"] == 0, "turf is no plant"
+        w.call("flora.reset")
+        assert w.call("flora.stats")["turf"]["cells"] == 0 and not blades(w, [64, 3, 44])[0]
+
+
+@test
+def turf_reaches_across_and_never_jumps():
+    with Tessera(size=385, seed=5) as w:
+        w.call("terrain.generate", preset="plains", amplitude=2, paint=False)
+        told = w.call("flora.turf", cover=.9, height=.35)
+        assert told["cells"] == 385 * 385 and told["cover"] > .895
+        level = w.call("terrain.sample", points=[[200, 200]])["heights"][0] + 1.7
+        before = blades(w, [200, level, 200])[0]
+        # No gap: every open metre near by, and tufts all about to the end of their reach.
+        near = {k[1:] for k in before if k[0] != "tufts"}
+        assert all((x, z) in near for x in range(172, 229) for z in range(172, 229) if math.hypot(x - 200, z - 200) < 30)
+        for turn in range(24):
+            for far in range(46, 105, 8):
+                x, z = 200 + far * math.cos(turn * math.pi / 12), 200 + far * math.sin(turn * math.pi / 12)
+                assert any(k[0] == "tufts" and abs(k[1] - x) < 9 and abs(k[2] - z) < 9 for k in before), (turn, far)
+        # A step of the camera changes every height a little; what comes and goes is still flat.
+        for step in range(1, 9):
+            after = blades(w, [200 + .25 * step, level, 200])[0]
+            most = max(abs(after.get(k, 0) - before.get(k, 0)) for k in set(before) | set(after))
+            assert most < .35 * .3, (step, most)
+            before = after
 
 
 @test

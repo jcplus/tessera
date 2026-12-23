@@ -7,14 +7,16 @@
 //   view.blend(rest / 0.05);           // each frame: 0 the step before the last .. 1 the last
 //
 // `material` gets the entry of the mesh as call("present") tells it: name,
-// engine, material (roughness, metal, sheen, specular), double_sided, glows.
+// engine, material (roughness, metal, sheen, specular), double_sided, glows,
+// thin: blades whose both sides are lit by the normals as they are, so do not
+// turn these round for the back.
 // Colours are linear. film and materials are attributes "film" and "surface".
 // view.lamps holds LAMP numbers for each lamp that shines, blended like the
 // rest: place x y z, colour, the way it faces, half its width and height,
 // cast, reach, number of the body that carries it. A PointLight of that colour
 // with an intensity of cast and a decay of 2 throws the same light.
 
-const NEW = 0xffffffff, ROW = 17;  // numbers of a place: x y z yaw, scale, tint, clip, time, film, lean x z, feet
+const NEW = 0xffffffff, ROW = 19;  // numbers of a place: x y z yaw, scale, tint, clip, time, film, lean x z, feet, slope x z
 export const LAMP = 14;
 const FIXED = { colors: "color", film: "film", materials: "surface" };
 const MOVING = { positions: "position", normals: "normal" };
@@ -128,11 +130,12 @@ export function createView(THREE, world, { material, jump = 4 } = {}) {
   // its top as far aside as the wind pushes it.
   function stand(p, i, share, out, at) {
     const { was, now } = p, k = i * ROW;
-    const far = Math.hypot(now[k] - was[k], now[k + 1] - was[k + 1], now[k + 2] - was[k + 2]) > jump;
+    const far = Math.hypot(now[k] - was[k], now[k + 1] - was[k + 1], now[k + 2] - was[k + 2]) > (p.steady ? 1e-3 : jump);
     const mix = c => far ? now[k + c] : was[k + c] + (now[k + c] - was[k + c]) * share;
     const turn = now[k + 3] - was[k + 3], yaw = far ? now[k + 3] : was[k + 3] + Math.atan2(Math.sin(turn), Math.cos(turn)) * share;
     const c = Math.cos(yaw), s = Math.sin(yaw), x = mix(4), z = mix(6), lean = p.top > 0 ? 1 / p.top : 0;
-    [c * x, 0, -s * x, 0, mix(13) * lean, mix(5), mix(14) * lean, 0, s * z, 0, c * z, 0, mix(0), mix(1), mix(2), 1].forEach((v, e) => { out[at + e] = v; });
+    const up = now[k + 17], on = now[k + 18];  // it lies on a slope
+    [c * x, up * c * x - on * s * x, -s * x, 0, mix(13) * lean, mix(5), mix(14) * lean, 0, s * z, up * s * z + on * c * z, c * z, 0, mix(0), mix(1), mix(2), 1].forEach((v, e) => { out[at + e] = v; });
   }
 
   function remove(p) {
@@ -157,7 +160,7 @@ export function createView(THREE, world, { material, jump = 4 } = {}) {
       for (const [name, p] of [...props]) if (!there.has(name)) drop(name, p);
       for (const told of meshes) {
         let p = props.get(told.name);
-        if (!p) props.set(told.name, p = { geometry: new THREE.BufferGeometry(), material: material(told), parts: {}, last: {}, moving: [], objects: [], top: 0 });
+        if (!p) props.set(told.name, p = { geometry: new THREE.BufferGeometry(), material: material(told), parts: {}, last: {}, moving: [], objects: [], top: 0, steady: told.steady });
         shape(p, told), objects(p, told);
         if (told.instances === undefined) p.now = null;
         else if (told.parts.instances !== p.parts.instances || told.parts.positions !== p.parts.positions) places(p, told);

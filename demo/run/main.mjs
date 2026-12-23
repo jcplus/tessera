@@ -51,7 +51,7 @@ function show(list) {
     const r = t.parts.instances;
     o.count = count;
     for (let i = 0; i < count; i++) {
-      if (r) { const k = i * 17; q.setFromAxisAngle(v.set(0, 1, 0), r[k + 3]); m4.compose(v.set(r[k], r[k + 1], r[k + 2]), q, one.setScalar(r[k + 4])); one.setScalar(1); }
+      if (r) { const k = i * 19; q.setFromAxisAngle(v.set(0, 1, 0), r[k + 3]); m4.compose(v.set(r[k], r[k + 1], r[k + 2]), q, one.setScalar(r[k + 4])); one.setScalar(1); }
       else m4.identity();
       o.setMatrixAt(i, m4);
     }

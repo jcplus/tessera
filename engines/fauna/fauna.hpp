@@ -8,6 +8,7 @@
 
 #include "tessera/body/body.hpp"
 #include "tessera/body/drape.hpp"
+#include "tessera/body/garment.hpp"
 #include "tessera/kernel/context.hpp"
 #include "tessera/kernel/math.hpp"
 
@@ -36,14 +37,16 @@ class Riding {
     std::vector<double> along;  // metres to each point of the path
     double speed = 9, v = 0, s = 0, phase = 0;
     bool loop = false, mane = true;
-    uint32_t cloth = 0;  // 0 none
+    std::vector<body::Garment> worn;  // loose clothes of the rider
     Design horse, rider;
     bool ridden = true;
     // Where it is now.
     body::Stance stance, seat;
-    std::string clip = "idle";
+    body::Pace pace;
+    body::Tack tack;
     double time = 0, rider_time = 0;
     std::shared_ptr<const Mesh> horse_mesh, rider_mesh;
+    std::unique_ptr<body::Outfit> outfit;
   };
   struct Speck {
     V3 at, v;
@@ -51,7 +54,7 @@ class Riding {
   };
 
   void place(Context& ctx, Mount& m, double dt);
-  void dress();  // hair and cloth for all mounts
+  void dress();  // hair for all mounts
   Pose horse_pose(const Mount& m) const;
   Pose rider_pose(const Mount& m) const;
 

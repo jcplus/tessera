@@ -39,7 +39,7 @@ class Terrain : public Engine {
     d["name"] = "terrain";
     d["version"] = kVersion;
     d["summary"] = "Height field and surface cover: brushes, regions, routes, generation and import.";
-    d["reads"] = Json::list(std::vector<std::string>{"weather.snow (display only)", "weather.wet (display only)", "settlement.edge (display only)", "settlement.spill (display only)", "sand.depth (display only)", "sand.moisture (display only)", "stone.face (display only)", "hydro.depth (paint and display only)", "hydro.wetness (paint only)", "planet.state (paint only)"});
+    d["reads"] = Json::list(std::vector<std::string>{"weather.snow (display only)", "weather.wet (display only)", "settlement.edge (display only)", "settlement.spill (display only)", "sand.depth (display only)", "sand.moisture (display only)", "stone.face (display only)", "flora.turf (display only)", "hydro.depth (paint and display only)", "hydro.wetness (paint only)", "planet.state (paint only)"});
     declare(d, R"J({
       "terrain.height":{"kind":"channel","for":"engines","holds":["height of the ground, m"],"when":"every operation that shapes the land, at once"},
       "terrain.cover":{"kind":"channel","for":"engines","holds":["red","green","blue","strength of the coat over the base ground"],"range":[0,1],

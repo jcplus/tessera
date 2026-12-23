@@ -48,12 +48,12 @@ void Stage::take(Scene&& scene) {
     if (p.placed) {
       p.places = std::move(places->second);
       std::vector<float> rows;
-      rows.reserve(p.places.size() * 17);
+      rows.reserve(p.places.size() * 19);
       for (const Instance& s : p.places) {
-        rows.insert(rows.end(), {s.x, s.y, s.z, s.yaw, s.sx, s.sy, s.sz, s.r, s.g, s.b, float(s.clip), s.time, s.film, s.lean_x, s.lean_z, s.foot_l, s.foot_r});
+        rows.insert(rows.end(), {s.x, s.y, s.z, s.yaw, s.sx, s.sy, s.sz, s.r, s.g, s.b, float(s.clip), s.time, s.film, s.lean_x, s.lean_z, s.foot_l, s.foot_r, s.rise_x, s.rise_z});
         p.moves |= m.skin && (s.clip >= 0 || s.foot_l != 0 || s.foot_r != 0);
       }
-      put(p.lists["instances"], 17, std::move(rows));
+      put(p.lists["instances"], 19, std::move(rows));
     } else p.lists.erase("instances");
     list("colors", 3, m.colors), list("film", 1, m.film), list("materials", 4, m.materials);
     auto whole = [&](const char* part, std::vector<uint32_t>& values) {
@@ -122,7 +122,7 @@ Json Stage::told() const {
     Json j = Json::object();
     j["name"] = name, j["engine"] = p.mesh.from;
     j["material"] = Json::list<double>({p.mesh.material.roughness, p.mesh.material.metal, p.mesh.material.sheen, p.mesh.material.specular});
-    j["double_sided"] = p.mesh.double_sided, j["casts_shadow"] = p.mesh.casts_shadow, j["glows"] = p.mesh.glows, j["moves"] = p.moves;
+    j["double_sided"] = p.mesh.double_sided, j["casts_shadow"] = p.mesh.casts_shadow, j["glows"] = p.mesh.glows, j["thin"] = p.mesh.thin, j["steady"] = p.mesh.steady, j["moves"] = p.moves;
     if (p.placed) j["instances"] = p.places.size();
     for (const auto& [part, l] : p.lists) j["parts"][part] = double(l.version);
     list.push(std::move(j));
