@@ -10,6 +10,8 @@
 
 namespace tessera {
 
+constexpr int kPlaceRow = 21;  // numbers of an instance, as in Instance; new ones go at the end
+
 class Stage {
  public:
   // Takes in what was presented anew. What came from the engines asked and

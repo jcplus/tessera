@@ -101,6 +101,11 @@ struct Instance {
   float lean_x = 0, lean_z = 0;  // metres by which wind pushes the top aside
   float foot_l = 0, foot_r = 0;  // ground height offset (m) under left/right feet for biped IK
   float rise_x = 0, rise_z = 0;  // slope it lies on: metres up for each metre along x and z
+  // Radians. A mesh faces +Z: it is rolled first (its right side, -X, goes
+  // down), then pitched (its nose goes up), then turned by yaw. One that is
+  // pitched or rolled does not lean in the wind.
+  float pitch = 0, roll = 0;
+  bool tilted() const { return pitch != 0 || roll != 0; }
   std::shared_ptr<const std::vector<float>> mix;  // weights of the morphs, or none
 };
 

@@ -76,6 +76,14 @@ Json place(const Profile& p, const Instance& s, int n, double pixels) {
   o["position"] = Json::list(pos);
   o["yaw_degrees"] = yaw;
   o["scale"] = Json::list(scl);
+  if (s.tilted() && p.id != "gamemaker") {  // the whole turn, x y z w, along the axes of position
+    const Rotation q = turned(s.yaw, s.pitch, s.roll);
+    std::vector<double> turn = {q.v.x, q.v.y, q.v.z, q.w};
+    if (p.id == "unreal") turn = {-q.v.x, -q.v.z, -q.v.y, q.w};
+    else if (p.id == "unity" || p.id == "c4d") turn = {-q.v.x, -q.v.y, q.v.z, q.w};
+    else if (p.id == "blender" || p.id == "max") turn = {q.v.x, -q.v.z, q.v.y, q.w};
+    o["rotation"] = Json::list(turn);
+  }
   if (s.lean_x != 0 || s.lean_z != 0) {  // how far the wind pushes the top aside
     std::vector<double> lean = {s.lean_x, 0, s.lean_z};
     if (p.id == "unreal") lean = {s.lean_x * 100, s.lean_z * 100, 0};
@@ -203,7 +211,7 @@ Json export_world(Context& ctx, Engine& root, const Json& args) {
   if (want("instances")) {
     Json list = Json::array();
     std::ostringstream csv;
-    csv << "mesh,x,y,z,yaw_degrees,sx,sy,sz\n";
+    csv << "mesh,x,y,z,yaw_degrees,sx,sy,sz,qx,qy,qz,qw\n";
     const Scene& all = gather();
     for (const auto& [mesh, items] : all.instances) {
       const Mesh* m = all.find(mesh);
@@ -216,7 +224,12 @@ Json export_world(Context& ctx, Engine& root, const Json& args) {
         }
         const Json& p = o.get("position");
         csv << mesh << ',' << p[0].number() << ',' << p[1].number() << ',' << p[2].number() << ',' << o.num("yaw_degrees", 0)
-            << ',' << o.get("scale")[0].number() << ',' << o.get("scale")[1].number() << ',' << o.get("scale")[2].number() << "\n";
+            << ',' << o.get("scale")[0].number() << ',' << o.get("scale")[1].number() << ',' << o.get("scale")[2].number();
+        for (size_t i = 0; i < 4; ++i) {  // empty for what stands upright
+          csv << ',';
+          if (o.has("rotation")) csv << o.get("rotation")[i].number();
+        }
+        csv << "\n";
         list.push(o);
       }
     }

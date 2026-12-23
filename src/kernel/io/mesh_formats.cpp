@@ -105,11 +105,12 @@ std::vector<uint8_t> glb(const Scene& scene, const Json&) {
     nodes.push(group);
     for (size_t i = 0; i < it->second.size(); ++i) {
       const Instance& s = it->second[i];
+      const Rotation q = turned(s.yaw, s.pitch, s.roll);
       Json node = Json::object();
       node["name"] = m.name + "_" + std::to_string(i);
       node["mesh"] = mi;
       node["translation"] = Json::list(std::vector<float>{s.x, s.y, s.z});
-      node["rotation"] = Json::list(std::vector<float>{0, std::sin(s.yaw / 2), 0, std::cos(s.yaw / 2)});
+      node["rotation"] = Json::list(std::vector<float>{float(q.v.x), float(q.v.y), float(q.v.z), float(q.w)});
       node["scale"] = Json::list(std::vector<float>{s.sx, s.sy, s.sz});
       nodes.push(node);
       nodes[gi]["children"].push(int(nodes.size() - 1));
@@ -310,13 +311,13 @@ std::string obj(const Scene& scene, const Json&) {
   size_t base = 1;
   auto emit = [&](const Mesh& m, const std::string& name, const Instance* s) {
     o << "o " << name << "\n";
-    float c = s ? std::cos(s->yaw) : 1, sn = s ? std::sin(s->yaw) : 0;
+    const Rotation q = s ? turned(s->yaw, s->pitch, s->roll) : Rotation{};
     for (size_t i = 0; i < m.positions.size(); i += 3) {
       float x = m.positions[i], y = m.positions[i + 1], z = m.positions[i + 2];
       if (s) {
         x *= s->sx, y *= s->sy, z *= s->sz;
-        float rx = c * x + sn * z, rz = -sn * x + c * z;
-        x = rx + s->x, y += s->y, z = rz + s->z;
+        const V3 to = q.rotate({x, y, z});
+        x = float(to.x) + s->x, y = float(to.y) + s->y, z = float(to.z) + s->z;
       }
       o << "v " << x << ' ' << y << ' ' << z;
       if (m.colors.size() == m.positions.size())
@@ -326,8 +327,8 @@ std::string obj(const Scene& scene, const Json&) {
     for (size_t i = 0; i < m.normals.size(); i += 3) {
       float x = m.normals[i], y = m.normals[i + 1], z = m.normals[i + 2];
       if (s) {
-        float rx = c * x + sn * z, rz = -sn * x + c * z;
-        x = rx, z = rz;
+        const V3 to = q.rotate({x, y, z});
+        x = float(to.x), y = float(to.y), z = float(to.z);
       }
       o << "vn " << x << ' ' << y << ' ' << z << "\n";
     }

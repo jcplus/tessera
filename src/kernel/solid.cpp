@@ -21,6 +21,13 @@ void Rotation::advance(V3 omega, double dt) {
   v = next * (1 / norm), w /= norm;
 }
 
+Rotation turned(double yaw, double pitch, double roll) {
+  const double cy = std::cos(yaw / 2), sy = std::sin(yaw / 2), cx = std::cos(pitch / 2), sx = -std::sin(pitch / 2), cz = std::cos(roll / 2), sz = std::sin(roll / 2);
+  const V3 a{cy * sx, sy * cx, -sy * sx};
+  const double w = cy * cx;
+  return {{cz * a.x + sz * a.y, cz * a.y - sz * a.x, cz * a.z + sz * w}, cz * w - sz * a.z};
+}
+
 double Solid::extent(V3 normal) const {
   if (shape == Shape::Sphere) return half.x;
   if (shape == Shape::Capsule) return std::abs(dot(normal, q.rotate({0, 1, 0}))) * half.y + half.x;

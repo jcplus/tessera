@@ -111,12 +111,16 @@ Shape fighter(const Design& d) {
   parts.push_back(hull({{-1.9, .64, .2, .2}, {0, .66, .24, .26}, {3, .52, .2, .2}, {5.2, .3, .05, .05}}, kSkin));
 
   // One skin from the end of the intake over its lip and along the engine
-  // into the nozzle.
-  constexpr double side = 1.32;
+  // into the nozzle. The mouth lies beside the body and below the root of the
+  // wing, clear of both.
+  constexpr double side = 1.32, mouth = 1.5;
   Loft engine;
-  engine.add(sections({{-1.7, -.42, .4, .4, .6}, {-3.04, -.42, .5, .49, .42}}, side, 36), kDark);
-  engine.add(section({-3.1, -.42, .56, .55, .42}, side, 36), kSkin);
-  auto cowl = eased(sections({{-3.1, -.42, .56, .55, .42}, {-1.6, -.42, .68, .62, .5}, {1, -.38, .80, .66, .62}, {4.6, -.28, .80, .70, .8}, {6.85, -.22, .70, .70}}, side, 36), 5);
+  engine.add(section({-1.7, -.5, .28, .32, .6}, mouth + .03, 36), kDark);
+  engine.add(section({-3.04, -.53, .36, .37, .42}, mouth, 36), kDark);
+  engine.add(section({-3.1, -.53, .41, .43, .42}, mouth, 36), kSkin);
+  auto cowl = sections({{-1.6, -.44, .68, .6, .5}, {1, -.38, .80, .66, .62}, {4.6, -.28, .80, .70, .8}, {6.85, -.22, .70, .70}}, side, 36);
+  cowl.insert(cowl.begin(), section({-3.1, -.53, .41, .43, .42}, mouth, 36));
+  cowl = eased(cowl, 5);
   cowl.erase(cowl.begin());
   engine.add(cowl, kSkin);
   engine.add(section({7.0, -.22, .69, .69}, side, 36), kDark);

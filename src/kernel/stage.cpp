@@ -48,12 +48,12 @@ void Stage::take(Scene&& scene) {
     if (p.placed) {
       p.places = std::move(places->second);
       std::vector<float> rows;
-      rows.reserve(p.places.size() * 19);
+      rows.reserve(p.places.size() * kPlaceRow);
       for (const Instance& s : p.places) {
-        rows.insert(rows.end(), {s.x, s.y, s.z, s.yaw, s.sx, s.sy, s.sz, s.r, s.g, s.b, float(s.clip), s.time, s.film, s.lean_x, s.lean_z, s.foot_l, s.foot_r, s.rise_x, s.rise_z});
+        rows.insert(rows.end(), {s.x, s.y, s.z, s.yaw, s.sx, s.sy, s.sz, s.r, s.g, s.b, float(s.clip), s.time, s.film, s.lean_x, s.lean_z, s.foot_l, s.foot_r, s.rise_x, s.rise_z, s.pitch, s.roll});
         p.moves |= m.skin && (s.clip >= 0 || s.foot_l != 0 || s.foot_r != 0 || s.mix);
       }
-      put(p.lists["instances"], 19, std::move(rows));
+      put(p.lists["instances"], kPlaceRow, std::move(rows));
       // Weights of the morphs, a row for each place.
       std::vector<float> mix;
       const size_t kinds = m.skin ? m.skin->morphs.size() : 0;

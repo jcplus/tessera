@@ -67,7 +67,7 @@ assert(step < 18, step);  // with room for a busy machine
 const shown = median(5, () => { sea.tick(.05), sea.call("present", { engines: ["hydro"] }); }) - step;
 sea.call("present", { engines: ["weather"], meshes: ["raindrop"] });
 const drops = sea.view("raindrop", "instances"), faces = sea.view("water", "indices");
-assert(drops.count > 100 && drops.comps === 19 && drops.values instanceof Float32Array);
+assert(drops.count > 100 && drops.comps === 21 && drops.values instanceof Float32Array);
 assert(faces.values instanceof Uint32Array && faces.values.length > 193 * 193 * 5);
 console.log("the sea to draw: " + shown.toFixed(1) + " ms");
 assert(shown < 20, shown);
@@ -123,6 +123,20 @@ assert(view.lamps.length === LAMP && view.lamps[LAMP - 1] === ship);
 assert.deepEqual([...gone], [...sea.view("", "lamps").values.slice(0, 3)]);
 view.blend(0);
 assert(Math.hypot(...hung.map((v, i) => v - gone[i])) > 1e-4 && hung.every((v, i) => Math.abs(view.lamps[i] - v) < 1e-5));
+// A pitched and rolled one is drawn where its mounts are told to be, half way
+// between two turns too. At the middle of the map the ground does not curve away.
+const fly = place => sea.call("render.submit", { clear: true, crafts: [{ craft: "missile", x: 96, y: 50, z: 96, scale: 2, ...place }] }).crafts[0].mounts[0];
+const nozzle = m => { const e = find("craft.0").instanceMatrix.array, p = m.at.map((v, i) => (v - [96, 50, 96][i]) / 2); return [0, 1, 2].map(r => e[r] * p[0] + e[r + 4] * p[1] + e[r + 8] * p[2] + e[r + 12]); };
+const close = (a, b) => a.forEach((v, i) => assert(Math.abs(v - b[i]) < 1e-4, `${a} is not ${b}`));
+const flat = fly({});
+view.update({ engines: ["render"] }), close(nozzle(flat), flat.at);
+const up = fly({ yaw: 30, pitch: 80, roll: 45 });
+view.update({ engines: ["render"] }), close(nozzle(flat), up.at);
+const far = fly({ yaw: 30, pitch: 100, roll: 45 }), mid = fly({ yaw: 30, pitch: 90, roll: 45 });
+fly({ yaw: 30, pitch: 100, roll: 45 }), view.update({ engines: ["render"] }), close(nozzle(flat), far.at);
+view.blend(.5), close(nozzle(flat), mid.at);
+sea.call("render.clear");
+view.update({ engines: ["render"] });
 sea.call("weather.set", { rain: 0 });
 view.update({ engines: ["weather"] });
 assert.equal(find("raindrop"), undefined);

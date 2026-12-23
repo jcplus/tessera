@@ -50,9 +50,18 @@ vec2 rise(float slope) {
   float a = floor(slope / 4096.0);
   return (vec2(a, slope - a * 4096.0) - 2048.0) / 512.0;
 }
+// A tilted instance, told by r3.z below 0, holds a quaternion instead of the
+// way it is turned and leans.
+vec3 tilt(vec3 p, vec4 q) {
+  return p + 2.0 * cross(q.xyz, p * q.w + cross(q.xyz, p));
+}
 vec3 worldPos(uint vertex, uint instId) {
   vec4 r0 = inst[instId * 4u], r1 = inst[instId * 4u + 1u], r3 = inst[instId * 4u + 3u];
   vec3 p = rawAttr(vertex, 0u) * r1.xyz;
+  if (r3.z < 0.0) {
+    p = tilt(p, vec4(r3.x, r1.w, r3.y, r0.w));
+    return r0.xyz + vec3(p.x, p.y + dot(rise(r3.w), p.xz), p.z);
+  }
   float rx = r0.w * p.x + r1.w * p.z, rz = -r1.w * p.x + r0.w * p.z;
   p = vec3(rx + r0.x, p.y + r0.y, rz + r0.z);
   float up = dot(rise(r3.w), vec2(rx, rz));
@@ -69,6 +78,11 @@ vec3 worldPos(uint vertex, uint instId) {
 vec3 worldNorm(uint vertex, uint instId) {
   vec4 r0 = inst[instId * 4u], r1 = inst[instId * 4u + 1u], r3 = inst[instId * 4u + 3u];
   vec3 n = rawAttr(vertex, 3u) / r1.xyz;
+  if (r3.z < 0.0) {
+    n = tilt(n, vec4(r3.x, r1.w, r3.y, r0.w));
+    n.xz -= rise(r3.w) * n.y;
+    return n;
+  }
   float rnx = r0.w * n.x + r1.w * n.z, rnz = -r1.w * n.x + r0.w * n.z;
   n = vec3(rnx, n.y, rnz);
   float py = rawAttr(vertex, 0u).y * r1.y;

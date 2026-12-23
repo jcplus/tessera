@@ -16,7 +16,7 @@
 // cast, reach, number of the body that carries it. A PointLight of that colour
 // with an intensity of cast and a decay of 2 throws the same light.
 
-const NEW = 0xffffffff, ROW = 19;  // numbers of a place: x y z yaw, scale, tint, clip, time, film, lean x z, feet, slope x z
+const NEW = 0xffffffff, ROW = 21;  // numbers of a place: x y z yaw, scale, tint, clip, time, film, lean x z, feet, slope x z, pitch, roll
 export const LAMP = 14;
 const FIXED = { colors: "color", film: "film", materials: "surface" };
 const MOVING = { positions: "position", normals: "normal" };
@@ -126,6 +126,20 @@ export function createView(THREE, world, { material, jump = 4 } = {}) {
     }
   }
 
+  // The turn of a place, x y z w: rolled about +Z, pitched nose up, then turned
+  // about the upright.
+  function turned(yaw, pitch, roll) {
+    const cy = Math.cos(yaw / 2), sy = Math.sin(yaw / 2), cx = Math.cos(pitch / 2), sx = -Math.sin(pitch / 2), cz = Math.cos(roll / 2), sz = Math.sin(roll / 2);
+    const x = cy * sx, y = sy * cx, z = -sy * sx, w = cy * cx;
+    return [cz * x + sz * y, cz * y - sz * x, cz * z + sz * w, cz * w - sz * z];
+  }
+  // Between two turns the short way round.
+  function midway(a, b, share) {
+    const cos = a.reduce((sum, v, i) => sum + v * b[i], 0), angle = Math.acos(Math.min(1, Math.abs(cos))), sin = Math.sin(angle);
+    const from = sin > 1e-6 ? Math.sin((1 - share) * angle) / sin : 1 - share, to = (sin > 1e-6 ? Math.sin(share * angle) / sin : share) * (cos < 0 ? -1 : 1);
+    return a.map((v, i) => v * from + b[i] * to);
+  }
+
   // Where a place puts a mesh: scaled, turned about the upright and set down,
   // its top as far aside as the wind pushes it.
   function stand(p, i, share, out, at) {
@@ -135,6 +149,13 @@ export function createView(THREE, world, { material, jump = 4 } = {}) {
     const turn = now[k + 3] - was[k + 3], yaw = far ? now[k + 3] : was[k + 3] + Math.atan2(Math.sin(turn), Math.cos(turn)) * share;
     const c = Math.cos(yaw), s = Math.sin(yaw), x = mix(4), z = mix(6), lean = p.top > 0 ? 1 / p.top : 0;
     const up = now[k + 17], on = now[k + 18];  // it lies on a slope
+    if (now[k + 19] || now[k + 20] || was[k + 19] || was[k + 20]) {
+      const to = turned(now[k + 3], now[k + 19], now[k + 20]), [a, b, c, w] = far ? to : midway(turned(was[k + 3], was[k + 19], was[k + 20]), to, share), y = mix(5);
+      const columns = [[(1 - 2 * (b * b + c * c)) * x, 2 * (a * b + w * c) * x, 2 * (a * c - w * b) * x], [2 * (a * b - w * c) * y, (1 - 2 * (a * a + c * c)) * y, 2 * (b * c + w * a) * y],
+        [2 * (a * c + w * b) * z, 2 * (b * c - w * a) * z, (1 - 2 * (a * a + b * b)) * z]];
+      columns.forEach(([p, q, r], i) => out.set([p, q + up * p + on * r, r, 0], at + i * 4)), out.set([mix(0), mix(1), mix(2), 1], at + 12);
+      return;
+    }
     [c * x, up * c * x - on * s * x, -s * x, 0, mix(13) * lean, mix(5), mix(14) * lean, 0, s * z, up * s * z + on * c * z, c * z, 0, mix(0), mix(1), mix(2), 1].forEach((v, e) => { out[at + e] = v; });
   }
 

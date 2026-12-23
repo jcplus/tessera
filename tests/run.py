@@ -3717,6 +3717,92 @@ def crafts_follow_archetypes():
             pass
 
 
+def tilted_shots(device):
+    """A fighter turned about, the same turn made by going over on its back, and one tilted anyhow."""
+    def shot(**craft):
+        r = Tessera("render", device=device)
+        r.call("submit", crafts=[{"craft": "fighter", "y": 20, **craft}])
+        told = r.call("image", width=160, height=100, target=[0, 20, 0], distance=24, pitch=20, supersample=2, encode="base64")
+        assert told["device"] == device, told["device"]
+        return png_ok(base64.b64decode(told["png_base64"]), pixels=True)
+    return shot(yaw=50), shot(yaw=-130, pitch=180, roll=180), shot(yaw=50, pitch=30, roll=60)
+
+
+def pictures_apart(a, b):
+    return sum(abs(p - q) for p, q in zip(a, b)) / len(a)
+
+
+@test
+def tilting_keeps_light_and_shadow():
+    plain, over, tilted = tilted_shots("cpu")
+    assert pictures_apart(plain, over) < .3 and pictures_apart(plain, tilted) > 2
+
+
+@test
+def gpu_tilting_matches_cpu():
+    with Tessera(size=33, device="auto") as probe:
+        if probe.call("devices")["in_use"] != "gpu":
+            return
+    plain, over, tilted = tilted_shots("gpu")
+    assert pictures_apart(plain, over) < .3
+    assert pictures_apart(tilted, tilted_shots("cpu")[2]) < 3
+
+
+@test
+def instances_pitch_and_roll():
+    def near(a, b):
+        return all(abs(p - q) < 1e-5 for p, q in zip(a, b))
+
+    def mount(r, name, side=0):
+        return next(m for m in r["crafts"][0]["mounts"] if m["name"] == name and m["at"][0] * side >= 0)
+
+    # Nose up: the nozzle points at the ground. Rolled: the right side goes down.
+    w = Tessera(size=33)
+    assert near(mount(w.call("render.submit", crafts=[{"craft": "missile", "pitch": 90}]), "nozzle")["way"], [0, -1, 0])
+    tips = [m["at"] for m in w.call("render.submit", crafts=[{"craft": "fighter", "roll": 90}])["crafts"][0]["mounts"] if m["name"] == "wingtip"]
+    level = [m["at"] for m in w.call("render.submit", crafts=[{"craft": "fighter"}])["crafts"][0]["mounts"] if m["name"] == "wingtip"]
+    assert all((a[0] < 0) == (b[1] < -5) for a, b in zip(level, tips)), (level, tips)
+
+    # Files and lists for hosts tell the same turn.
+    place = {"x": 3, "y": 9, "z": -4, "yaw": 40, "pitch": 25, "roll": -70, "scale": 1.5}
+    told = w.call("render.submit", clear=True, crafts=[{"craft": "flying_wing", **place}])["crafts"][0]
+    level = Tessera("render").call("submit", crafts=[{"craft": "flying_wing"}])["crafts"][0]
+    name = next(m["name"] for m in w.call("present")["meshes"] if m["name"].startswith("craft."))
+    row = w.view(name, "instances")[0]
+    assert len(row) == 21 and near(row[19:21], [math.radians(25), math.radians(-70)]), list(row)
+
+    def turn(q, p):
+        def cross(a, b):
+            return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+        inner = [c + q[3] * v for c, v in zip(cross(q, p), p)]
+        return [v + 2 * c for v, c in zip(p, cross(q, inner))]
+
+    # Where each profile puts its axes, as in the positions it writes.
+    axes = {"generic": lambda p: p, "blender": lambda p: [p[0], -p[2], p[1]], "unreal": lambda p: [p[0], p[2], p[1]], "unity": lambda p: [p[0], p[1], -p[2]], "c4d": lambda p: [p[0], p[1], -p[2]]}
+    for profile, to in axes.items():
+        out = os.path.join(TMP, "tilted.zip")
+        w.export(out, profile=profile, formats=["glb", "obj", "instances"])
+        with zipfile.ZipFile(out) as z:
+            doc, one, csv = glb_json(z.read("scene.glb")), json.loads(z.read("instances.json")), z.read("instances.csv").decode().splitlines()
+            corners = [list(map(float, line.split()[1:4])) for line in z.read("scene.obj").decode().split("o craft.")[1].splitlines() if line.startswith("v ")]
+        one = next(o for o in one if o["mesh"].startswith("craft."))
+        node = next(n for n in doc["nodes"] if n["name"].startswith("craft.") and "rotation" in n)
+        for a, b in zip(level["mounts"], told["mounts"]):
+            at = turn(node["rotation"], [v * 1.5 for v in a["at"]])
+            assert all(abs(v + o - t) < 1e-4 for v, o, t in zip(at, (3, 9, -4), b["at"])), (a, b, at)
+            assert near(turn(one["rotation"], to(a["way"])), to(b["way"])), (profile, a, b)
+        assert abs(float(csv[1].split(",")[-1]) - one["rotation"][3]) < 1e-4, csv
+        for m in told["mounts"]:  # the skin ends where the wing tips are said to be
+            if m["name"] == "wingtip":
+                assert min(math.dist(p, m["at"]) for p in corners) < .15, m
+
+    try:
+        w.call("render.submit", crafts=[{"craft": "missile", "pitch": 1e400}])
+        raise AssertionError("accepted an endless pitch")
+    except (TesseraError, ValueError):
+        pass
+
+
 @test
 def exports_every_profile():
     with Tessera(size=65, seed=3) as w:
@@ -4850,7 +4936,7 @@ def presented_lists_by_name():
         assert now["physics"]["parts"]["indices"] == told["physics"]["parts"]["indices"]
         w.call("present", meshes=["rain*"])
         drops = rows(w, "raindrop", "instances")
-        assert drops[1][1] == 19 and w.view("raindrop", "instances")[1][2] > told["raindrop"]["parts"]["instances"]
+        assert drops[1][1] == 21 and w.view("raindrop", "instances")[1][2] > told["raindrop"]["parts"]["instances"]
         # What is gone is gone, once asked for.
         w.call("weather.set", rain=0)
         assert "raindrop" not in {m["name"] for m in w.call("present", engines=["weather"])["meshes"]}
@@ -5914,7 +6000,7 @@ def blades(w, eye):
             continue
         at, places = list(w.view(m["name"], "positions")[0]), w.view(m["name"], "instances")[0]
         top = max(at[1::3])
-        for i in range(0, len(places), 19):
+        for i in range(0, len(places), 21):
             x, y, z, yaw = places[i:i + 4]
             stand[m["name"].split(".")[2], round(x, 2), round(z, 2)] = places[i + 5] * top
             if abs(x - eye[0]) > 4 or abs(z - eye[2]) > 4:
@@ -6274,7 +6360,7 @@ def lies(w, eye):
         if name[:3] != ["flora", "turf", "near"]:
             continue
         rows, corners = w.view(m["name"], "instances")[0], len(w.view(m["name"], "positions")[0]) // 3
-        for i in range(0, len(rows), 19):
+        for i in range(0, len(rows), 21):
             at = round(rows[i]), round(rows[i + 2])
             if len(name) == 6:
                 whole[at] = corners

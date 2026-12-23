@@ -131,8 +131,18 @@ static float2 rise(float slope) {
   float a = floor(slope / 4096.0);
   return (float2(a, slope - a * 4096.0) - 2048.0) / 512.0;
 }
+// A tilted instance, told by r3.z below 0, holds a quaternion instead of the
+// way it is turned and leans.
+static float3 tilt(float3 p, Inst in) {
+  float3 q = float3(in.r3.x, in.r1.w, in.r3.y);
+  return p + 2.0 * cross(q, p * in.r0.w + cross(q, p));
+}
 static float3 world_pos(device const float* v, uint id, Inst in) {
   float3 p = float3(v[id * 14], v[id * 14 + 1], v[id * 14 + 2]) * in.r1.xyz;
+  if (in.r3.z < 0.0) {
+    p = tilt(p, in);
+    return in.r0.xyz + float3(p.x, p.y + dot(rise(in.r3.w), p.xz), p.z);
+  }
   float rx = in.r0.w * p.x + in.r1.w * p.z, rz = -in.r1.w * p.x + in.r0.w * p.z;
   p = float3(rx + in.r0.x, p.y + in.r0.y, rz + in.r0.z);
   float up = dot(rise(in.r3.w), float2(rx, rz));
@@ -146,6 +156,11 @@ static float3 world_pos(device const float* v, uint id, Inst in) {
 }
 static float3 world_norm(device const float* v, uint id, Inst in) {
   float3 n = float3(v[id * 14 + 3], v[id * 14 + 4], v[id * 14 + 5]) / in.r1.xyz;
+  if (in.r3.z < 0.0) {
+    n = tilt(n, in);
+    n.xz -= rise(in.r3.w) * n.y;
+    return n;
+  }
   float rnx = in.r0.w * n.x + in.r1.w * n.z, rnz = -in.r1.w * n.x + in.r0.w * n.z;
   n = float3(rnx, n.y, rnz);
   float py = v[id * 14 + 1] * in.r1.y;
@@ -258,7 +273,7 @@ class Render : public Engine {
       "target":"[x,y,z], default world centre","fov":"degrees, default 37","projection":"perspective|orthographic",
       "supersample":"cpu antialiasing factor 1..4, default 2","path":"write a PNG here",
       "encode":"base64 to return the PNG inline","fog":"exp2 density per metre, default 0.55/(1.2 x size), the same from any camera distance, scaled by weather","shadows":"samples per side of each cascade of the sun's shadow, 256..8192, 0 for none, default 2048","cascades":"cascades of the sun's shadow, nearest first, 1..4, default 4; the last holds all in view","exposure":"stops of gain, -16..16, default 0; or \"auto\" to meter the picture","compensation":"auto: stops added to the metered gain, -16..16, default 0","limits":"auto: [least, most] stops of gain, default [-2, 1.5], so that night stays darker than day","low":"auto: share of the darkest pixels left out of the meter, default 0.1","high":"auto: share of pixels up to the brightest counted, default 0.9","seconds":"auto: since the last picture; the eye adapts from render.exposure towards the meter, 0 at once, default 0","brighter":"auto: rate per second at which the eye adapts to more light, default 3","darker":"auto: rate per second at which it adapts to less, default 1","occlusion":"0..1 darkening where the sky is hidden, default 0.75","cloud_scale":"pixels to a ray through the clouds, each way, 1..8, default 2","reuse_clouds":"reuse previous frame's cloud rays in consecutive views, default false","ignore_weather":"use the fixed daylight instead of weather.state, default false"})"));
-    o["submit"] = op_spec("Add meshes or posed bodies for standalone use (no other engines needed).", Json::parse(R"J({"meshes":"[{name, positions[], colors[], indices[], material: {roughness, metal, sheen, specular} 0..1 each, default a plain matte surface}]","bodies":"[{body: preset name or {preset|archetype, params, colors, pattern}, x, y, z, yaw (degrees), clip, time (seconds), face: {movement: 0..1}, bipeds only, names under `face` in people.looks}]","plants":"[{plant: preset name or {preset|archetype, params, colors}, variant, x, y, z, yaw (degrees), clip: calm|breeze|gale (sway, not for succulents), time (seconds)}]","crafts":"[{craft: preset name or {preset|archetype, params, colors}, x, y, z, yaw (degrees), scale}]; the answer lists under `crafts` the size of each and its mounts in the world: {name: nozzle|wingtip|launch, at, way, radius}"})J"));
+    o["submit"] = op_spec("Add meshes or posed bodies for standalone use (no other engines needed).", Json::parse(R"J({"meshes":"[{name, positions[], colors[], indices[], material: {roughness, metal, sheen, specular} 0..1 each, default a plain matte surface}]","bodies":"[{body: preset name or {preset|archetype, params, colors, pattern}, x, y, z, yaw, pitch (nose up), roll (right side down) (degrees), clip, time (seconds), face: {movement: 0..1}, bipeds only, names under `face` in people.looks}]","plants":"[{plant: preset name or {preset|archetype, params, colors}, variant, x, y, z, yaw, pitch, roll (degrees), clip: calm|breeze|gale (sway, not for succulents), time (seconds)}]","crafts":"[{craft: preset name or {preset|archetype, params, colors}, x, y, z, yaw, pitch, roll (degrees), scale}]; the answer lists under `crafts` the size of each and its mounts in the world: {name: nozzle|wingtip|launch, at, way, radius}"})J"));
     o["crafts"] = op_spec("The crafts that submit takes, fighter, flying_wing and missile: params with ranges, colour regions.", Json());
     o["clear"] = op_spec("Drop submitted meshes.", Json());
     return d;
@@ -275,6 +290,17 @@ class Render : public Engine {
         extra_.meshes.clear();
         extra_.instances.clear();
       }
+      // Where and how what is submitted stands.
+      auto placed = [](const Json& e) {
+        const double degree = M_PI / 180;
+        Instance in;
+        in.x = float(e.num("x", 0)), in.y = float(e.num("y", 0)), in.z = float(e.num("z", 0));
+        in.yaw = float(e.num("yaw", 0) * degree), in.pitch = float(e.num("pitch", 0) * degree), in.roll = float(e.num("roll", 0) * degree);
+        for (float v : {in.yaw, in.pitch, in.roll})
+          if (!std::isfinite(v)) throw Error("yaw, pitch and roll must be finite");
+        in.sx = in.sy = in.sz = float(e.num("scale", 1));
+        return in;
+      };
       std::map<const Mesh*, std::string> submitted;
       auto share = [&](const std::shared_ptr<const Mesh>& cached, const char* prefix) -> const std::string& {
         auto [it, added] = submitted.emplace(cached.get(), "");
@@ -313,11 +339,7 @@ class Render : public Engine {
         Design d = body::read(e.has("body") ? e.get("body") : e);
         auto cached = body::cached(d);
         const std::string& name = share(cached, "body.");
-        Instance in;
-        in.x = float(e.num("x", 0)), in.z = float(e.num("z", 0)), in.y = float(e.num("y", 0));
-        in.yaw = float(e.num("yaw", 0) * 3.14159265358979 / 180);
-        float sc = float(e.num("scale", 1));
-        in.sx = in.sy = in.sz = sc;
+        Instance in = placed(e);
         std::string clip = e.text("clip", "");
         if (!clip.empty() && (in.clip = cached->skin->clip(clip)) < 0) throw Error("no clip '" + clip + "' for this body");
         in.time = float(e.num("time", 0));
@@ -329,11 +351,7 @@ class Render : public Engine {
         Design d = plant::read(e.has("plant") ? e.get("plant") : e);
         auto cached = plant::cached(d, uint32_t(std::max(0, e.integer("variant", 0))));
         const std::string& name = share(cached, "plant.");
-        Instance in;
-        in.x = float(e.num("x", 0)), in.z = float(e.num("z", 0)), in.y = float(e.num("y", 0));
-        in.yaw = float(e.num("yaw", 0) * 3.14159265358979 / 180);
-        float sc = float(e.num("scale", 1));
-        in.sx = in.sy = in.sz = sc;
+        Instance in = placed(e);
         std::string clip = e.text("clip", "");
         if (!clip.empty() && (!cached->skin || (in.clip = cached->skin->clip(clip)) < 0)) throw Error("no clip '" + clip + "' for this plant");
         in.time = float(e.num("time", 0));
@@ -345,11 +363,10 @@ class Render : public Engine {
         const Design d = craft::read(e.has("craft") ? e.get("craft") : e);
         const auto model = craft::cached(d);
         const std::string& name = share(std::shared_ptr<const Mesh>(model, &model->mesh), "craft.");
-        const double turn = e.num("yaw", 0) * M_PI / 180, size = e.num("scale", 1), c = std::cos(turn), s = std::sin(turn);
+        const double size = e.num("scale", 1);
         if (!(size > 0 && size <= 1000)) throw Error("scale must be above 0 and at most 1000");
-        Instance in;
-        in.x = float(e.num("x", 0)), in.y = float(e.num("y", 0)), in.z = float(e.num("z", 0));
-        in.yaw = float(turn), in.sx = in.sy = in.sz = float(size);
+        const Instance in = placed(e);
+        const Rotation turn = turned(in.yaw, in.pitch, in.roll);
         extra_.instances[name].push_back(in);
         auto list = [](double x, double y, double z) { return Json::list(std::vector<double>{x, y, z}); };
         Json told = Json::object(), mounts = Json::array();
@@ -357,8 +374,8 @@ class Render : public Engine {
         for (const craft::Mount& m : model->mounts) {
           Json one = Json::object();
           one["name"] = m.name, one["radius"] = m.radius * size;
-          one["at"] = list(in.x + size * (c * m.at.x + s * m.at.z), in.y + size * m.at.y, in.z + size * (c * m.at.z - s * m.at.x));
-          one["way"] = list(c * m.way.x + s * m.way.z, m.way.y, c * m.way.z - s * m.way.x);
+          const V3 at = turn.rotate(m.at * size), way = turn.rotate(m.way);
+          one["at"] = list(in.x + at.x, in.y + at.y, in.z + at.z), one["way"] = list(way.x, way.y, way.z);
           mounts.push(one);
         }
         told["mounts"] = mounts;
@@ -409,6 +426,8 @@ class Render : public Engine {
     float x = 0, y = 0, z = 0, c = 1;       // pos + cos(yaw)
     float sx = 1, sy = 1, sz = 1, sn = 0;   // scale + sin(yaw)
     float r = 1, g = 1, b = 1, film = 0;    // tint + extra film
+    // `tall` is the height of the mesh if it leans, else 0. Below 0 it is
+    // tilted: lean_x, sn, lean_z and c are then the quaternion of its turn.
     float lean_x = 0, lean_z = 0, tall = 0;
     // Slope along x and z in steps of 1/512, 12 bits each in a whole number; 0 for level.
     float slope = 0;
@@ -416,6 +435,7 @@ class Render : public Engine {
       auto part = [](float v) { return std::floor(std::clamp(v, -3.9f, 3.9f) * 512 + 2048.5f); };
       slope = along_x == 0 && along_z == 0 ? 0 : part(along_x) * 4096 + part(along_z);
     }
+    V3 tilt(V3 p) const { return Rotation{{lean_x, sn, lean_z}, c}.rotate(p); }
     float rise_x() const { return slope > 0 ? (std::floor(slope / 4096) - 2048) / 512 : 0; }
     float rise_z() const { return slope > 0 ? (slope - std::floor(slope / 4096) * 4096 - 2048) / 512 : 0; }
   };
@@ -423,6 +443,11 @@ class Render : public Engine {
 
   static inline void xform_pos(const float* src, const InstData& in, float out[3]) {
     float x = src[0] * in.sx, y = src[1] * in.sy, z = src[2] * in.sz;
+    if (in.tall < 0) {
+      const V3 to = in.tilt({x, y, z});
+      out[0] = float(to.x) + in.x, out[1] = float(to.y + in.rise_x() * to.x + in.rise_z() * to.z) + in.y, out[2] = float(to.z) + in.z;
+      return;
+    }
     float rx = in.c * x + in.sn * z, rz = -in.sn * x + in.c * z;
     x = rx + in.x, y += in.y, z = rz + in.z;
     if (in.tall > 0 && y - in.y > 0) {
@@ -437,6 +462,10 @@ class Render : public Engine {
     float nx = src[3] / in.sx, ny = src[4] / in.sy, nz = src[5] / in.sz;
     float rx = in.c * x + in.sn * z, rz = -in.sn * x + in.c * z;
     float rnx = in.c * nx + in.sn * nz, rnz = -in.sn * nx + in.c * nz;
+    if (in.tall < 0) {
+      const V3 to = in.tilt({x, y, z}), n = in.tilt({nx, ny, nz});
+      rx = float(to.x), y = float(to.y), rz = float(to.z), rnx = float(n.x), ny = float(n.y), rnz = float(n.z);
+    }
     x = rx + in.x, y += in.y, z = rz + in.z;
     nx = rnx, nz = rnz;
     if (in.tall > 0 && y - in.y > 0) {
@@ -597,6 +626,10 @@ class Render : public Engine {
       in.lean_x = s.lean_x, in.lean_z = s.lean_z, in.lie(s.rise_x, s.rise_z);
       const float lean = s.lean_x * s.lean_x + s.lean_z * s.lean_z;
       in.tall = lean > 0 ? top_of(m) * s.sy : 0;
+      if (s.tilted()) {
+        const Rotation q = turned(s.yaw, s.pitch, s.roll);
+        in.lean_x = float(q.v.x), in.sn = float(q.v.y), in.lean_z = float(q.v.z), in.c = float(q.w), in.tall = -1;
+      }
       wet |= s.film > 0;
       return in;
     }

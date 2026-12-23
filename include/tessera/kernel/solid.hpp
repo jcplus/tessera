@@ -19,6 +19,8 @@ struct Rotation {
   V3 inv_rotate(V3 p) const { return p + cross(v * -1, p * w + cross(v * -1, p)) * 2; }
   void advance(V3 omega, double dt);
 };
+// Rolled about +Z, then pitched nose up, then turned about the upright, as an Instance is.
+Rotation turned(double yaw, double pitch, double roll);
 
 struct HullFace {
   uint16_t a, b, c;
