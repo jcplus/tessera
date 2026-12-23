@@ -13,25 +13,28 @@ Tessera 是一套世界生成与模拟中间件：一个世界引擎，搭配若
 | `world` | 加载、排序、驱动分支引擎；配方执行；realtime / bake / hybrid 模式；外部引擎加载 | `libtessera` |
 | `planet` | 地图所在的星球（虚拟模式）：经纬度与朝向、日月方向、昼长、潮汐与海平面、重力、气候带、地面弧度；默认 1:1 地球，可改半径、重力、日长、年长、轴倾角 | 随 `world` 自动加载 |
 | `terrain` | 高度场与地表覆盖：笔刷、区域塑形、路线（山脊、峡谷、河道、坡道、土路）、程序化生成、导入 | `libtessera_terrain` |
-| `weather` | 天气与时钟：昼夜、季节、云、雨、风、气温、积雪；天空颜色由大气散射算出，雷阵雨带闪电并给出雷声到达时间；阵雨随云移动，屋顶挡雨，地面淋湿后逐渐变干；输出光照，雨水注入 `hydro` | `libtessera_weather` |
-| `hydro` | 浅水流动：倒水、降雨、水源、排水口、排空；地图边界可开向虚拟海洋、虚拟下游或虚拟上游；输出海域与流速场；随天气降雨，水面随风起浪；`hydro.swell` 引入涌浪，近岸破碎起沫并冲上沙滩；实时步进或烘焙到静止；Metal GPU | `libtessera_hydro` |
+| `weather` | 随地点气候变化的天气：十个气候带的逐月均值，干湿期、毛毛雨、层状雨、阵雨、雪、雾、大风；地形影响风、雨和积雪，`forecast` 给出之后的实际天气。天空颜色由大气散射算出，雷阵雨带闪电并给出雷声到达时间；阵雨随云移动，屋顶挡雨，地面淋湿后逐渐变干。输出光照、供 `render` 绘制的云，以及供 `hydro` 使用的雨水和融雪 | `libtessera_weather` |
+| `hydro` | 带动量和河床摩擦的浅水流动：倒水、降雨、水源、排水口、排空。地图边界开放，水会流出图外，河从图外流入，海和湖在图外延续；`hydro.rivers` 给整张地图的河谷配水。输出海域与流速场；随天气降雨，水面随风起浪；`hydro.swell` 引入涌浪，近岸破碎起沫并冲上沙滩；`hydro.fall` 放出瀑布。实时步进或烘焙到静止 | `libtessera_hydro` |
 | `sand` | 地表的松沙：干沙滑到安息角，湿沙能直立；水流与海浪搬运沙，水会下渗和渗出；按体积挖和倒，沙量守恒 | `libtessera_sand` |
 | `stone` | 散石：沿节理与层理切出漂砾、石块、石板、碎石、卵石，分花岗岩、砂岩、石灰岩；落石滚下陡坡堆在坡脚，溪流按水力分选并磨圆石头，每块石头都落在地面或别的石头上；岩壁、岩丘和陡坡露出带岩层、裂缝与悬挑的岩面，与地面无缝相接 | `libtessera_stone` |
-| `flora` | 植被：27 个物种分属六个大类（阔叶、针叶、棕榈、灌木、草本、肉质），由枝干骨架生长而成，有树龄、四季与细节级别；`forest` 按气候成层造林；也可按风格配比、密度、聚簇、坡度/海拔/岸线规则散布，沿线种植、疏林、替换、清除；`look` 可改任一物种的外观；植物按风速随风摇摆 | `libtessera_flora` |
-| `settlement` | 道路与建筑：`develop` 按星球位置的人口密度与气候生成农庄、村庄、城镇或城市（分级路网、道路之间的土地全部切成临路地块、门朝路并有小路相连、平整路基与地基）；立面按楼层排窗、门窗分开；单栋、加路、城堡 | `libtessera_settlement` |
-| `navigation` | 通行网格与 A* 寻路、可达性检查 | `libtessera_navigation` |
-| `fauna` | 动物：鹿、羊、狐、鸟群、鱼群、海鱼群；按栖息地放置，成群游走、吃草、夜间休息、遇人逃跑；海鱼群从虚拟海洋游入游出，随洋流漂移。外观取自身体大类（四足、有翼、有鳍），`look` 可改，动作随速度切换 | `libtessera_fauna` |
-| `people` | 居民：住在聚落建筑里，按时辰睡觉、上工、傍晚聚到村中心、回家；沿 A* 路径行走。外观是两足身体（男女老少、体型、衣着），`looks` 可换外观池 | `libtessera_people` |
-| `physics` | 箱体、球体、材质、碰撞、浮力、冲量、射线与休眠 | `libtessera_physics` |
-| `render` | 共享渲染引擎：把各引擎的渲染数据包绘制成图像；CPU 软光栅或 Metal GPU | `libtessera_render` |
+| `flora` | 植被：27 个物种分属六个大类（阔叶、针叶、棕榈、灌木、草本、肉质），由枝干骨架生长而成，有树龄、四季与细节级别；`forest` 按气候成层造林；可按风格、密度和选址规则散布，沿线种植、疏林、替换、清除。`turf` 按要求的覆盖率铺草皮并返回实际值，草皮会被踩倒再弹起；`moss` 长在石头、岩壁和墙上；`climb` 让常春藤等攀援植物上墙并绕开门窗。植物随阵风弯曲 | `libtessera_flora` |
+| `settlement` | 道路与建筑：`develop` 按星球位置的人口密度与气候生成农庄、村庄、城镇或城市（分级路网与桥梁、道路之间的土地全部切成临路地块、门朝路、平整路基与地基、磨坊、码头与农田）。建筑有矩形、L、T、U、院落五种体量，按楼层排窗；墙与门槛挡水；夜里窗户和路灯发光。另有单栋、加路、城堡、旗帜 | `libtessera_settlement` |
+| `fire` | 以热气流计算的火焰与烟：营火、篝火、着火的房屋、做饭取暖时冒烟的烟囱。风带走烟，地形和屋顶使它绕行；自行绘制烟雾的宿主可以读取数据 | `libtessera_fire` |
+| `navigation` | 脚、蹄、爪、涉水四类移动者的通行代价：坡度、水、道路、桥、静止的刚体、落差。A* 寻路、共用流场、可达性检查；人与动物互相避让 | `libtessera_navigation` |
+| `flight` | 飞机：滑跑起飞、按剩余推力爬升、压坡度转弯、侧风修正，沿航线飞行并避开地形 | `libtessera_flight` |
+| `effects` | 只供观看的光、火、烟：带闪光、火球、烟和火星的爆炸；沿给定路线飞行、带尾焰和烟迹的模型 | `libtessera_effects` |
+| `fauna` | 动物：鹿、羊、狐、马、鸟群、鱼群、海鱼群，新增物种只需数据。按栖息地放置，成群游走、饮水、吃草、休息、逃跑；海鱼随洋流漂移。步态随速度变化。六个马品种可沿路线骑乘，马蹄着地不滑。`look` 可改任一物种的外观 | `libtessera_fauna` |
+| `people` | 居民：以家庭入住，有岗位、日程，下雨会避雨。身体按性别、年龄、身高、体重等尺寸生成，脸会动、会眨眼。走 4 档、跑 3 档，支撑脚不滑；`pose` 用数值摆姿势，手能抓握；`wear` 给人穿披风、围巾、裙子、腰带，有九种面料 | `libtessera_people` |
+| `physics` | 箱体、球体、胶囊、凸体；碰撞、浮力、风阻、帆、舵、持续力、挂在刚体上的灯、会被掩体减弱的爆炸、能直立行走的刚体。接触、落水、受击以事件给出。内置求解器或 Jolt | `libtessera_physics` |
+| `render` | 共享渲染引擎：把各引擎的渲染数据包绘制成图像，含级联阴影、体积云、星空、灯光、湿地面、谷地雾、烟火和水下画面；CPU 软光栅、Metal 或 Vulkan | `libtessera_render` |
 
 `terrain`、`hydro`、`settlement`、`flora`、`weather`、`fauna`、`people` 是世界的核心引擎。每个世界都站在一个星球上：`world` 自动加载 `planet`，星球只提供参数与边界，不产生网格，计算仍只在地图范围内。所有引擎共用一个游戏时钟（宿主操作 `clock`）。宿主操作 `record` 可直接读取任意记录，例如 `fauna.animals`、`people.agents`、`weather.state`。
 
-每个引擎都有 core（算法）和 present（输出中立的渲染数据包）。渲染统一交给 `render` 引擎；宿主也可以不用它，直接取渲染数据包、glTF 或 OBJ 用自己的渲染器。设计说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+每个引擎都有 core（算法）和 present（输出中立的渲染数据包）。渲染统一交给 `render` 引擎；宿主也可以不用它，直接取渲染数据包、glTF 或 OBJ 用自己的渲染器。设计见[结构](#结构)。
 
 ## 构建
 
-需要 CMake 3.20+ 和支持 C++20 的编译器。macOS 上自动启用 Metal GPU 后端。可选 Vulkan、WASM 和 Unity 本地包见[接入说明](docs/EDITOR-BINDINGS.md)。目录导出支持 `incremental:true`，跳过字节相同的文件。
+需要 CMake 3.20+ 和支持 C++20 的编译器。macOS 上自动启用 Metal GPU 后端。可选 Vulkan、WASM 和 Unity 本地包见[编辑器与平台](#编辑器与平台)。目录导出支持 `incremental:true`，跳过字节相同的文件。
 
 ```bash
 cmake -S . -B build
@@ -132,11 +135,37 @@ ts_free(r);
 ts_close(w);
 ```
 
-C#（Unity 等）：`bindings/csharp/Tessera.cs`。操作与参数的完整列表：`tessera describe`，或 [docs/ENGINES.md](docs/ENGINES.md)。给 agent 的调用方式见 [docs/RECIPES.md](docs/RECIPES.md)。
+C#（Unity 等）：`bindings/csharp/Tessera.cs`。操作与参数的完整列表：`tessera describe`，或运行 `python3 tools/gen_docs.py`，把操作表连同每个通道和记录的分量、单位、范围写入 `docs/ENGINES.md`。
+
+### 配方与 agent 调用
+
+agent 只需三步：`describe` 列出全部引擎、操作和参数；调用 `"<engine>.<op>"`，或把多个步骤写成配方；最后 `export`。每次调用返回 `{"ok":true,"result":...}` 或 `{"ok":false,"error":"..."}`。
+
+```json
+{
+  "engine": "world",
+  "options": {"size": 193, "seed": 21, "device": "auto"},
+  "steps": [
+    {"op": "terrain.generate", "args": {"amplitude": 12, "scale": 70}},
+    {"op": "world.bake", "args": {"max_seconds": 300}},
+    {"op": "settlement.develop", "args": {"density": "village"}}
+  ],
+  "export": {"profile": "unreal", "out": "out/valley.zip"}
+}
+```
+
+用 `tessera run recipe.json` 运行（`--out`、`--profile`、`--device` 可覆盖），或在宿主内调用 `world.run`。
+
+- 坐标单位为米，原点在网格角，`x`、`z` 取 0 到 `size-1`。
+- 区域写成 `circle: {x,z,r}`、闭合的 `path`，或带 `radius` 的 `path`（沿线带状）。
+- 随机性只来自 `seed`。同一设备上，同样的输入得到同样的输出；CPU 与 GPU 之间只有浮点级差异。
+- 参数校验失败的操作不修改状态。配方在出错的步骤停止，之前的步骤已生效。
+- 单独使用分支引擎时（`Tessera(engine="hydro")`），操作不带前缀。缺少的输入用宿主操作 `channel` 写入，例如 `terrain.height`。
+- `save` 写出全部状态，包括水流动量；`load` 之后可继续模拟。命令行用 `tessera call ENGINE OP ARGS --state snapshot.json` 在多次调用之间保存状态。
 
 ## 输出
 
-`export` 支持 `package`（无损通道与记录）、`heightmap`（RAW16 与 16 位 PNG）、`cover`、`water`、`glb`、`obj`、`instances`（JSON/CSV）、`preview`，按 `profile` 换算坐标系和单位：`generic`、`unreal`、`unity`、`godot`、`cocos`、`gamemaker`、`blender`、`max`、`c4d`。输出可以写成目录、zip，或以 base64 内联返回。每次导出附带 `manifest.json`，列出文件、坐标约定和导入步骤。各编辑器的接入方式见 [docs/ADAPTERS.md](docs/ADAPTERS.md)。
+`export` 支持 `package`（无损通道与记录）、`heightmap`（RAW16 与 16 位 PNG）、`cover`、`water`、`glb`、`obj`、`instances`（JSON/CSV）、`preview`，按 `profile` 换算坐标系和单位：`generic`、`unreal`、`unity`、`godot`、`cocos`、`gamemaker`、`blender`、`max`、`c4d`。输出可以写成目录、zip，或以 base64 内联返回。每次导出附带 `manifest.json`，列出文件、坐标约定和导入步骤。各编辑器的接入方式见[编辑器与平台](#编辑器与平台)。
 
 ## 设备
 
@@ -146,7 +175,114 @@ C#（Unity 等）：`bindings/csharp/Tessera.cs`。操作与参数的完整列�
 - `"auto"`：GPU 可用就用，不可用时使用 CPU，并在 `notes` 中说明。
 - `"cpu"`：只用 CPU。
 
-当前 Metal 后端覆盖水体模拟和渲染。`tessera devices` 显示检测结果。
+Metal 和 Vulkan 覆盖水体、瀑布、沙、火与渲染，其余只用 CPU。每条 GPU 路径都有规律相同的 CPU 路径和对照测试。`tessera devices` 显示检测结果。
+
+## 结构
+
+```
+宿主（游戏、编辑器插件、命令行、Python、agent）
+   │  C ABI：ts_open / ts_call / ts_tick，JSON 进出；ts_channel / ts_view，二进制读取
+   ▼
+根引擎：world，或任意一个分支引擎
+   │  world 按 "<engine>.<op>" 路由，按依赖顺序推进各分支
+   ▼
+分支引擎（engines/<id>/）：只读写通道与记录，彼此不直接调用
+   ▼
+内核（src/kernel）与大类模块：身体、植被、石头、飞行器
+```
+
+- **通道**：方格浮点网格，每米一个采样，例如 `terrain.height`、`hydro.depth`。用 `ts_channel` 零拷贝读写。
+- **记录**：JSON 列表或对象，例如 `settlement.sites`、`people.agents`。
+- **数表**：供宿主读取的浮点行，例如 `physics.poses`，用 `ts_view` 读取。
+- **渲染数据包**：中立的网格、实例、灯和体积数据，右手系、Y 向上、米。带骨骼的网格附关节与动作。由宿主操作 `present` 产出，可只要某些引擎或网格；每个列表有版本号，内容变了才变。
+
+水面只有一个，绘制、浮力和查询都用它。
+
+**查询。** `world.raycast` 返回射线上最近的地形、水面、建筑、石头、刚体、人、动物或飞机，一次可传多条。`world.sample` 给出地面、水、流速、风，以及是否在屋内。`world.events` 给出接触、受击、落水、破浪、闪电、起火、进出门，每条只给一次。射线不认树木和桥面。
+
+**模式。** `realtime` 由 `ts_tick(dt)` 推进；`world.bake` 推进到静止并固定结果；`hybrid` 先烘焙，再继续实时推进。
+
+**外部引擎。** 能导出 C 函数的语言都可以写引擎：导出 `ts_engine_entry`，返回 `ts_engine_api`，不需要链接宿主库。示例：`examples/external/stones.c`。
+
+## 已知限制
+
+| 引擎 | 限制 |
+| --- | --- |
+| `terrain` | 257 米山地的河谷凹度低于真实值；`terrain.region` 只供宿主读取 |
+| `hydro` | 每米一个采样，宽度小于约 2.5 米的船分浪不明显；贴着边界的河会被略去；飞溅只给事件，不绘制 |
+| `sand` | 每米一个采样，没有沙纹和脚印；没有悬移质；河流从图外不带沙 |
+| `stone` | 石头间接触有几厘米误差；落石只算停在哪里 |
+| `weather` | 没有声音；层状雨和雪不分雨区；闪电不造成破坏 |
+| `settlement` | 坡地空地块多，丘陵约三到四成，山地约七成；水不推倒墙；没有室内和隧道 |
+| `flora` | 苔藓和攀援植物不长在树和桥上，也不随风动；草叶只画到约 40 米，且不导出 |
+| `fire` | 不蔓延，不烧刚体，雨水浇不灭 |
+| `navigation` | 狭窄处的密集人群会排队 |
+| `flight` | 没有侧滑、尾旋和降落，飞机之间不避让 |
+| `effects` | 只供观看，不产生推力、伤害或制导；烟不随风飘 |
+| `people`、`fauna` | 姿势不检查平衡；脚掌不随坡面倾斜；跑步时前掌入地最多约 2.5 厘米；布料的褶皱会互相穿过，坐姿裙子最明显；刚体撞上人如同撞墙，没有伤害 |
+| `physics` | 物体不会损坏；内置求解器只有离散碰撞，没有约束 |
+| `render` | 水不折射，倒影里的山和房屋只有一种暗色；雾只到地图边界 |
+
+## 编辑器与平台
+
+有两种接入方式：宿主加载库并调用，或读取 `export` 按 `profile` 写出的文件。`manifest.json` 写明坐标轴、手性、单位和导入步骤，没有专用 profile 的引擎也能读取。
+
+| 目标 | profile | 运行时接入 | 文件接入 | 状态 |
+| --- | --- | --- | --- | --- |
+| Unreal Engine 5 | `unreal` | `bindings/unreal` 插件 | Landscape 导入 `heightmap.r16`，Interchange 导入 `scene.glb`，`instances.csv` 为厘米、Z 向上 | 文件已测试；插件已组装，未在编辑器内编译 |
+| Unity | `unity` | `bindings/unity` 本地包 | Terrain Import Raw，glTFast 读 `scene.glb` | 组件已用 Unity 6 在编辑器外编译运行 |
+| Godot 4 | `godot` | `bindings/godot` 扩展 | 拖入 `scene.glb`；`heightmap.png` 用于 HeightMapShape3D | 文件已测试；扩展未在编辑器内运行 |
+| Cocos Creator | `cocos` | 原生插件链接 C ABI | `scene.glb` | 文件已测试 |
+| GameMaker | `gamemaker` | 扩展调用 C ABI | `preview.png` 为俯视地图，`instances.json` 为像素坐标 | 文件已测试 |
+| Blender | `blender` | `bindings/python/tessera.py` | `scene.glb`，`instances.json` 为 Z 向上 | 文件已测试；绑定在 Blender 外测试 |
+| 3ds Max、Cinema 4D | `max`、`c4d` | Python 绑定 | `scene.glb`（2023+）或 `scene.obj` | 文件已测试 |
+| 其他 | `generic` | 任意语言绑定 C ABI | `data/*.f32`、`records.json`、glTF | 已测试 |
+
+“文件已测试”指测试套件校验了文件结构。在各编辑器内的实际导入均未验证。
+
+**坐标。** 内部网格 x 为 +X，z 为 +Z。glTF 文件始终用 glTF 坐标。实例位置的换算：
+
+| profile | 位置 | 偏航 |
+| --- | --- | --- |
+| `unreal` | (x·100, z·100, y·100) 厘米 | 取反 |
+| `unity` | (x, y, n−1−z) | 取反 |
+| `blender`、`max` | (x, −z, y) | 不变 |
+| `c4d` | (x, y, −z) | 取反 |
+| `gamemaker` | (x·px, z·px)，px 为每米像素 | 不变 |
+| 其他 | (x, y, z) | 不变 |
+
+实例朝 +Z，先滚转（右侧下沉为正），再俯仰（抬头为正），最后偏航。有俯仰或滚转的实例在 `instances.json` 和 `instances.csv` 中另带四元数。
+
+**Godot。** 宿主 CMake 项目提供与编辑器匹配的 `godot-cpp` 目标（4.3 以上），用 `add_subdirectory` 加入 Tessera。构建 `tessera_godot`，把构建目录下的 `godot/addons/tessera` 放到 `res://addons/tessera`。GDScript 中依次使用 `TesseraWorld.new()`、`open_world`、`request`、`step`、`close_world`。
+
+**Unreal。** 执行 `cmake --build build --target tessera_unreal`，把 `build/unreal/Tessera` 放入工程的 `Plugins/` 并编译工程。蓝图创建 `TesseraWorld` 对象，依次调用 Open World、Request、Step、Close World。
+
+**Unity。** 执行 `cmake --build build --target tessera_unity`，在 Package Manager 中从磁盘添加 `build/unity/com.tessera.world/package.json`。包中只有当前平台的原生库。添加 `TesseraWorld` 组件后调用 `Session.Call(op, json)`。
+
+**WebAssembly。** 需要 Emscripten 和 Node.js。浏览器须支持 WebAssembly SIMD 和原生异常。只用 CPU。
+
+```sh
+emcmake cmake -S . -B build/wasm
+cmake --build build/wasm -j
+ctest --test-dir build/wasm --output-on-failure
+```
+
+`host.mjs`、`three.mjs`、`tessera.mjs`、`tessera.wasm` 放在同一目录。`three.mjs` 把网格和实例变成 three.js 几何体，只更新变化的部分，并在两步之间插值，示例见 `examples/three/main.mjs`。
+
+```js
+import { createTessera } from "./host.mjs";
+const world = (await createTessera()).open("world", { size: 65 });
+world.call("physics.add", { position: [16, 4, 16] });
+world.tick(0.05);
+```
+
+**Vulkan。** 默认关闭。需要 Vulkan 头文件、加载器、glslc 和 Python 3。只在一台设备上测试过：Apple M2 Pro，经 MoltenVK。
+
+```sh
+cmake -S . -B build/vulkan -DTESSERA_VULKAN=ON
+cmake --build build/vulkan -j
+python3 tests/run.py --bin build/vulkan --gpu-check vulkan
+```
 
 ## 目录
 
@@ -155,13 +291,13 @@ include/tessera/   C ABI（tessera.h）、内核头文件（kernel/，kernel.hpp
 src/kernel/        JSON、上下文、宿主、蒙皮、设备层；io/ 为文件格式
 src/body/          生物大类：两足、四足、有翼、有鳍的标准骨骼、形体与动作
 src/plant/         植被大类：阔叶、针叶、棕榈、灌木、草本、肉质的标准生长算法
+src/rock/          石头大类：漂砾、石块、石板、碎石、卵石的切割与风化，以及岩面
 src/craft/         飞行器与弹体大类：战机、飞翼、导弹，按截面蒙皮，部件相交处裁去埋住的面
 engines/<id>/      每个引擎一个目录，大引擎按职责分文件
 tools/             命令行与文档生成
 bindings/          Python、C#、Godot、Unreal、Unity、WASM
-examples/          配方、外部引擎示例
+examples/          配方、three.js 页面、外部引擎示例
 tests/             测试套件
-docs/              架构、引擎参考、适配、配方
 ```
 
 ## 论文
@@ -197,7 +333,7 @@ docs/              架构、引擎参考、适配、配方
 
 † 数值转引自后来的文献，未读原文。‡ 数值取自摘要或检索片段，未读全文。
 
-**动作引擎规划参考的思路。** 仅用于设计，尚未实现，见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+**动作部分参考的思路。** 人物姿态求解（`src/body/motion/`）已实现，逐帧求解。这些论文所讲的整段动作求解与平衡控制尚未实现。
 
 | 作者与年份 | 标题 | 发表于 | 用途 |
 | --- | --- | --- | --- |

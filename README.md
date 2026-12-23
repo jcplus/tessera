@@ -17,24 +17,24 @@ Licence: Apache License 2.0.
 | `hydro` | Shallow-water flow: pour, rain, sources, drains, emptying. Water with momentum and bed friction. Map edges are open: water runs on beyond them, rivers come in from outside, and the sea and lakes go on outside; `hydro.rivers` waters every valley of a landscape. Outputs sea areas and a current field; rains with the weather, and the wind raises a sea on open water. `hydro.swell` sends in swell that breaks with foam and runs up the beach. Steps in real time or bakes to rest; Metal GPU | `libtessera_hydro` |
 | `sand` | Loose sand on the ground: dry sand runs down to its slope of rest, damp sand stands. Currents and surf carry it, water soaks in and wells out, and digging and pouring move real volumes. No sand is made or lost | `libtessera_sand` |
 | `stone` | Loose stones cut along joints and bedding: boulders, blocks, slabs, shards and pebbles in granite, sandstone or limestone. Scree rolls down steep faces and gathers at the foot, streams sort and round what they move, and every stone rests on the ground or on others. Cliffs, outcrops and steep slopes are bare rock with beds, cracks and overhangs, joined to the ground without a seam | `libtessera_stone` |
-| `flora` | Vegetation: 27 species in six archetypes (broadleaf, conifer, palm, shrub, herb, succulent), grown from branch skeletons with ages, seasons and detail levels; layered woodland by climate; scattered by style mix, density, clustering, and slope, altitude and shoreline rules; avenues, thinning, replacing, clearing. `look` changes how any species looks; plants sway with the wind speed | `libtessera_flora` |
-| `settlement` | Roads and buildings: `develop` grows a farmstead, village, town or city from the population density and climate at the planet location (graded road network, the land between the roads cut into plots that all front a road, front doors facing the road with a path to it, levelled road beds and foundations). Facades place windows by floor and keep doors and windows apart; single buildings, added roads, castles | `libtessera_settlement` |
-| `fire` | Flames and smoke as a flow of hot gas: campfires, bonfires, burning houses, chimneys that smoke when homes cook or heat. The wind carries the smoke, land and roofs turn it aside | `libtessera_fire` |
-| `navigation` | Walkable grid, A* path finding, reachability checks | `libtessera_navigation` |
+| `flora` | Vegetation: 27 species in six archetypes (broadleaf, conifer, palm, shrub, herb, succulent), grown from branch skeletons with ages, seasons and detail levels; layered woodland by climate; scattering by style, density and site rules; avenues, thinning, replacing, clearing. `turf` lays grass to a cover you ask for and reports what it reached; it is trodden down and rises again. `moss` settles on stones, rock and walls; `climb` sends ivy and creepers up them, clear of windows. Plants bend with the gusts | `libtessera_flora` |
+| `settlement` | Roads and buildings: `develop` grows a farmstead, village, town or city from the population density and climate at the planet location (graded road network with bridges, the land between the roads cut into plots that all front a road, front doors facing the road, levelled road beds and foundations, mills, docks and fields). Buildings are rectangles, L, T, U or courtyards with windows by floor; walls and sills hold back water; windows and street lamps are lit at night. Single buildings, added roads, castles, flags | `libtessera_settlement` |
+| `fire` | Flames and smoke as a flow of hot gas: campfires, bonfires, burning houses, chimneys that smoke when homes cook or heat. The wind carries the smoke, land and roofs turn it aside. Hosts that draw smoke themselves can read it | `libtessera_fire` |
+| `navigation` | What it costs to walk where, for feet, hooves, paws and waders: slopes, water, roads, bridges, resting bodies, drops. A* paths, shared flow fields, reachability; people and animals keep out of each other’s way | `libtessera_navigation` |
 | `flight` | Aircraft: take-off run, climb by spare thrust, banked turns, crabbing in wind, path following clear of terrain | `libtessera_flight` |
 | `effects` | Light, fire and smoke to look at: bursts with flash, fireball, smoke and sparks; models that run along a given line with a jet and a trail | `libtessera_effects` |
-| `fauna` | Animals: deer, sheep, foxes, flocks of birds, shoals of fish and sea fish. Placed by habitat; they roam in groups, graze, rest at night and flee from people. Sea fish swim in and out from the virtual sea and drift with the current. Looks come from the body archetypes (quadruped, winged, finned) and can be changed with `look`; motion clips follow speed | `libtessera_fauna` |
-| `people` | Residents: they live in settlement buildings, sleep, go to work, gather at the village centre in the evening and go home, walking along A* paths. Each is a biped body (men, women, young and old, build, clothing); `looks` replaces the pool of looks, `wear` dresses a person in a cape, scarf, skirt or sash that moves with the body and the wind | `libtessera_people` |
-| `physics` | Boxes, spheres, materials, collision, buoyancy, impulses, rays and sleeping | `libtessera_physics` |
-| `render` | Shared renderer: draws the render packets of every engine into an image, with sun shadows and volumetric clouds that shade the ground; CPU software rasteriser or Metal GPU | `libtessera_render` |
+| `fauna` | Animals: deer, sheep, foxes, horses, flocks of birds, shoals of fish and sea fish; further species are data. They are placed by habitat, roam in groups, drink, graze, rest and flee; sea fish drift with the current. Gaits follow the speed. Six horse breeds can be ridden along a route, on hooves that stay where they are set down. `look` changes how a species looks | `libtessera_fauna` |
+| `people` | Residents in households, with work, daily hours and shelter from rain. Bodies are fitted to sex, age, height, weight and other measures, with faces that move and blink. They walk in four gaits and run in three without sliding feet; `pose` puts a person into a pose from plain numbers, with hands that grip. `wear` dresses them in capes, scarves, skirts or sashes in nine fabrics | `libtessera_people` |
+| `physics` | Boxes, spheres, capsules and convex shapes; collision, buoyancy, wind drag, sails, rudders, lasting forces, lamps on bodies, blasts that cover weakens, upright bodies that walk. Contacts, splashes and hits are told as events. Built-in solver, or Jolt | `libtessera_physics` |
+| `render` | Shared renderer: draws the render packets of every engine into an image, with cascaded sun shadows, volumetric clouds, stars, lamps, wet ground, valley mist, smoke and fire, and the view under water; CPU software rasteriser, Metal or Vulkan | `libtessera_render` |
 
 `terrain`, `hydro`, `settlement`, `flora`, `weather`, `fauna` and `people` are the core engines of a world. Every world stands on a planet: `world` loads `planet` automatically. The planet only supplies parameters and boundaries and produces no mesh, so all computation stays inside the map. All engines share one game clock (host op `clock`). Host op `record` reads any record directly, for example `fauna.animals`, `people.agents` or `weather.state`.
 
-Each engine has a core (the algorithms) and `present` (neutral render packets). Drawing is left to the `render` engine; a host can also skip it and take the render packets, glTF or OBJ into its own renderer. The design is described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Each engine has a core (the algorithms) and `present` (neutral render packets). Drawing is left to the `render` engine; a host can also skip it and take the render packets, glTF or OBJ into its own renderer. The design is described in [How it fits together](#how-it-fits-together).
 
 ## Building
 
-Requires CMake 3.20+ and a C++20 compiler. On macOS the Metal GPU backend is enabled automatically. Optional Vulkan, WASM and a local Unity package are covered in the [integration notes](docs/EDITOR-BINDINGS.md). Directory exports accept `incremental:true` to skip files whose bytes are unchanged.
+Requires CMake 3.20+ and a C++20 compiler. On macOS the Metal GPU backend is enabled automatically. Optional Vulkan, WASM and a local Unity package are covered under [Editors and platforms](#editors-and-platforms). Directory exports accept `incremental:true` to skip files whose bytes are unchanged.
 
 ```bash
 cmake -S . -B build
@@ -135,11 +135,37 @@ ts_free(r);
 ts_close(w);
 ```
 
-C# (Unity and others): `bindings/csharp/Tessera.cs`. The full list of operations and parameters: `tessera describe`, or [docs/ENGINES.md](docs/ENGINES.md). Calling Tessera from an agent is covered in [docs/RECIPES.md](docs/RECIPES.md).
+C# (Unity and others): `bindings/csharp/Tessera.cs`. The full list of operations and parameters: `tessera describe`, or run `python3 tools/gen_docs.py`, which writes it to `docs/ENGINES.md` together with every channel and record, their components, units and ranges.
+
+### Recipes and agents
+
+An agent needs three steps: `describe` lists every engine, operation and parameter; then call `"<engine>.<op>"`, or write several steps as a recipe; then `export`. Every call returns `{"ok":true,"result":...}` or `{"ok":false,"error":"..."}`.
+
+```json
+{
+  "engine": "world",
+  "options": {"size": 193, "seed": 21, "device": "auto"},
+  "steps": [
+    {"op": "terrain.generate", "args": {"amplitude": 12, "scale": 70}},
+    {"op": "world.bake", "args": {"max_seconds": 300}},
+    {"op": "settlement.develop", "args": {"density": "village"}}
+  ],
+  "export": {"profile": "unreal", "out": "out/valley.zip"}
+}
+```
+
+Run it with `tessera run recipe.json` (`--out`, `--profile` and `--device` override it), or inside a host with `world.run`.
+
+- Coordinates are metres from the corner of the grid, `x` and `z` from 0 to `size-1`.
+- Areas are `circle: {x,z,r}`, a closed `path`, or a `path` with a `radius` for a strip along a line.
+- Randomness comes only from `seed`. The same input on the same device gives the same output; CPU and GPU differ only by rounding.
+- An operation that fails its checks changes nothing. A recipe stops at the step that fails; the steps before it stand.
+- A branch engine on its own (`Tessera(engine="hydro")`) takes operations without the prefix. Write the inputs it lacks with the host op `channel`, for example `terrain.height`.
+- `save` writes everything, down to the momentum of the water, and `load` goes on from there. On the command line, `tessera call ENGINE OP ARGS --state snapshot.json` keeps state between calls.
 
 ## Output
 
-`export` supports `package` (lossless channels and records), `heightmap` (RAW16 and 16-bit PNG), `cover`, `water`, `glb`, `obj`, `instances` (JSON/CSV) and `preview`, converting axes and units by `profile`: `generic`, `unreal`, `unity`, `godot`, `cocos`, `gamemaker`, `blender`, `max`, `c4d`. Output can be written as a directory or a zip, or returned inline as Base64. Every export includes `manifest.json`, listing the files, the coordinate conventions and the import steps. How to bring the output into each editor is described in [docs/ADAPTERS.md](docs/ADAPTERS.md).
+`export` supports `package` (lossless channels and records), `heightmap` (RAW16 and 16-bit PNG), `cover`, `water`, `glb`, `obj`, `instances` (JSON/CSV) and `preview`, converting axes and units by `profile`: `generic`, `unreal`, `unity`, `godot`, `cocos`, `gamemaker`, `blender`, `max`, `c4d`. Output can be written as a directory or a zip, or returned inline as Base64. Every export includes `manifest.json`, listing the files, the coordinate conventions and the import steps. How to bring the output into each editor is described under [Editors and platforms](#editors-and-platforms).
 
 ## Devices
 
@@ -149,7 +175,114 @@ CPU by default. Pass `device` when opening a host:
 - `"auto"`: uses the GPU when available, otherwise the CPU, with a note in `notes`.
 - `"cpu"`: CPU only.
 
-The Metal backend currently covers water simulation, fire and rendering. `tessera devices` shows what was detected.
+Metal and Vulkan cover water, waterfalls, sand, fire and rendering; everything else runs on the CPU. Every GPU path has a CPU path with the same laws and a test that compares them. `tessera devices` shows what was detected.
+
+## How it fits together
+
+```
+host (game, editor plug-in, command line, Python, agent)
+   │  C ABI: ts_open / ts_call / ts_tick, JSON in and out; ts_channel / ts_view, binary reads
+   ▼
+root engine: world, or any one branch engine
+   │  world routes "<engine>.<op>" and ticks the branches in order of what they need
+   ▼
+branch engines (engines/<id>/): read and write channels and records, never call each other
+   ▼
+kernel (src/kernel) and archetypes: bodies, plants, rock, craft
+```
+
+- **Channel**: a square grid of floats, one sample a metre, such as `terrain.height` or `hydro.depth`. `ts_channel` reads and writes it without a copy.
+- **Record**: a JSON list or object, such as `settlement.sites` or `people.agents`.
+- **Table**: rows of floats for hosts, such as `physics.poses`, read with `ts_view`.
+- **Render packet**: neutral meshes, instances, lamps and volumes, right-handed, Y up, in metres. Skinned meshes carry joints and clips. The host op `present` makes them, for chosen engines or meshes only if asked; each list has a version that changes only with its content.
+
+There is one water surface, used alike for drawing, buoyancy and queries.
+
+**Queries.** `world.raycast` finds the nearest of land, water, buildings, stones, bodies, people, animals and aircraft, many rays to a call. `world.sample` gives ground, water, current, wind and whether a point is indoors. `world.events` tells contacts, hits, splashes, breakers, lightning, fires and people going through doors, once each. Rays do not see trees or bridge decks.
+
+**Modes.** `realtime` advances with `ts_tick(dt)`. `world.bake` runs everything to rest and freezes it. `hybrid` bakes first and then goes on in real time.
+
+**External engines.** Any language that exports C functions can supply one: export `ts_engine_entry` and return a `ts_engine_api`. It need not link the host library. Example: `examples/external/stones.c`.
+
+## Known limits
+
+| Engine | Limits |
+| --- | --- |
+| `terrain` | On 257 m maps of mountains, valleys are less concave than real ones. `terrain.region` informs hosts only |
+| `hydro` | One sample a metre: hulls narrower than about 2.5 m hardly part the water. Rivers that only graze the border are left out. Spray is told as events, not drawn |
+| `sand` | One sample a metre, no ripples or footprints; no suspended sand; rivers bring none in from outside |
+| `stone` | Contacts between stones are a few centimetres off; talus only shows where stones come to rest |
+| `weather` | No sound. Steady rain and snow fall alike over the whole map; lightning does no damage |
+| `settlement` | On slopes many lots stay empty: about a third to two fifths in hills, seven tenths in mountains. Water does not push walls over. No interiors or tunnels |
+| `flora` | Moss and climbers do not grow on trees or bridges; climbers and moss do not sway; blades of grass are drawn to about 40 m and are not exported |
+| `fire` | Does not spread, does not burn bodies, and rain does not put it out |
+| `navigation` | Dense crowds queue in narrow places |
+| `flight` | No sideslip, spin or landing, and aircraft do not avoid each other |
+| `effects` | For the eye only: no thrust, damage or guidance. Smoke does not drift with the wind |
+| `people`, `fauna` | Poses are not checked for balance; feet do not tilt with a slope; the ball of the foot sinks up to 2.5 cm in a run. Folds of cloth can pass through each other, most in seated skirts. Bodies that hit people are stopped as by a wall; there is no injury |
+| `physics` | Nothing breaks. The built-in solver has discrete collision and no constraints |
+| `render` | Water does not refract, and hills and houses are a single dark tone in reflections. Mist ends at the map border |
+
+## Editors and platforms
+
+There are two ways in. A host can load the library and call it, or it can read the files that `export` writes for a `profile`. `manifest.json` states axes, handedness, units and import steps, so an engine without a profile can read them too.
+
+| Target | Profile | At run time | From files | State |
+| --- | --- | --- | --- | --- |
+| Unreal Engine 5 | `unreal` | `bindings/unreal` plug-in | `heightmap.r16` as a Landscape, `scene.glb` by Interchange, `instances.csv` in centimetres, Z up | Files tested; plug-in assembled, not compiled in the editor |
+| Unity | `unity` | `bindings/unity` package | Terrain Import Raw, `scene.glb` by glTFast | Component compiled and run with Unity 6 outside the editor |
+| Godot 4 | `godot` | `bindings/godot` extension | Drop in `scene.glb`; `heightmap.png` for HeightMapShape3D | Files tested; extension not run in the editor |
+| Cocos Creator | `cocos` | Native plug-in on the C ABI | `scene.glb` | Files tested |
+| GameMaker | `gamemaker` | Extension on the C ABI | `preview.png` as the map, `instances.json` in pixels | Files tested |
+| Blender | `blender` | `bindings/python/tessera.py` | `scene.glb`, `instances.json` with Z up | Files tested; binding tested outside Blender |
+| 3ds Max, Cinema 4D | `max`, `c4d` | Python binding | `scene.glb` (2023 and later) or `scene.obj` | Files tested |
+| Anything else | `generic` | Any language on the C ABI | `data/*.f32`, `records.json`, glTF | Tested |
+
+"Files tested" means that the test suite checks their structure. No import inside an editor has been verified.
+
+**Axes.** Inside, grid x is +X and grid z is +Z. glTF files always use glTF axes. Instance positions become:
+
+| Profile | Position | Yaw |
+| --- | --- | --- |
+| `unreal` | (x·100, z·100, y·100) cm | negated |
+| `unity` | (x, y, n−1−z) | negated |
+| `blender`, `max` | (x, −z, y) | same |
+| `c4d` | (x, y, −z) | negated |
+| `gamemaker` | (x·px, z·px), px pixels a metre | same |
+| others | (x, y, z) | same |
+
+Instances face +Z and are turned by roll (right side down), then pitch (nose up), then yaw. Those that pitch or roll also carry a quaternion in `instances.json` and `instances.csv`.
+
+**Godot.** The host project supplies a `godot-cpp` target that matches its editor (4.3 or later) and adds Tessera with `add_subdirectory`. Build `tessera_godot`, then put `godot/addons/tessera` from the build directory at `res://addons/tessera`. In GDScript: `TesseraWorld.new()`, `open_world`, `request`, `step`, `close_world`.
+
+**Unreal.** `cmake --build build --target tessera_unreal`, then copy `build/unreal/Tessera` into the project's `Plugins/` and compile the project. Blueprints use a `TesseraWorld` object: Open World, Request, Step, Close World.
+
+**Unity.** `cmake --build build --target tessera_unity`, then add `build/unity/com.tessera.world/package.json` from disk in the Package Manager. It holds the native library of the current platform only. Add the `TesseraWorld` component and call `Session.Call(op, json)`.
+
+**WebAssembly.** Needs Emscripten and Node.js. The browser must support WebAssembly SIMD and native exceptions. CPU only.
+
+```sh
+emcmake cmake -S . -B build/wasm
+cmake --build build/wasm -j
+ctest --test-dir build/wasm --output-on-failure
+```
+
+Keep `host.mjs`, `three.mjs`, `tessera.mjs` and `tessera.wasm` in one directory. `three.mjs` turns meshes and instances into three.js geometry, updates only what changed and blends between steps; see `examples/three/main.mjs`.
+
+```js
+import { createTessera } from "./host.mjs";
+const world = (await createTessera()).open("world", { size: 65 });
+world.call("physics.add", { position: [16, 4, 16] });
+world.tick(0.05);
+```
+
+**Vulkan.** Off by default. Needs Vulkan headers, a loader, glslc and Python 3. Tested on one device only, an Apple M2 Pro through MoltenVK.
+
+```sh
+cmake -S . -B build/vulkan -DTESSERA_VULKAN=ON
+cmake --build build/vulkan -j
+python3 tests/run.py --bin build/vulkan --gpu-check vulkan
+```
 
 ## Layout
 
@@ -158,13 +291,13 @@ include/tessera/   C ABI (tessera.h), kernel headers (kernel/, gathered in kerne
 src/kernel/        JSON, context, host, skinning, device layer; io/ holds the file formats
 src/body/          Creature archetypes: standard skeletons, bodies and motion for bipeds, quadrupeds, winged and finned
 src/plant/         Plant archetypes: standard growth for broadleaf, conifer, palm, shrub, herb and succulent
+src/rock/          Stone archetypes: boulders, blocks, slabs, shards and pebbles, cut and weathered; rock faces
 src/craft/         Craft archetypes: fighter, flying wing and missile, skinned over sections and trimmed where parts meet
 engines/<id>/      One directory per engine; larger engines split into files by responsibility
 tools/             Command line and documentation generator
 bindings/          Python, C#, Godot, Unreal, Unity, WASM
 examples/          Recipes, a three.js page and an example external engine
 tests/             Test suite
-docs/              Architecture, engine reference, adapters, recipes
 ```
 
 ## Papers
@@ -200,7 +333,7 @@ docs/              Architecture, engine reference, adapters, recipes
 
 † Taken from a later work that quotes it; the original was not read. ‡ Taken from the abstract or a search excerpt; the full text was not read.
 
-**Ideas behind the planned motion engine.** Design only, not implemented yet; see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+**Ideas behind the motion work.** The pose solver for people (`src/body/motion/`) works frame by frame. Solving whole movements at once and keeping balance, which these papers are about, are not implemented.
 
 | Work | Title | Published in | Used for |
 | --- | --- | --- | --- |

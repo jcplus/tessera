@@ -58,5 +58,6 @@ for name, e in world["branches"].items():
     out.append("")
     outputs(e["outputs"])
     ops(name + ".", e["ops"])
+os.makedirs(os.path.join(root, "docs"), exist_ok=True)
 open(os.path.join(root, "docs", "ENGINES.md"), "w").write("\n".join(out))
 print("docs/ENGINES.md written")
