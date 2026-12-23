@@ -156,6 +156,7 @@ include/tessera/   C ABI (tessera.h), kernel headers (kernel/, gathered in kerne
 src/kernel/        JSON, context, host, skinning, device layer; io/ holds the file formats
 src/body/          Creature archetypes: standard skeletons, bodies and motion for bipeds, quadrupeds, winged and finned
 src/plant/         Plant archetypes: standard growth for broadleaf, conifer, palm, shrub, herb and succulent
+src/craft/         Craft archetypes: fighter, flying wing and missile, skinned over sections and trimmed where parts meet
 engines/<id>/      One directory per engine; larger engines split into files by responsibility
 tools/             Command line and documentation generator
 bindings/          Python, C#, Godot, Unreal, Unity, WASM

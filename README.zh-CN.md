@@ -155,6 +155,7 @@ include/tessera/   C ABI（tessera.h）、内核头文件（kernel/，kernel.hpp
 src/kernel/        JSON、上下文、宿主、蒙皮、设备层；io/ 为文件格式
 src/body/          生物大类：两足、四足、有翼、有鳍的标准骨骼、形体与动作
 src/plant/         植被大类：阔叶、针叶、棕榈、灌木、草本、肉质的标准生长算法
+src/craft/         飞行器与弹体大类：战机、飞翼、导弹，按截面蒙皮，部件相交处裁去埋住的面
 engines/<id>/      每个引擎一个目录，大引擎按职责分文件
 tools/             命令行与文档生成
 bindings/          Python、C#、Godot、Unreal、Unity、WASM

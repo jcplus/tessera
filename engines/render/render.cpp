@@ -18,6 +18,7 @@
 #include "smoke.hpp"
 #include "tessera/kernel/shading.hpp"
 #include "tessera/body/body.hpp"
+#include "tessera/craft/craft.hpp"
 #include "tessera/plant/plant.hpp"
 #include "tessera/kernel.hpp"
 
@@ -257,7 +258,8 @@ class Render : public Engine {
       "target":"[x,y,z], default world centre","fov":"degrees, default 37","projection":"perspective|orthographic",
       "supersample":"cpu antialiasing factor 1..4, default 2","path":"write a PNG here",
       "encode":"base64 to return the PNG inline","fog":"exp2 density per metre, default 0.55/(1.2 x size), the same from any camera distance, scaled by weather","shadows":"samples per side of each cascade of the sun's shadow, 256..8192, 0 for none, default 2048","cascades":"cascades of the sun's shadow, nearest first, 1..4, default 4; the last holds all in view","exposure":"stops of gain, -16..16, default 0; or \"auto\" to meter the picture","compensation":"auto: stops added to the metered gain, -16..16, default 0","limits":"auto: [least, most] stops of gain, default [-2, 1.5], so that night stays darker than day","low":"auto: share of the darkest pixels left out of the meter, default 0.1","high":"auto: share of pixels up to the brightest counted, default 0.9","seconds":"auto: since the last picture; the eye adapts from render.exposure towards the meter, 0 at once, default 0","brighter":"auto: rate per second at which the eye adapts to more light, default 3","darker":"auto: rate per second at which it adapts to less, default 1","occlusion":"0..1 darkening where the sky is hidden, default 0.75","cloud_scale":"pixels to a ray through the clouds, each way, 1..8, default 2","reuse_clouds":"reuse previous frame's cloud rays in consecutive views, default false","ignore_weather":"use the fixed daylight instead of weather.state, default false"})"));
-    o["submit"] = op_spec("Add meshes or posed bodies for standalone use (no other engines needed).", Json::parse(R"J({"meshes":"[{name, positions[], colors[], indices[], material: {roughness, metal, sheen, specular} 0..1 each, default a plain matte surface}]","bodies":"[{body: preset name or {preset|archetype, params, colors, pattern}, x, y, z, yaw (degrees), clip, time (seconds), face: {movement: 0..1}, bipeds only, names under `face` in people.looks}]","plants":"[{plant: preset name or {preset|archetype, params, colors}, variant, x, y, z, yaw (degrees), clip: calm|breeze|gale (sway, not for succulents), time (seconds)}]"})J"));
+    o["submit"] = op_spec("Add meshes or posed bodies for standalone use (no other engines needed).", Json::parse(R"J({"meshes":"[{name, positions[], colors[], indices[], material: {roughness, metal, sheen, specular} 0..1 each, default a plain matte surface}]","bodies":"[{body: preset name or {preset|archetype, params, colors, pattern}, x, y, z, yaw (degrees), clip, time (seconds), face: {movement: 0..1}, bipeds only, names under `face` in people.looks}]","plants":"[{plant: preset name or {preset|archetype, params, colors}, variant, x, y, z, yaw (degrees), clip: calm|breeze|gale (sway, not for succulents), time (seconds)}]","crafts":"[{craft: preset name or {preset|archetype, params, colors}, x, y, z, yaw (degrees), scale}]; the answer lists under `crafts` the size of each and its mounts in the world: {name: nozzle|wingtip|launch, at, way, radius}"})J"));
+    o["crafts"] = op_spec("The crafts that submit takes, fighter, flying_wing and missile: params with ranges, colour regions.", Json());
     o["clear"] = op_spec("Drop submitted meshes.", Json());
     return d;
   }
@@ -338,10 +340,36 @@ class Render : public Engine {
         in.foot_l = float(e.num("foot_l", 0)), in.foot_r = float(e.num("foot_r", 0));
         extra_.instances[name].push_back(in);
       }
+      Json crafts = Json::array();
+      for (const auto& e : a.get("crafts").items()) {
+        const Design d = craft::read(e.has("craft") ? e.get("craft") : e);
+        const auto model = craft::cached(d);
+        const std::string& name = share(std::shared_ptr<const Mesh>(model, &model->mesh), "craft.");
+        const double turn = e.num("yaw", 0) * M_PI / 180, size = e.num("scale", 1), c = std::cos(turn), s = std::sin(turn);
+        if (!(size > 0 && size <= 1000)) throw Error("scale must be above 0 and at most 1000");
+        Instance in;
+        in.x = float(e.num("x", 0)), in.y = float(e.num("y", 0)), in.z = float(e.num("z", 0));
+        in.yaw = float(turn), in.sx = in.sy = in.sz = float(size);
+        extra_.instances[name].push_back(in);
+        auto list = [](double x, double y, double z) { return Json::list(std::vector<double>{x, y, z}); };
+        Json told = Json::object(), mounts = Json::array();
+        told["size"] = list((model->hi.x - model->lo.x) * size, (model->hi.y - model->lo.y) * size, (model->hi.z - model->lo.z) * size);
+        for (const craft::Mount& m : model->mounts) {
+          Json one = Json::object();
+          one["name"] = m.name, one["radius"] = m.radius * size;
+          one["at"] = list(in.x + size * (c * m.at.x + s * m.at.z), in.y + size * m.at.y, in.z + size * (c * m.at.z - s * m.at.x));
+          one["way"] = list(c * m.way.x + s * m.way.z, m.way.y, c * m.way.z - s * m.way.x);
+          mounts.push(one);
+        }
+        told["mounts"] = mounts;
+        crafts.push(told);
+      }
       Json r = Json::object();
       r["meshes"] = extra_.meshes.size();
+      if (!crafts.items().empty()) r["crafts"] = crafts;
       return r;
     }
+    if (op == "crafts") return craft::describe_archetypes();
     if (op == "image") return image(ctx, a);
     throw Error("render has no op '" + op + "'");
   }

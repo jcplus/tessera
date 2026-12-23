@@ -3662,6 +3662,62 @@ def plants_follow_archetypes():
 
 
 @test
+def crafts_follow_archetypes():
+    r = Tessera("render")
+    cat = r.call("crafts")
+    assert set(cat) == {"fighter", "flying_wing", "missile"}, cat
+
+    def skin(craft, **place):
+        w = Tessera(size=33)
+        told = w.call("render.submit", crafts=[{"craft": craft, **place}])["crafts"][0]
+        out = os.path.join(TMP, "craft.zip")
+        w.export(out, formats=["glb"])
+        with zipfile.ZipFile(out) as z:
+            data = z.read("scene.glb")
+        doc = glb_json(data)
+        mesh = next(m for m in doc["meshes"] if m["name"].startswith("craft."))["primitives"][0]
+        p = glb_accessor(data, doc, mesh["attributes"]["POSITION"])
+        return told, [p[i:i + 3] for i in range(0, len(p), 3)], glb_accessor(data, doc, mesh["indices"])
+
+    # What is left where parts meet closes up: the areas of all faces cancel
+    # out, and they enclose a volume.
+    for craft, longest in (("fighter", 18.7), ("flying_wing", 24.2), ("missile", 3.75)):
+        told, p, idx = skin(craft)
+        assert abs(max(told["size"]) - longest) < .1, told["size"]
+        assert 200 < len(idx) // 3 < 25000, len(idx)
+        total, area, volume = [0.0] * 3, 0.0, 0.0
+        for i in range(0, len(idx), 3):
+            a, b, c = (p[k] for k in idx[i:i + 3])
+            u, v = [b[k] - a[k] for k in range(3)], [c[k] - a[k] for k in range(3)]
+            n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+            area += math.hypot(*n) / 2
+            volume += sum(a[k] * n[k] for k in range(3)) / 6
+            total = [total[k] + n[k] / 2 for k in range(3)]
+        assert math.hypot(*total) < 2e-4 * area, (craft, total, area)
+        assert volume > 0, (craft, volume)
+        # Both sides are alike.
+        assert abs(min(q[0] for q in p) + max(q[0] for q in p)) < 1e-3, craft
+
+    # Sizes are kept apart; mounts turn with the craft, and what comes out of
+    # a nozzle goes away from the nose.
+    told, _, _ = skin({"preset": "fighter", "params": {"span": 20}})
+    assert abs(told["size"][0] - 20) < .3 and abs(told["size"][2] - 18.6) < .1, told["size"]
+    told, _, _ = skin("missile", x=5, y=7, z=9, yaw=90, scale=2)
+    nozzle = told["mounts"][0]
+    assert nozzle["name"] == "nozzle" and nozzle["at"][0] < 4 and abs(nozzle["at"][1] - 7) < 1e-6 and abs(nozzle["at"][2] - 9) < 1e-6, nozzle
+    assert abs(nozzle["way"][0] + 1) < 1e-6, nozzle
+    r.call("submit", crafts=[{"craft": c, "x": i * 20} for i, c in enumerate(cat)])
+    png_ok(base64.b64decode(r.call("image", width=96, height=64, encode="base64")["png_base64"]))
+    for bad in [{"craft": "zeppelin"}, {"craft": {"preset": "fighter", "params": {"span": 900}}}, {"craft": {"preset": "missile", "colors": {"leaves": "#ffffff"}}},
+                {"craft": "missile", "scale": 0}]:
+        try:
+            r.call("submit", crafts=[bad])
+            raise AssertionError("accepted " + json.dumps(bad))
+        except TesseraError:
+            pass
+
+
+@test
 def exports_every_profile():
     with Tessera(size=65, seed=3) as w:
         w.call("terrain.generate", amplitude=5)

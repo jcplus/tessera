@@ -21,7 +21,7 @@ include(cmake/Backends.cmake)
 set(TESSERA_ENGINES world planet terrain weather hydro sand stone flora settlement fire navigation fauna people physics render)
 
 # Kernel: protocol, JSON, host, C ABI, file formats, device layer, bodies.
-file(GLOB KERNEL_SOURCES CONFIGURE_DEPENDS src/kernel/*.cpp src/kernel/io/*.cpp src/body/*.cpp src/plant/*.cpp src/rock/*.cpp)
+file(GLOB KERNEL_SOURCES CONFIGURE_DEPENDS src/kernel/*.cpp src/kernel/io/*.cpp src/body/*.cpp src/plant/*.cpp src/rock/*.cpp src/craft/*.cpp)
 list(FILTER KERNEL_SOURCES EXCLUDE REGEX "gpu_none\\.cpp$")
 if(TESSERA_VULKAN)
   if(NOT TESSERA_GPU)
