@@ -1,5 +1,7 @@
 # 《没这个人》第一夜
 
+在线试玩：<https://jcplus.github.io/tessera/no-such-person>
+
 成品只有一个文件：`no-such-person.html`，用浏览器直接打开。
 
 | 目录 | 内容 |

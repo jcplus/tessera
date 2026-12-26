@@ -4,6 +4,8 @@ English | [中文](README.zh-CN.md)
 
 Tessera is middleware for generating and simulating worlds: one world engine together with a set of branch engines, each usable on its own. Games can load it as runtime middleware, and editors and toolchains can load it as development middleware. Developers and agents call it through the same JSON interface. Results can be used directly, or exported for a target editor as files, a directory or a zip.
 
+Play online: [*No Such Person*, night one](https://jcplus.github.io/tessera/no-such-person), an HD-2D horror game set in a small snowbound town. It runs in the browser, is in Chinese and has its own code, separate from the engines ([source](demo/no-such-person/)).
+
 Licence: Apache License 2.0.
 
 ## Components
