@@ -1,0 +1,3 @@
+.venv/
+src/.all.js
+__pycache__/

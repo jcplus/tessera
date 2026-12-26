@@ -1,0 +1,9 @@
+const {chromium}=require(require('child_process').execSync('npm root -g').toString().trim()+'/playwright');
+(async()=>{const b=await chromium.launch({channel:'chrome',headless:true,args:['--use-angle=metal','--enable-gpu','--mute-audio']});const p=await b.newPage({viewport:{width:1280,height:720}});p.on('pageerror',e=>console.log('ERR',e.message));
+await p.goto('http://localhost:8765/demo/no-such-person/no-such-person.html');await p.waitForTimeout(2500);
+console.log(await p.evaluate(`(()=>{const t=performance.now();buildAtlas();return '图集 '+(performance.now()-t|0)+'ms '+AW+'x'+AH+' max '+gl.getParameter(gl.MAX_TEXTURE_SIZE)})()`));
+console.log(await p.evaluate(`(()=>{$('title').classList.add('hid');S.mode='play';S.gate=1;S.stage=1;S.env='dusk';Object.assign(me,{x:-6,z:1});cam.snap=1;return new Promise(r=>{let n=0,t0=performance.now();const f=()=>{n++;const d=performance.now()-t0;d>3000?r('帧率 '+(n/d*1000|0)):requestAnimationFrame(f)};requestAnimationFrame(f)})})()`));
+// 八个方向实按键盘，核对朝向、实际位移与脚印方向
+const D=[['r'],['r','d'],['d'],['l','d'],['l'],['l','u'],['u'],['r','u']];
+for(const k of D){console.log(k.join('+'),await p.evaluate(`(async()=>{Object.assign(me,{x:-20+18,z:.5,ph:0});prints.length=0;for(const n of npcs)n.x+=n.x<58?0:0;me.pw=9;const x=me.x,z=me.z;${k.map(q=>`keys.${q}=1`).join(';')};await new Promise(r=>setTimeout(r,650));const f=me.f,c=cellOf(me),row=CAST.me.w.findIndex(w=>w.includes(c));${k.map(q=>`keys.${q}=0`).join(';')};const dx=me.x-x,dz=me.z-z,a=Math.atan2(dz,dx)*57.3|0;return '位移角 '+a+' 图 '+['正','斜前','侧','斜后','背'][row]+(me.flip?'(右)':'(左)')+' 脚印角 '+prints.map(p=>Math.atan2(p.fz,p.fx)*57.3|0)})()`))}
+await p.evaluate('typeof AC!=="undefined"&&AC?AC.close().then(()=>1):0').catch(()=>0);await Promise.race([b.close(),new Promise(r=>setTimeout(r,4000))]);process.exit(0)})();

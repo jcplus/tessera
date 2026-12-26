@@ -1,0 +1,12 @@
+room('gov',{w:9.6,d:6.6,fl:'terra',cold:1,m:[.945,.992]},({put,tube})=>{put(0,.6,2.6,W2);put(1,3.1,3.7,Math.PI);put(1,6.4,3.7,Math.PI);put(2,8.7,2.9,-W2);tube(2.8,2.2);tube(6.8,2.2)});
+room('school',{w:9.8,d:6.8,fl:'terra',cold:1},({put,tube})=>{put(0,.9,3.4,W2);put(0,.9,4.8,W2+.15);put(0,2.2,5.1,.2);put(1,8.7,3.6,-W2);put(2,.42,1.35,W2);tube(3.2,2.3,COLD,{o:{fl:1}});tube(6.8,2.6,COLD,{k:.9})});
+room('hosp',{w:10.2,d:6.8,fl:'tile',cold:1},({put,tube})=>{put(0,1.7,2.6);put(1,8.4,3.6,.1);put(2,9.4,2.2);put('f_bank1',.5,4,W2);tube(3,2.4,[.6,.95,.9]);tube(7.4,2.4,[.6,.95,.9],{o:{fl:.25}})});
+room('shop',{w:8,d:6,fl:'cement'},({put,bulb})=>{put(1,2.2,1.9);put(0,6.4,2.7,W2);put(0,6.4,4.3,W2);put(2,.9,4.4,.2);bulb(4,2.3,WARM,{o:{cir:'shop'}})});
+room('paper',{w:8.4,d:6.2,fl:'cement'},({put,bulb})=>{put(0,2.1,1.5);put(1,7.4,1.5,-.15);put(2,6.4,4.1,-.5);put('wreath',.75,3.4,1.1);put('wreath',.75,4.7,1.2);bulb(4.2,2.4,WARM,{k:1.35})});
+room('data',{w:10.4,d:6.6,fl:'beige',cold:1,m:[.87,.985],ex:4.2},({put,tube})=>{put(0,3,1.5);for(const[x,z]of[[6.3,3],[8.7,3],[6.3,5],[8.7,5]])put(1,x,z);put(2,.6,3.4,W2);tube(3,2.2);tube(7.6,2.6,[.55,.8,1.1])});
+room('flat',{w:9,d:6.4,fl:'cement',ex:4.5},({put,bulb})=>{put(0,.75,3.6,W2+.1);put(1,2.6,4.7,.5);put(2,8,4.2,-.3);bulb(4.6,2.2,WARM,{o:{cir:'flat',fl:.3}})});
+room('care',{w:9.8,d:6.6,fl:'vinyl',cold:1},({put,tube})=>{put(0,2.2,1.5);put(1,6.6,4.2,-.7);put(2,8.7,2.2);put(2,8.7,4.4);put('f_bank1',.5,4.2,W2);tube(3,2.4);tube(7.2,2.4,COLD,{k:.8,o:{fl:1}})});
+room('food',{w:9,d:6.4,fl:'tile'},({put,bulb})=>{put(0,3,3.1);put(0,6.4,3.4);put(1,1.1,1.2);put(2,8.3,1);bulb(3,2.7,WARM);bulb(6.4,2.9,WARM,{k:1.2})});
+room('bank',{w:9,d:6.2,fl:'beige',cold:1},({put,tube})=>{put(0,8.2,2.6,-W2);put(1,8.3,4.6,-W2);put(2,3.4,3);put(2,5.6,3);tube(2.8,2.2);tube(6.2,2.2)});
+room('site',{w:9,d:6.4,fl:'wood'},({put,bulb})=>{put(0,.95,2,W2);put(0,8.05,2,-W2);put(1,1,4.7,.5);put(2,8,4.8,-.3);bulb(4.5,2.6,WARM,{o:{fl:.3}})});
+room('d05',{w:7.6,d:5.8,fl:'cement'},({put})=>{put(0,3.6,1.5);put(1,.95,2.9,W2);put(2,6.6,3.2,-.4);lamp(RX+3.8,3,5.4,8.5,[.5,.66,1],{room:'d05',nog:1});lamp(RX+5.3,1.4,.9,3,[.25,.32,.5],{room:'d05',nog:1})});
