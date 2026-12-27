@@ -6,6 +6,8 @@ Tessera 是一套世界生成与模拟中间件：一个世界引擎，搭配若
 
 在线试玩：[《没这个人》第一夜](https://jcplus.github.io/tessera/no-such-person)，雪夜小镇里的 HD-2D 恐怖游戏，浏览器直接打开；代码独立，不使用本引擎（[源码](demo/no-such-person/)）。
 
+在线观看：[《雪谷伏击》](https://jcplus.github.io/tessera/caligo-tempestas)，装甲车队在雪谷遭伏击的三分钟短片，浏览器实时演算。谷地、火焰和士兵由本引擎预先算好，写进页面（[源码](demo/caligo-tempestas/)）。
+
 许可证：Apache License 2.0。
 
 ## 组成

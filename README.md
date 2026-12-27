@@ -6,6 +6,8 @@ Tessera is middleware for generating and simulating worlds: one world engine tog
 
 Play online: [*No Such Person*, night one](https://jcplus.github.io/tessera/no-such-person), an HD-2D horror game set in a small snowbound town. It runs in the browser, is in Chinese and has its own code, separate from the engines ([source](demo/no-such-person/)).
 
+Watch online: [*Caligo Tempestas*](https://jcplus.github.io/tessera/caligo-tempestas), a three-minute film of an armoured convoy ambushed in a snowbound valley, played live in the browser. Its valley, fire and soldiers were made with these engines and baked into the page ([source](demo/caligo-tempestas/)).
+
 Licence: Apache License 2.0.
 
 ## Components

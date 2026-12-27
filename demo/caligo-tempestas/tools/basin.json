@@ -1,0 +1,9 @@
+{
+  "engine": "world",
+  "options": {"size": 129, "seed": 417, "device": "cpu"},
+  "steps": [
+    {"op": "terrain.generate", "args": {"amplitude": 12, "scale": 29, "octaves": 6}},
+    {"op": "terrain.route", "args": {"tool":"channel","path":[[0,47],[65,45],[128,51]],"radius":7,"amount":-4}}
+  ],
+  "export": {"formats":["heightmap"]}
+}

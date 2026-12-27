@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Caligo Tempestas · 4-View Asset Inspector (viewCameras)</title>
+<style>
+  html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#687686;font-family:monospace;color:#eef6fc}
+  canvas{display:block;width:100%;height:100%}
+  #bar{position:fixed;top:8px;left:10px;right:10px;z-index:10;display:flex;gap:6px;flex-wrap:wrap;align-items:center;background:rgba(12,18,24,.84);padding:6px 10px;border-left:3px solid #e0382c;font-size:11px}
+  .btn{background:#18222c;border:1px solid #4d6278;color:#dce8f4;font-family:inherit;font-size:10px;padding:3px 7px;cursor:pointer}
+  .btn.on,.btn:hover{background:#2d684a;border-color:#7ce4ac;color:#fff}
+  .qlabel{position:fixed;z-index:8;background:rgba(10,16,22,.72);padding:2px 6px;font-size:10px;border:1px solid rgba(200,220,235,.35)}
+</style>
+</head>
+<body>
+<div id="bar">
+  <b>4-VIEW INSPECTOR</b>
+  <button class="btn" data-a="warhorse-mech">Warhorse</button>
+  <button class="btn" data-a="second">IFV BDEV</button>
+  <button class="btn" data-a="ifv-8x8">IFV V214</button>
+  <button class="btn" data-a="command-apc">Cmd APC V412</button>
+  <button class="btn" data-a="supertank-mbt">Supertank</button>
+  <button class="btn" data-a="ammo-truck-8x8">Ammo Truck</button>
+  <button class="btn" data-a="scout-tractor">Scout Tractor</button>
+  <button class="btn" data-a="winter-infantry">Infantry</button>
+  <button class="btn" data-a="valley-bridge">Bridge</button>
+  <button class="btn" data-a="basalt-rock">Basalt Crag</button>
+  <button class="btn" data-a="marker">Marker</button>
+  <button class="btn" data-a="mine">Mine</button>
+  <button class="btn" data-a="coat">Greatcoat</button>
+  <button class="btn" data-a="rider">Rider</button>
+  <button class="btn" data-a="driver">Driver</button>
+  <button class="btn" data-a="running">Running</button>
+  <button class="btn" data-a="fallen">Fallen</button>
+  <span id="meta"  style="margin-left:auto;color:#8ee0b0"></span>
+</div>
+<div class="qlabel" style="left:10px;top:48px">FRONT (+Z)</div>
+<div class="qlabel" style="left:calc(50% + 10px);top:48px">SIDE (+X)</div>
+<div class="qlabel" style="left:10px;top:calc(50% + 10px)">BACK (-Z)</div>
+<div class="qlabel" style="left:calc(50% + 10px);top:calc(50% + 10px)">3/4 HERO VIEW</div>
+<canvas id="c"></canvas>
+<script src="./vendor/three.js"></script>
+<script src="./modeling/build.js"></script>
+<script src="./models.js"></script>
+<script>
+  const T = window.THREE, M = window.createModeling(T), CM = window.CaligoModels;
+  const renderer = new T.WebGLRenderer({ canvas: document.getElementById('c'), antialias: true });
+  renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
+  renderer.setSize(innerWidth, innerHeight);
+  renderer.toneMapping = T.ACESFilmicToneMapping;
+  const scene = new T.Scene();
+  scene.background = new T.Color(0x7c8b9a);
+
+  scene.add(new T.HemisphereLight(0xe4effa, 0x4b5766, 1.1));
+  const sun = new T.DirectionalLight(0xfff4e4, 1.45);
+  sun.position.set(14, 20, 16);
+  scene.add(sun);
+  const rim = new T.DirectionalLight(0x88b4e6, 0.72);
+  rim.position.set(-16, 10, -14);
+  scene.add(rim);
+
+  const floor = new T.Mesh(new T.PlaneGeometry(60, 60), new T.MeshStandardMaterial({ color: 0xc2ced8, roughness: 0.92 }));
+  floor.rotation.x = -Math.PI * 0.5;
+  floor.visible=false;
+
+  const builders = {
+    marker: () => CM.makeRoadMarkerPole(T,M),
+    mine: () => CM.makeScatterMine(T,M),
+    coat: () => {const m=CM.makeInfantry(T,M,true); CM.poseInfantry(m,{mode:'seated',bend:.125,lean:.185}); return m;},
+    running: () => {const g=new T.Group(); for(let i=0;i<4;i++){const m=CM.makeInfantry(T,M); CM.poseInfantry(m,{mode:'running',phase:i*Math.PI/2}); m.position.x=(i-1.5)*1.1; g.add(m);} return g;},
+    fallen: () => {const g=new T.Group(); [0,.35,.7,1].forEach((down,i)=>{const m=CM.makeInfantry(T,M); CM.poseInfantry(m,{mode:'fallen',down,idleId:i}); m.position.x=(i-1.5)*1.4; g.add(m);}); return g;},
+    rider: () => {const m=CM.makeInfantry(T,M); CM.poseInfantry(m,{mode:'seated'}); return m;},
+    driver: () => {const m=CM.makeScoutTractor(T,M),d=CM.makeInfantry(T,M); CM.poseInfantry(d,{mode:'driving'});d.position.set(0,.54,-.14);m.add(d);return m;},
+    'warhorse-mech': () => { const m = CM.makeWarhorseMech(T, M); CM.poseWarhorse(m, { stance: 'allFours', mastHeight: 1.8, turretYaw: 0.25, gunPitch: 0.05 }); return m; },
+    second: () => CM.makeIFV(T,M,'BDEV'),
+    'ifv-8x8': () => CM.makeIFV(T, M, 'V214'),
+    'command-apc': () => CM.makeCommandAPC(T, M),
+    'supertank-mbt': () => CM.makeSupertank(T, M),
+    'ammo-truck-8x8': () => CM.makeAmmoTruck(T, M),
+    'scout-tractor': () => CM.makeScoutTractor(T, M),
+    'winter-infantry': () => { const m = CM.makeInfantry(T, M); CM.poseInfantry(m, { mode: 'aiming', phase: 0 }); return m; },
+    'valley-bridge': () => CM.makeValleyBridge(T, M),
+    'basalt-rock': () => CM.makeBasaltRock(T, M, 101)
+  };
+
+  let curMesh = null;
+  function loadAsset(key) {
+    if (curMesh) scene.remove(curMesh);
+    const fn = builders[key] || builders['warhorse-mech'];
+    curMesh = fn();
+    scene.add(curMesh);
+    document.querySelectorAll('.btn').forEach(b => b.classList.toggle('on', b.dataset.a === key));
+
+    let tris = 0, bones = 0;
+    curMesh.traverse(o => {
+      if (o.isMesh && o.geometry) tris += (o.geometry.index?.count ?? o.geometry.attributes.position.count)/3*(o.isInstancedMesh?o.count:1);
+      if (o.isSkinnedMesh && o.skeleton) bones = Math.max(bones, o.skeleton.bones.length);
+    });
+    document.getElementById('meta').textContent = `${key} | ${Math.round(tris)} tris` + (bones ? ` | ${bones} bones` : '');
+    renderQuad();
+  }
+
+  const sheet = new URLSearchParams(location.search).has('sheet');
+  function renderQuad() {
+    if (sheet) return renderSheet();
+    if (!curMesh) return;
+    const box = new T.Box3().setFromObject(curMesh);
+    const center = box.getCenter(new T.Vector3());
+    const size = box.getSize(new T.Vector3());
+    const dist = Math.max(size.x, size.y, size.z) * (size.y > size.z ? 2.88 : 1.95);
+
+    const w = innerWidth, h = innerHeight, hw = Math.floor(w / 2), hh = Math.floor(h / 2);
+    const aspect = hw / hh;
+    const views = [
+      { vx: 0,  vy: hh, pos: [center.x, center.y + size.y * 0.12, center.z + dist] },               // Front
+      { vx: hw, vy: hh, pos: [center.x + dist, center.y + size.y * 0.12, center.z] },               // Side
+      { vx: 0,  vy: 0,  pos: [center.x, center.y + size.y * 0.12, center.z - dist] },               // Back
+      { vx: hw, vy: 0,  pos: [center.x + dist * 0.72, center.y + dist * 0.42, center.z + dist * 0.72] } // 3/4
+    ];
+    renderer.setScissorTest(true);
+    for (const v of views) {
+      const cam = new T.PerspectiveCamera(34, aspect, 0.05, 300);
+      cam.position.set(...v.pos);
+      cam.lookAt(center);
+      renderer.setViewport(v.vx, v.vy, hw, hh);
+      renderer.setScissor(v.vx, v.vy, hw, hh);
+      renderer.render(scene, cam);
+    }
+    renderer.setScissorTest(false);
+  }
+
+  function renderSheet() {
+    if(curMesh) scene.remove(curMesh);
+    document.querySelectorAll('.qlabel,#bar').forEach(el=>el.style.display='none');
+    const rows = Object.values(builders);
+    const h = Math.floor(innerHeight/rows.length), w = Math.floor(innerWidth/4);
+    renderer.setScissorTest(true);
+    rows.forEach((fn,i)=>{
+      const asset = fn();
+      scene.add(asset);
+      const bounds = new T.Box3().setFromObject(asset);
+      const center = bounds.getCenter(new T.Vector3());
+      const size = bounds.getSize(new T.Vector3());
+      [[0,0,1],[1,0,0],[0,0,-1],[.75,.42,1]].forEach((axis,j)=>{
+        const r = Math.max(size.y+(j===3?.3*size.z:0),Math.hypot(size.x,size.z)*h/w)*.59;
+        const cam = new T.OrthographicCamera(-r*w/h,r*w/h,r,-r,.01,150);
+        cam.position.copy(center).addScaledVector(new T.Vector3(...axis),50);
+        cam.lookAt(center);
+        renderer.setViewport(w*j,(rows.length-1-i)*h,w,h);
+        renderer.setScissor(w*j,(rows.length-1-i)*h,w,h);
+        renderer.render(scene,cam);
+      });
+      scene.remove(asset);
+    });
+    renderer.setScissorTest(false);
+  }
+  document.querySelectorAll('.btn').forEach(b => { b.onclick = () => loadAsset(b.dataset.a); });
+  window.addEventListener('resize', () => { renderer.setSize(innerWidth, innerHeight); renderQuad(); });
+  const initKey = new URLSearchParams(location.search).get('asset') || 'warhorse-mech';
+  loadAsset(initKey);
+</script>
+</body>
+</html>

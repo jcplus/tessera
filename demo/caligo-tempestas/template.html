@@ -1,0 +1,1931 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>雪谷伏击 · Caligo Tempestas</title>
+<meta name="description" content="暴风雪中的冰峡谷，一支装甲车队遭到伏击。约三分钟的实时演算短片，浏览器直接播放。">
+<link rel="icon" href="data:,">
+<style>
+  *{box-sizing:border-box;user-select:none;-webkit-user-select:none}
+  html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#000;font-family:"JetBrains Mono","SF Mono","Consolas",monospace;color:#dce6ee}
+
+  /* The picture of a lens, a little soft and pale */
+  #gameCanvas,#airHUD{position:fixed;left:0;top:50%;transform:translateY(-50%)}
+  #gameCanvas{display:block;filter:blur(.57px) contrast(.93) saturate(.82)}
+  #airHUD{width:100%;pointer-events:none}
+  #fade{position:fixed;inset:0;background:#000;opacity:0;pointer-events:none}
+
+  #loading{position:fixed;inset:0;background:#10151b;display:flex;align-items:flex-end;padding:clamp(24px,7vh,72px) clamp(22px,6vw,96px);transition:opacity .9s ease;cursor:default}
+  #loading.gone{opacity:0;pointer-events:none}
+  #loading .inner{width:100%;display:grid;grid-template-columns:1fr minmax(300px,430px);gap:20px 60px;align-items:end}
+  #loading h1{margin:0;font:600 clamp(28px,4.2vw,56px)/1.15 "PingFang SC","Microsoft YaHei",sans-serif;letter-spacing:.06em;color:#eef3f7}
+  #loading .latin{margin-top:8px;font-size:13px;letter-spacing:.16em;color:#94a5b3}
+  #percent{margin-top:clamp(20px,5vh,52px);font-size:clamp(60px,10vw,132px);line-height:.9;font-variant-numeric:tabular-nums;letter-spacing:-.05em;color:#eef3f7}
+  #percent small{font-size:.32em;letter-spacing:0;margin-left:.2em;color:#94a5b3}
+  #steps{list-style:none;margin:0;padding:0;font:13px/1 "PingFang SC","Microsoft YaHei",sans-serif}
+  #steps li{display:flex;justify-content:space-between;gap:18px;padding:7px 0;color:#8494a2;transition:color .2s}
+  #steps li.done{color:#b9c6d0}
+  #steps li.now{color:#fff}
+  #steps span:last-child{font-family:"SF Mono",Consolas,monospace;font-size:12px;white-space:nowrap}
+  #bar{grid-column:1/-1;height:2px;background:#2a343e}
+  #bar i{display:block;height:100%;width:100%;background:#e8733a;transform:scaleX(0);transform-origin:0 0;transition:transform .15s linear}
+  #loading.failed #bar i{background:#d4493c}
+  #loading.failed .now{color:#ff9a8c}
+  @media(max-width:760px){#loading .inner{grid-template-columns:1fr}#steps li{padding:5px 0}}
+  @media(max-height:480px){#percent{margin-top:12px;font-size:56px}#steps li{padding:3px 0}}
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<canvas id="airHUD" width="1920" height="1080" hidden></canvas>
+<div id="fade"></div>
+<div id="loading" role="progressbar" aria-label="加载进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+  <div class="inner">
+    <div><h1>雪谷伏击</h1><div class="latin">CALIGO TEMPESTAS</div><div id="percent">0<small>%</small></div></div>
+    <ul id="steps"></ul>
+    <div id="bar"><i></i></div>
+  </div>
+</div>
+<script>
+// The loading picture. Each step counts for about as long as it takes.
+window.loading = (function () {
+  const steps = [
+    ['three',  2, '三维绘图库'],
+    ['models', 2, '模型与烘焙数据'],
+    ['valley', 2,'峡谷地形'],
+    ['scenery',6, '桥梁、岩石与路标'],
+    ['squad',  4, '机甲'],
+    ['convoy', 10,'车队与士兵'],
+    ['fire',   29,'火焰与爆炸'],
+    ['sound',  38, '枪炮声与配乐'],
+    ['shaders',7,'光影与风雪']
+  ];
+  const all = steps.reduce((n, s) => n + s[1], 0);
+  const page = document.getElementById('loading'), list = document.getElementById('steps');
+  const rows = steps.map(([, , name]) => {
+    const li = document.createElement('li');
+    li.append(document.createElement('span'), document.createElement('span'));
+    li.firstChild.textContent = name;
+    list.append(li);
+    return li;
+  });
+  let at = -1;
+  const times = [];
+  function show(share) {
+    const before = steps.slice(0, Math.max(0, at)).reduce((n, s) => n + s[1], 0);
+    const part = Math.min(1, (before + (steps[at]?.[1] || 0) * share) / all), whole = Math.floor(part * 100);
+    document.getElementById('percent').firstChild.data = whole;
+    page.setAttribute('aria-valuenow', whole);
+    document.querySelector('#bar i').style.transform = `scaleX(${part})`;
+  }
+  // Until the page has been drawn; a hidden page draws nothing, so not for ever.
+  let last = 0;
+  const drawn = () => performance.now() - last < 40 ? Promise.resolve() : new Promise(go => {
+    const on = () => { clearTimeout(late); last = performance.now(); go(); };
+    const late = setTimeout(on, 60);
+    requestAnimationFrame(() => setTimeout(on));
+  });
+  function begin(id) {
+    at = steps.findIndex(s => s[0] === id); last = 0;
+    times.push(`${id} ${Math.round(performance.now())}`);
+    rows.forEach((li, i) => {
+      li.className = i < at ? 'done' : i === at ? 'now' : '';
+      if (i < at) li.lastChild.textContent = '完成';
+    });
+    show(0);
+    return drawn();
+  }
+  function part(done, count, note) {
+    rows[at].lastChild.textContent = `${note ? note + '　' : ''}${done} / ${count}`;
+    show(done / count);
+    return drawn();
+  }
+  async function finish() {
+    at = steps.length; last = 0;
+    console.info(`Loaded in ${(performance.now() / 1000).toFixed(1)} s: ` + times.join(', '));
+    rows.forEach(li => { li.className = 'done'; li.lastChild.textContent = '完成'; });
+    show(0);
+    await drawn();
+    page.classList.add('gone');
+    setTimeout(() => page.remove(), 1000);
+  }
+  function fail(error) {
+    page.classList.add('failed');
+    if (rows[at]) rows[at].lastChild.textContent = '加载失败';
+    console.error(error);
+  }
+  addEventListener('error', e => { if (at < steps.length) fail(e.error || e.message); });
+  begin('three');
+  return {begin, part, finish, fail};
+})();
+</script>
+<script src="./vendor/three.js"></script>
+<script>loading.begin('models');</script>
+<!-- game-modeling -->
+<script>
+(async function () {
+  'use strict';
+  const {loading} = window;
+
+  const T = window.THREE;
+  const M = window.createModeling(T);
+  const CM = window.CaligoModels;
+
+  // =========================================================================
+  // 1. SOUND
+  // =========================================================================
+  const sfx = CM.soundstage(T);
+
+  // =========================================================================
+  // 2. ICE FJORD VALLEY TERRAIN HEIGHTFIELD & TOPOLOGY
+  // =========================================================================
+  await loading.begin('valley');
+  const valley = CM.valley(T,M);
+  const {roadZ,terrainHeight,bridgeX:BRIDGE_X} = valley;
+  function roadSlopeX(x) {
+    return (roadZ(x+1)-roadZ(x-1))*.5;
+  }
+  function roadSurfaceY(x, z) {
+    const lane = z-roadZ(x);
+    const deck = Math.abs(lane)<8.5 ? Math.max(0,Math.min(1,(15-Math.abs(x-BRIDGE_X))/4)) : 0;
+    return (terrainHeight(x,z)-.226)*(1-deck)+.205*deck;
+  }
+
+  // =========================================================================
+  // 3. THREE.JS SCENE, RENDERER, CAMERAS & LIGHTING
+  // =========================================================================
+  const canvas = document.getElementById('gameCanvas');
+  const renderer = new T.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.25));
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = T.PCFShadowMap;
+  renderer.toneMapping = T.NoToneMapping;
+  renderer.toneMappingExposure = 1.05;
+
+  const scene = new T.Scene();
+  const DAY_BG = new T.Color(0x94969e);
+  const THERMAL_BG = new T.Color(0x282b2e);
+
+  scene.background = DAY_BG.clone();
+  scene.fog = new T.FogExp2(0x94969e, 0.0084);
+
+  const mainCam = new T.PerspectiveCamera(14, 2.39, 0.35, 950);
+
+  // Lights
+  const lens = CM.film(T, renderer);
+  scene.environment = CM.overcast(T, renderer);
+  scene.environmentIntensity = .62;
+  const hemiLight = new T.HemisphereLight(0xe2e4ee, 0x929baa, .84);
+  scene.add(hemiLight);
+
+  const sunLight = new T.DirectionalLight(0xfff8ef, 1.24);
+  sunLight.position.set(63, 178, 46);
+  sunLight.castShadow = true;
+  sunLight.shadow.mapSize.set(1536, 1536);
+  sunLight.shadow.camera.near = 20;
+  sunLight.shadow.camera.far = 480;
+  const sc = 46;
+  sunLight.shadow.camera.left = -sc; sunLight.shadow.camera.right = sc;
+  sunLight.shadow.camera.top = sc; sunLight.shadow.camera.bottom = -sc;
+  sunLight.shadow.normalBias = .005;
+  sunLight.shadow.bias = -.000025;
+  sunLight.shadow.radius = 1.47;
+  scene.add(sunLight,sunLight.target);
+
+
+  // Dynamic Explosion Flash Light
+  const blastLight = new T.PointLight(0xffaa44, 0, 180, 1.4);
+  scene.add(blastLight);
+
+  CM.helpers.getMaterials(T,M);
+  const terrainMesh = valley.ground();
+  const terrainMat  = terrainMesh.material;
+  scene.add(terrainMesh,CM.ranges(T,M));
+
+  await loading.begin('scenery');
+  // Environment Props: Basalt Outcrops on Ridge & Striped Arctic Road Marker Poles
+  const propRng = CM.helpers.makeRng(2026);
+  const envGroup = new T.Group();
+  scene.add(envGroup);
+
+  // Environment Structures: Western Arctic Valley Bridge,
+  // Frozen Fjord River Ice Sheet, 3 Alpine Meltwater Tarns, Basalt Crags, Marker Poles & Scatter Mines
+  const bridgeX = BRIDGE_X;
+  const bridgeZ = roadZ(bridgeX);
+  const valleyBridge = CM.makeValleyBridge(T, M);
+  valleyBridge.position.set(bridgeX, -0.24, bridgeZ);
+  valleyBridge.rotation.y = -Math.atan(roadSlopeX(bridgeX));
+  valleyBridge.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+  envGroup.add(valleyBridge);
+
+  // Frozen north-south tributary creek flowing directly UNDER the valley bridge into the northern fjord river!
+  const iceMat = new T.MeshStandardMaterial({ color: 0x7c8896, roughness: 0.24, metalness: 0.18 });
+  const creekMesh = new T.Mesh(new T.PlaneGeometry(14, 42), iceMat);
+  creekMesh.rotation.x = -Math.PI * 0.5;
+  creekMesh.position.set(bridgeX, -1.05, bridgeZ - 9);
+  creekMesh.name = 'tributary_creek_ice';
+  envGroup.add(creekMesh);
+  const riverGeo = new T.PlaneGeometry(98, 15, 64, 8);
+  riverGeo.rotateX(-Math.PI * 0.5);
+  const rPos = riverGeo.attributes.position;
+  for (let i = 0; i < rPos.count; i++) {
+    const rx = bridgeX + rPos.getX(i);
+    rPos.setX(i,rx);
+    const rz = roadZ(rx) - 30 + rPos.getZ(i);
+    rPos.setZ(i, rz);
+    rPos.setY(i, -1.03 + .04*CM.bakedEngines.waterFusion.frames[0][i%128]);
+  }
+  riverGeo.computeVertexNormals();
+  const riverMesh = new T.Mesh(riverGeo, iceMat);
+  riverMesh.name = 'frozen_fjord_river';
+  envGroup.add(riverMesh);
+
+  // 3 Frozen Alpine Meltwater Tarns tucked behind the moraine ridge
+  for (const [tx, tz, tr] of [[-74, 38, 11], [-18, 52, 9], [66, 66, 10]]) {
+    const tarn = new T.Mesh(new T.CircleGeometry(tr, 20), iceMat);
+    tarn.rotation.x = -Math.PI * 0.5;
+    tarn.position.set(tx, terrainHeight(tx, tz) + 0.15, tz);
+    tarn.name = 'alpine_tarn';
+    envGroup.add(tarn);
+  }
+
+  for (let i = 0; i < 42; i++) {
+    if (i%6===0) await loading.part(i, 42);
+    const rx = (propRng() - 0.5) * 340;
+    const rz = i%3 ? roadZ(rx)+51+propRng()*10 : roadZ(rx)-61-propRng()*50;
+    if ((rx< -55 && rx> -182 && rz< -20) || (rx< -20 && rx> -64 && rz> -68) || [-96,-24,34].some(x=>Math.abs(rx-x)<6)) { i--; continue; }
+    const ry = valley.rockBed(rx, rz);
+    const rock = CM.makeBasaltRock(T, M, 100 + i * 17);
+    rock.position.set(rx, ry, rz);
+    rock.rotation.y = propRng() * Math.PI * 2;
+    const scR = .82 + propRng() * 1.27;
+    rock.scale.set(scR, scR * (0.7 + propRng() * 0.6), scR);
+    rock.position.y = ry-.69*rock.scale.y;
+    const drift = rock.getObjectByName('lee_drift');
+    const nodes = drift.geometry.attributes.position;
+    const site  = new T.Vector3();
+    for(let j=0;j<nodes.count;j++){
+      rock.localToWorld(site.fromBufferAttribute(nodes,j));
+      const delta = valley.rockBed(site.x,site.z)-rock.position.y;
+      nodes.setY(j,nodes.getY(j)+delta/rock.scale.y);
+    }
+    drift.geometry.computeVertexNormals();
+    rock.traverse(o=>{
+      if(!o.isMesh) return;
+      o.castShadow = o.name!=='lee_drift';
+      o.receiveShadow = true;
+    });
+    envGroup.add(rock);
+  }
+
+  for (let x = -280; x <= 220; x += 22) {
+    if (Math.abs(x-bridgeX)<11) continue;
+    const rz = roadZ(x);
+    for (const side of [-1, 1]) {
+      const pole = CM.makeRoadMarkerPole(T, M);
+      const pz = rz + side * 9.2;
+      pole.position.set(x, terrainHeight(x, pz) - 0.1, pz);
+      pole.userData.roadMarker = true;
+      pole.traverse(o=>{ if(o.isMesh) o.castShadow = o.receiveShadow = true; });
+      envGroup.add(pole);
+    }
+  }
+
+  // Visible 3D Scatter-Mines deployed along both road shoulders in Kill Zones 1-3
+  for (const mzX of [-102, 5, 96]) {
+    for (let k = 0; k < 8; k++) {
+      const mx = mzX + (propRng() - 0.5) * 28;
+      const side = k % 2 === 0 ? 1 : -1;
+      const mz = roadZ(mx) + side * (7.2 + propRng() * 4.5);
+      const sm = CM.makeScatterMine(T, M);
+      sm.position.set(mx, terrainHeight(mx, mz) - 0.02, mz);
+      envGroup.add(sm);
+    }
+  }
+
+  const updateSnow = CM.storm(T,scene,mainCam,M,valley);
+
+  // =========================================================================
+  // 4. THE DRONE'S THERMAL PICTURE
+  // =========================================================================
+  const thermalColdMat = new T.MeshBasicMaterial({ color: 0x3b4045 });
+  const thermalTerrainMat = new T.MeshStandardMaterial({ color: 0x6c7278, roughness: 1.0, metalness: 0.0 });
+  const thermalHotMat = new T.MeshBasicMaterial({ color: 0xf4f8fc });
+  const thermalWarmMat = new T.MeshBasicMaterial({ color: 0xbac2c8 });
+  const thermalSaved = new Map();
+
+  function applyThermalMode(enable) {
+    state.thermal = enable;
+    renderer.shadowMap.needsUpdate=true;
+
+    if (enable) {
+      scene.background.copy(THERMAL_BG);
+      scene.fog.color.copy(THERMAL_BG);
+      scene.fog.density = 0.0022; // FLIR cuts through blizzard fog!
+      terrainMesh.material = thermalTerrainMat;
+      envGroup.traverse(o => {
+        if (o.isMesh) {
+          if (!thermalSaved.has(o)) thermalSaved.set(o, o.material);
+          o.material = thermalColdMat;
+        }
+      });
+      for (const e of enemies) {
+        const m = e.alive ? thermalHotMat : thermalWarmMat;
+        e.mesh.traverse(o => {
+          if (o.isMesh) {
+            if (!thermalSaved.has(o)) thermalSaved.set(o, o.material);
+            o.material = m;
+          }
+        });
+      }
+      for (const inf of infantryUnits) {
+        inf.mesh.traverse(o => {
+          if (o.isMesh) {
+            if (!thermalSaved.has(o)) thermalSaved.set(o, o.material);
+            o.material = inf.alive ? thermalHotMat : thermalColdMat;
+          }
+        });
+      }
+    } else {
+      terrainMesh.material = terrainMat;
+      scene.fog.density = 0.0084;
+      scene.background.copy(DAY_BG);
+      scene.fog.color.copy(DAY_BG);
+      for (const [mesh, orig] of thermalSaved.entries()) {
+        if (mesh) mesh.material = orig;
+      }
+      thermalSaved.clear();
+    }
+  }
+
+  // =========================================================================
+  // 5. WARHORSE SQUAD (PLAYER + WARHORSE TWO + WARHORSE THREE)
+  // =========================================================================
+  function createSquadUnit(x, z) {
+    const mesh = CM.makeWarhorseMech(T, M);
+    mesh.position.set(x, terrainHeight(x, z), z);
+    mesh.rotation.y = Math.PI; // Facing North (-Z) toward the valley road!
+    mesh.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+    scene.add(mesh);
+    return {
+      mesh,
+      snowSink:.17, ground:(dx,dz)=>terrainHeight(mesh.position.x-dx,mesh.position.z-dz)-mesh.position.y,
+      x, z, alive: true,
+      stance: 'allFours', // 'stand' | 'allFours' | 'prone'
+      mastHeight: 1.8,
+      turretYaw: 0, gunPitch: -0.14, recoil: 0, walkPhase: 0,
+      fireCd: 1.2 + Math.random() * 1.5
+    };
+  }
+
+  // Friendly Warhorse Squad at exact opening ambush positions
+  await loading.begin('squad');
+  const player = createSquadUnit(-24, -14);
+  await loading.part(1, 3);
+  player.mastHeight = 3.0;
+  player.turretYaw = .79;
+  player.gunPitch = -.191;
+  const warhorse2 = createSquadUnit(-96, -12);
+  await loading.part(2, 3);
+  warhorse2.mastHeight = 2.6;
+  const warhorse3 = createSquadUnit(34, -14);
+  warhorse3.mastHeight = 2.6;
+  const squad = [player, warhorse2, warhorse3];
+
+  // =========================================================================
+  // 6. HOSTILE CONVOY & TANK DESANT INFANTRY
+  // =========================================================================
+  const enemies = [];
+  const infantryUnits = [];
+  const buriedMines = [
+    { id: 1, name: 'KILL ZONE 1', x: -102, z: roadZ(-102), armed: true },
+    { id: 2, name: 'KILL ZONE 2', x: 5,    z: roadZ(5),    armed: true },
+    { id: 3, name: 'KILL ZONE 3', x: 96,   z: roadZ(96),   armed: true }
+  ];
+
+  // Subtle snow mound markers at mine locations
+  for (const mine of buriedMines) {
+    const mound = new T.Mesh(CM.helpers.loftCyl(M, 0.61, 0.32, 0.054, 18, { baseZero: true }), CM.helpers.getMaterials(T, M).mechArmor);
+    mound.position.set(mine.x, terrainHeight(mine.x, mine.z), mine.z);
+    scene.add(mound);
+    mine.mound = mound;
+  }
+
+  const {run:{pace:runPace,seconds:runLong}}=CM.motionData, strideRate=2*Math.PI/(runPace*runLong*.95);
+  function spawnInfantry(x, z, parentVehicle, seatOffset, initialPose) {
+    const longCoat = initialPose==='seated' && seatOffset[2]<-2;
+    const mesh     = CM.makeInfantry(T, M, longCoat);
+    mesh.traverse(o => { if (o.isMesh) o.castShadow = o.receiveShadow = true; });
+    const unit = {
+      mesh, idleId:infantryUnits.length, alive: true, hp: 30, initialPose, longCoat,
+      x, z, mountedOn: parentVehicle || null, seatOffset: seatOffset || null,
+      phase: Math.random() * 6, fireCd: 2 + Math.random() * 3,
+      targetX: x, targetZ: z
+    };
+    if (parentVehicle) {
+      CM.poseInfantry(mesh, { mode: initialPose || 'seated', phase: 0, bend: initialPose==="driving" ? 0 : .05+.09*Math.cos(infantryUnits.length*2.5), lean: infantryUnits.length%2 ? .185 : -.128 });
+      mesh.position.set(seatOffset[0], seatOffset[1], seatOffset[2]);
+      mesh.rotation.y = seatOffset[3] || 0;
+      parentVehicle.mesh.add(mesh);
+      const b = mesh.userData.rig.bones;
+      const v = infantryUnits.length;
+      b.head.rotation.y = initialPose==='seated' ? (v%2 ? .45 : -.08) : Math.sin(v*4.3)*.58;
+      b.head.rotation.x = -.105+Math.sin(v)*.095;
+    } else {
+      CM.poseInfantry(mesh, { mode: initialPose || 'aiming', phase: 0 });
+      mesh.position.set(x, terrainHeight(x, z), z);
+      mesh.rotation.y = Math.PI * 0.5;
+      scene.add(mesh);
+    }
+    infantryUnits.push(unit);
+    return unit;
+  }
+
+  // Exact Opening Convoy Inventory & Staging
+  // 2 Advance Scout Mini-Tractors (with 2 seated riders)
+  // 3 x 8x8 IFVs (V214 w/ 6 Tank Desant soldiers, BDEV w/ 4, V218 w/ 4)
+  // 1 x Command APC (V412)
+  // 2 x 8x8 Heavy Trucks (Ammo Truck #1 w/ 6 dismounted escort soldiers + Logistics Truck #2)
+  // 1 x Heavy Supertank MBT (with blinding searchlight)
+  async function createConvoy() {
+    const specs = [
+      { id: 'scout1', type: 'scout',     label: 'SCOUT TRACTOR #1', x: -46,  zOff:  2.2, speed: 7.4, hp: 85,  armor: 20, make: CM.makeScoutTractor, pose: CM.poseScoutTractor, driver: true },
+      { id: 'scout2', type: 'scout',     label: 'SCOUT TRACTOR #2', x: -64,  zOff:-13.8, speed: 7.4, hp: 85,  armor: 20, make: CM.makeScoutTractor, pose: CM.poseScoutTractor, driver: true },
+      { id: 'ifv1',   type: 'ifv',       label: 'IFV-8x8 V214',     x: -92,  zOff:  0.0, speed: 6.2, hp: 180, armor: 55, make: (T,M)=>CM.makeIFV(T,M,'V214'), pose: CM.poseIFV, riders: 6 },
+      { id: 'ifv2',   type: 'ifv',       label: 'IFV-8x8 BDEV',     x: -116, zOff:  0.0, speed: 6.2, hp: 180, armor: 55, make: (T,M)=>CM.makeIFV(T,M,'BDEV'), pose: CM.poseIFV, riders: 4 },
+      { id: 'ifv3',   type: 'ifv',       label: 'IFV-8x8 V218',     x: -140, zOff:  0.0, speed: 6.2, hp: 180, armor: 55, make: (T,M)=>CM.makeIFV(T,M,'V218'), pose: CM.poseIFV, riders: 4 },
+      { id: 'cmdapc', type: 'cmdapc',    label: 'COMMAND APC V412', x: -162, zOff:  0.0, speed: 5.8, hp: 210, armor: 50, make: CM.makeCommandAPC, pose: CM.poseCommandAPC },
+      { id: 'ammo',   type: 'ammotruck', label: '8x8 AMMO TRUCK',   x: -186, zOff:  0.0, speed: 5.5, hp: 130, armor: 20, make: CM.makeAmmoTruck, pose: CM.poseAmmoTruck, escortInf: 6 },
+      { id: 'truck2', type: 'truck',     label: '8x8 SUPPLY TRUCK', x: -208, zOff:  0.0, speed: 5.5, hp: 130, armor: 20, make: CM.makeAmmoTruck, pose: CM.poseAmmoTruck },
+      { id: 'tank',   type: 'supertank', label: 'SUPERTANK MBT',    x: -232, zOff:  0.0, speed: 5.2, hp: 380, armor: 110, make: CM.makeSupertank, pose: CM.poseSupertank }
+    ];
+
+    for (const [laneId,sp] of specs.entries()) {
+      await loading.part(laneId, specs.length, sp.label);
+      const mesh = sp.make(T, M);
+      const z = roadZ(sp.x)+sp.zOff+CM.wander(laneId,sp.x);
+      mesh.position.set(sp.x, roadSurfaceY(sp.x, z), z);
+      mesh.rotation.y = Math.PI * 0.5 - Math.atan(roadSlopeX(sp.x)+CM.steering(laneId,sp.x));
+      mesh.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+      scene.add(mesh);
+
+      const e = {
+        ...sp, laneId, mesh, z, curSpeed: sp.speed, maxHp: sp.hp,
+        alive: true, burning: false, burnTimer: 0,
+        travel:0, tracks:mesh.children.filter(o=>o.userData.advance),
+        wheelSpin: 0, turretYaw: 0, gunPitch: 0.15,
+        fireCd: 3.5 + Math.random() * 2.5,
+        searchlightOn: sp.type==='supertank'
+      };
+
+      // Open-top Scout Mini-Tractor rider straddling seat & gripping handlebars
+      if (sp.driver) {
+        spawnInfantry(sp.x, z, e, [0, 0.54, -0.14, 0], 'driving');
+      }
+
+      // Tank Desant riders seated cleanly on IFV outer deck edge so legs dangle outside side skirts
+      if (sp.riders) {
+        const seats = [
+          [-1.28, 1.636, -1.52, -1.81, 'seated'],
+          [-1.28, 1.635, -2.34, -1.83, 'seated'],
+          [ 1.28, 1.636, -1.38,  1.28, 'seated'],
+          [ 1.28, 1.634, -2.12,  1.80, 'seated'],
+          [-0.36, .93, -2.44,  0.04,          'turretCrouch'],
+          [ 0.36, .93, -2.44, -0.04,          'turretCrouch']
+        ];
+        for (let r = 0; r < sp.riders; r++) {
+          const s = seats[r];
+          spawnInfantry(sp.x, z, e, [s[0], s[1], s[2], s[3]], s[4]);
+        }
+      }
+      // 6 Dismounted Escort Infantry flanking the 8x8 Ammo Truck
+      if (sp.escortInf) {
+        const offsets = [
+          [-5.5, 5.4], [-0.5, 6.2], [5.8, 5.2],
+          [-6.0, -5.6], [0.8, -6.0], [6.4, -4.8]
+        ];
+        for (let r = 0; r < sp.escortInf; r++) {
+          const ox = sp.x + offsets[r][0], oz = z + offsets[r][1];
+          const guard = spawnInfantry(ox, oz, null, null, r % 2 === 0 ? 'aiming' : 'running');
+          guard.escort = offsets[r];
+        }
+      }
+      enemies.push(e);
+    }
+  }
+  await loading.begin('convoy');
+  await createConvoy();
+  for (const u of squad) CM.poseWarhorse(u.mesh,u);
+  for (const e of enemies) {
+    if (e.type==='ifv') {
+      e.turretYaw = e.id==='ifv1' ? 1.60 : .79;
+      e.gunPitch  = e.id==='ifv1' ? .186 : .173;
+      e.pose(e.mesh,e);
+    }
+    CM.ride(e,roadSurfaceY,0);
+  }
+
+  // Those who lie in wait along the rim: as far back as still sees the road.
+  const rim=[];
+  const posts=[-79,-71,-53,-45,-37,-15,-7,4,12,21];
+  const sees=(x,z)=>{
+    const a=new T.Vector3(x,terrainHeight(x,z)+.42,z);
+    return [-22,0,22].every(k=>!CM.firstContact(a,new T.Vector3(x+k,1.2,roadZ(x+k)+3),[],terrainHeight));
+  };
+  for(const [i,x] of posts.entries()){
+    let z=-12; while(z>-31 && !sees(x,z)) z-=.5;
+    const man=spawnInfantry(x,z-.5,null,null,'prone');
+    infantryUnits.pop();
+    man.idleId=40+i;
+    CM.whiten(T,man.mesh);
+    man.rim=true;
+    rim.push(man);
+  }
+
+  // =========================================================================
+  // 7. PROJECTILES, EXPLOSIONS, SMOKE, TRACERS VFX (ALL 3D!)
+  // =========================================================================
+  const particles = [];
+  scene.add(valley.bowls());
+  const traces=CM.traces(T,terrainMesh,valley.rockBed), limp=CM.limp(T,(x,z)=>valley.rockBed(x,z)-.075), gore=CM.gore(T,scene,valley.rockBed,traces);
+
+  const sparkGeo = new T.BoxGeometry(0.14, 0.14, 0.85);
+
+  await loading.begin('fire');
+  const fireNames={burst:'爆炸',jet:'舱口喷焰',wreck:'残骸大火'}, fireKinds=Object.keys(CM.fireData);
+  const fireCount=fireKinds.reduce((n,k)=>n+CM.fireData[k].times.length,0);
+  const fire=CM.combustion(T,scene,(name,done)=>{
+    const before=fireKinds.slice(0,fireKinds.indexOf(name)).reduce((n,k)=>n+CM.fireData[k].times.length,0);
+    return loading.part(before+done,fireCount,fireNames[name]);
+  });
+  await fire.ready;
+  const displacedSnow=CM.blastSnow(T,M,scene,terrainHeight,fire.field);
+  const shellfall=CM.shellfall(T,scene,valley.rockBed,fire.field,(x,z,size)=>traces.mark('boot',x,z,Math.random()*6,size*1.3,size*1.5,.7));
+  const debris=CM.debris(T,scene,valley.rockBed,fire.field,valley.scorch);
+  const guns=CM.gunfire(T,M,scene,terrainHeight,fire.field,debris.puff);
+  // Rounds and fuel that go off after the first blast.
+  const pending=[];
+  function cookOff(pos,count,over,scale,reach){
+    for(let i=0;i<count;i++) pending.push({at:state.time+.7+over*(i+Math.random())/count,scale:scale*(.6+.8*Math.random()),
+      pos:pos.clone().add(new T.Vector3((Math.random()-.5)*reach,.4+Math.random()*1.4,(Math.random()-.5)*reach))});
+  }
+  let flashLife=0, flashPower=0;
+  const streaks=new T.InstancedMesh(sparkGeo,new T.MeshBasicMaterial({
+    transparent:true,depthWrite:false,blending:T.AdditiveBlending
+  }),1024);
+  streaks.frustumCulled=false;
+  streaks.setColorAt(0,new T.Color());
+  streaks.count=0;
+  streaks.renderOrder=5;
+  scene.add(streaks);
+  const tracer=new T.Object3D(), tint=new T.Color(), tip=new T.Vector3();
+  function spark(pos,vel,size,life){
+    if(particles.length<streaks.instanceMatrix.count)
+      particles.push({pos:pos.clone(),vel,life,maxLife:life,size});
+  }
+
+  const fraktDebris = [];
+  const shards=[0,1,2].map(i=>CM.fractureShard(T,M,i));
+  function spawnFraktDebris(origin, eventKey) {
+    const data = CM.bakedEngines && CM.bakedEngines.frakt && CM.bakedEngines.frakt[eventKey];
+    if (!data) return;
+    for (const ch of data) {
+      const m=shards[fraktDebris.length%shards.length].clone();
+      m.scale.set(ch.size[0],ch.size[2],ch.size[1]);
+      m.position.copy(origin);
+      m.castShadow = true;
+      scene.add(m);
+      fraktDebris.push({ mesh: m, origin: origin.clone(), traj: ch.traj, spin: ch.spin, age: 0, maxAge: ch.traj.length * 0.08 });
+    }
+  }
+
+  function spawnExplosion(pos, scale, isSeismic, vented=false, bare=false) {
+    sfx.blast(pos,isSeismic?4.4:scale);
+    // Felt through the camera, by how near it stands.
+    state.airShock=Math.min(2.4,(state.airShock||0)+.5*scale/(1+mainCam.position.distanceTo(pos)/26));
+    debris.blast(pos,isSeismic?4.4:scale,bare);
+    const power=isSeismic?900:95*scale*scale;
+    if(power>flashPower){
+      flashLife=.68;
+      flashPower=power;
+      blastLight.position.copy(pos).y+=3.2;
+    }
+    fire.add(pos,isSeismic?7.8:1.77*scale,vented?'ventBurst':'burst');
+    const count=isSeismic?485:vented?340:Math.round(33*scale);
+    for(let i=0;i<count;i++){
+      const a=Math.random()*Math.PI*2;
+      const speed=(5+Math.random()*23)*Math.sqrt(scale);
+      const tilt=Math.random()*1.55;
+      const r=speed*Math.cos(tilt);
+      const v=new T.Vector3(r*Math.sin(a),speed*Math.sin(tilt),r*Math.cos(a));
+      spark(tip.copy(pos).addScaledVector(T.Object3D.DEFAULT_UP,.48),v,(isSeismic||vented?.055:.15)+Math.random()*.19,.42+Math.random()*2.21);
+    }
+
+    displacedSnow.release(pos,scale,vented);
+    shake(pos,scale,isSeismic?3.2:scale,bare);
+  }
+  // What a burst does to those who stand near it.
+  function shake(pos, scale, force, bare=false, shell=false) {
+    // Torn, thrown, or down by himself, by how near he was.
+    for(const man of [...infantryUnits,...rim]){
+      if(!man.alive || !man.f || man.gone) continue;
+      const d=man.mesh.getWorldPosition(tip).distanceTo(pos), near=9+9*scale;
+      if(d>near) continue;
+      if(!bare && d<2.3+1.5*force && ambushTime>=(man.due||0) && infantryUnits.concat(rim).filter(i=>i.alive && !!i.rim===!!man.rim).length>stillUp(man.rim)){ blown(man,pos,Math.min(2,.7+.4*force)*(shell?1.25:1),d<1.2+.75*force,shell && d<2.6); continue; }
+      if(man.f.script) continue;
+      man.f.flinch=1; man.f.fear=Math.max(man.f.fear,1.6*(1-d/near)+.4);
+      if(d<near*.6 && !man.f.launch){ man.f.rest='prone'; man.f.up=2.5+3*Math.random(); if(!man.mind) man.f.goal=null; }
+    }
+    // Crews near by lose sight and hold for a moment.
+    for(const e of enemies) if(e.alive && e.mesh.position.distanceTo(pos)<8+7*force) e.stun=Math.max(e.stun||0,.9+.5*force);
+  }
+
+  // Shells that miss the armour: where each comes down is settled while it is in
+  // the air, clear of hulls, rock and other holes, and near someone if it can be.
+  const shells=CM.ambush().shells.map(([at,on,dx,dz,scale,meant])=>({at,on,dx,dz,scale,meant}));
+  function aimShell(s){
+    const o=originOf(s.on), near=(x,z)=>enemies.every(e=>Math.hypot(e.mesh.position.x-x,e.mesh.position.z-z)>4.6+s.scale) && !squads.out(x,z,s.meant?.15:1.7) && [player,...squad].every(u=>Math.hypot(u.mesh.position.x-x,u.mesh.position.z-z)>6) &&
+      valley.pits.every(p=>Math.hypot(p.x-x,p.z-z)>p.far+(s.meant?1.2:3.2)*s.scale) && Math.abs(z-roadZ(x))>(s.meant?0:3.5);
+    const spot=(cx,cz,list)=>{ for(const r of list) for(let k=0;k<12;k++){ const a=k*2.4, x=cx+r*Math.cos(a), z=cz+r*Math.sin(a); if(near(x,z) && Math.hypot(x-mainCam.position.x,z-mainCam.position.z)>(s.meant?6:9)) return [x,z]; } };
+    let at=null;
+    if(s.meant){ s.man=played(s.on);
+      // Behind him as one sees it, so that what is left of him comes out of the snow this way.
+      const x=o.x-mainCam.position.x, z=o.z-mainCam.position.z, l=Math.hypot(x,z)||1;
+      at=spot(o.x+x/l*s.dx,o.z+z/l*s.dx,[0,.6,1.1,1.6,2.2]); }
+    else {
+      // One more of the column, if the fight can spare him.
+      const up=infantryUnits.filter(i=>i.alive), seen=/^s/.test(handle?.on||'')?played(handle.on):null, x=o.x+s.dx, z=o.z+s.dz;
+      const man=up.length>stillUp(false) && up.filter(i=>i.f && i!==seen && !i.dismount && !i.mountedOn && s.at>=(i.due||0)).map(i=>[Math.hypot(i.mesh.position.x-x,i.mesh.position.z-z),i]).filter(([d])=>d<15).sort((a,b)=>a[0]-b[0])[0];
+      if(man) at=spot(man[1].mesh.position.x,man[1].mesh.position.z,[1.3,1.9,2.4]);
+      at??=spot(x,z,[0,2,4,6.5,9]);
+    }
+    if(!at) return;
+    s.pos=new T.Vector3(at[0],terrainHeight(...at),at[1]); sfx.play('incoming',s.pos);
+    for(const i of [...infantryUnits,...rim]) if(i.alive && i.f && !i.f.script && i!==s.man && i.mesh.position.distanceTo(s.pos)<16 && !i.f.tube) i.f.fear=Math.max(i.f.fear,1.1);
+  }
+  function burstShell(s){
+    const {pos,scale}=s, man=s.man;
+    sfx.blast(pos,scale*1.15); sfx.play('rain',pos,{delay:1.1});
+    state.airShock=Math.min(2.4,(state.airShock||0)+.75*scale/(1+mainCam.position.distanceTo(pos)/26));
+    const power=70*scale*scale; if(power>flashPower){ flashLife=.42; flashPower=power; blastLight.position.copy(pos).y+=1.6; }
+    fire.add(pos,.62*scale,'burst'); debris.launch(pos,scale*.5,3);
+    displacedSnow.release(pos,scale*.85); valley.scorch(pos,3.3*scale+1.2);
+    const wet=infantryUnits.concat(rim).some(i=>i.alive && i.mesh.position.distanceTo(pos)<2.4)?1:0;
+    shellfall.burst(pos,scale,wet);
+    // He is where the shell is, whatever he did in the last second.
+    if(man?.alive && man.mesh.getWorldPosition(tip).distanceTo(pos)<4.5) blown(man,pos,Math.min(2,.7+.4*scale)*1.25,true,true);
+    shake(pos,scale*1.1,scale*1.1,false,true);
+    valley.crater(pos.x,pos.z,1.32*scale);
+    for(const e of enemies){ const d=Math.hypot(e.x-pos.x,e.z-pos.z); if(d<22){ const k=1.1*scale/(1+d*.2); if(e.alive) crews.settleBody(e,0); e.rock.rollV=(e.rock.rollV||0)+(e.z>pos.z?-1:1)*k; e.rock.pitchV=(e.rock.pitchV||0)+(e.x>pos.x?-1:1)*k*.7; } }
+  }
+
+  // =========================================================================
+  // 8. STATE & BALLISTICS
+  // =========================================================================
+  const state = {
+    paused: false, time: 0, ambushActive: false, thermal: false,
+    freeCam: { pos: new T.Vector3(-12, 34, -8), yaw: 0.72, pitch: -0.24, fov: 46 }
+  };
+
+  // Fires from the muzzle of a part, the way the barrel points.
+  const bore=new T.Vector3(), way=new T.Vector3();
+  function discharge(kind,part,at,side,spread=.006,more){
+    part.updateWorldMatrix(true,false);
+    bore.set(...at).applyMatrix4(part.matrixWorld);
+    way.set(0,0,1).transformDirection(part.matrixWorld);
+    const loose=()=>(Math.random()+Math.random()-1)*spread;
+    way.x+=loose(); way.y+=loose(); way.z+=loose();
+    guns.shoot(kind,bore,way.normalize(),side,more);
+    sfx.play(kind,bore);
+    // Felt from close by.
+    const near=mainCam.position.distanceTo(bore);
+    if(kind==='main') state.airShock=Math.min(2.4,(state.airShock||0)+1.9/(1+near/16));
+    else if(kind==='cannon') state.airShock=Math.min(1.1,(state.airShock||0)+.35/(1+near/7));
+  }
+
+  // What a round meets on its way: hulls whole or burnt, men, or the ground.
+  const hulls=[...enemies,...squad].map(of=>({of,mesh:of.mesh,type:of.type,alive:true,side:of.type?1:0}));
+  const against=[hulls.filter(h=>h.side===1),hulls.filter(h=>h.side===0)];
+  const chest=new T.Vector3(), path=new T.Vector3();
+  function meet(r,a,b){
+    const hit=CM.firstContact(a,b,against[r.side],terrainHeight);
+    let t=hit?.t??1, unit=null;
+    if(r.kind==='main') return hit && {t,unit:hit.unit};
+    path.set(b.x-a.x,b.y-a.y,b.z-a.z);
+    const long=path.lengthSq();
+    for(const man of r.side?rim:infantryUnits){
+      if(!man.alive || !man.f) continue;
+      const p=man.mesh.position, high=squads.high(man), low=high<.4, yaw=man.f.look;
+      if(Math.abs(p.x-a.x-path.x*.5)>Math.abs(path.x)*.5+3 || Math.abs(p.z-a.z-path.z*.5)>Math.abs(path.z)*.5+3) continue;
+      for(const [part,up,ahead,r_] of low?[['chest',.16,0,.21],['head',.24,.42,.14],['thighL',.12,-.62,.17]]:[['chest',high,0,.23],['head',high+.40,.05,.13],['pelvis',high-.36,0,.20],[Math.random()<.5?'thighL':'thighR',high*.42,.05,.17]]){
+        chest.set(p.x+Math.sin(yaw)*ahead-a.x,p.y+up-a.y,p.z+Math.cos(yaw)*ahead-a.z);
+        const u=Math.max(0,Math.min(1,chest.dot(path)/long)), off=chest.addScaledVector(path,-u).length();
+        if(u>=t || u<=0) continue;
+        if(part==='chest' && off<2.2) man.f.fear+=.30*(1-off/2.2);
+        if(off<r_ && r.age>.02 && !r.hops && ambushTime>=(man.due||0)){t=u;unit=man;r.part=part;}
+      }
+    }
+    for(const c of crags){
+      const cx=c.x-a.x, cz=c.z-a.z, l2=path.x*path.x+path.z*path.z, u=(cx*path.x+cz*path.z)/(l2||1); if(u<0 || u>1) continue;
+      const off=Math.hypot(cx-path.x*u,cz-path.z*u), y=a.y+path.y*u-c.y; if(off<c.r*.8 && y<c.h*(1-(off/c.r)**2*.6)){ const at=Math.max(0,u-Math.sqrt(Math.max(0,c.r*c.r*.64-off*off))/Math.sqrt(l2)); if(at<t){ t=at; unit={stone:true}; } }
+    }
+    // Close by the camera: the crack, and somebody holding it who flinches.
+    if(!r.told){
+      chest.set(mainCam.position.x-a.x,mainCam.position.y-a.y,mainCam.position.z-a.z);
+      const u=Math.max(0,Math.min(1,chest.dot(path)/long)), off=chest.addScaledVector(path,-u).length();
+      if(off<7 && r.age>.03 && u<t){
+        r.told=true;
+        tip.set(a.x,a.y,a.z).addScaledVector(path,u);
+        sfx.play(r.hops?'whizz':'crack',tip);
+        if(off<2.5) state.airShock=Math.min(1,(state.airShock||0)+.16);
+      }
+    }
+    return unit ? {t,unit} : hit && {t,unit:hit.unit};
+  }
+  const bite={rifle:0,machine:0,heavy:1,cannon:7,rocket:60,main:999};
+  function struck(r,at,hit,bounced){
+    const unit=hit.unit, near=at.distanceTo(mainCam.position);
+    if(unit && unit.f){
+      const part=r.part||'chest', heavy=r.kind==='cannon'||r.kind==='heavy';
+      unit.wounds=(unit.wounds||0)+(heavy?3:1); unit.by=r.kind;
+      way.set(r.vx,r.vy,r.vz).normalize();
+      const side=unit.rim?rim:infantryUnits, up=side.filter(i=>i.alive).length;
+      sfx.play('hit',at,{gain:heavy?1.5:part==='head'?1.2:1});
+      gore.hit(at,way,heavy?2.2:part==='head'?1.6:1);
+      gore.stain(unit,part,part==='head'?.09:heavy?.20:.12,part==='chest'?[(Math.random()-.5)*.2,.08-.2*Math.random(),.13]:[0,-.05,.05]);
+      const spare=up>stillUp(unit.rim), luck=Math.random();
+      if(unit.marked || spare && (heavy || part==='head' || unit.wounds>1 || luck<.42)) fell(unit,way.clone().multiplyScalar(heavy?4.5:1.5),{part,quick:part==='head'||heavy});
+      else {
+        unit.f.fear=2; unit.f.flinch=1;
+        if(!unit.rim && !unit.f.launch && ambushTime>(unit.due||0) && spare && !unit.f.script){ hurt(unit); gore.run(unit.mesh.userData.rig.bones[part],[0,-.05,.08],[0,0,1],5,.35); }
+        // Grazed: down, and quiet for a while.
+        else if(unit.mind){ unit.mind.phase=unit.mind.phase==='go'?'go':'hide'; unit.mind.clock=4; }
+      }
+      return;
+    }
+    if(unit?.stone){
+      for(let k=0;k<5;k++) debris.puff(at.x,at.y,at.z,(Math.random()-.5)*3-r.vx*.004,.6+Math.random()*2.4,(Math.random()-.5)*3-r.vz*.004,.05,.30,.35+.4*Math.random(),0,.38);
+      for(let k=0;k<2;k++) spark(at,tip.set(Math.random()*8-4-r.vx*.006,1+Math.random()*5,Math.random()*8-4-r.vz*.006).clone(),.03,.12+.2*Math.random());
+      if(near<130) sfx.play('stone',at); if(r.kind==='main'||r.kind==='rocket') spawnExplosion(at,1.0,false); return;
+    }
+    if(r.kind==='main' || r.kind==='rocket'){
+      spawnExplosion(at,r.kind==='main'?1.35:1.0,false);
+    } else if(r.kind==='cannon'){
+      guns.flash(at,tip.set(0,1,0),1.5);
+      for(let k=0;k<7;k++) debris.puff(at.x,at.y+.2,at.z,(Math.random()-.5)*7,1+Math.random()*4,(Math.random()-.5)*7,.22,1.1,.8+Math.random()*.7,k<2?.5:0,.42);
+      if(near<150) sfx.play('pop',at,{gain:.42,pitch:1.35});
+    }
+    if(unit){
+      if(unit.of.type) damageEnemy(unit.of,bite[r.kind]);
+      const n=r.kind==='rifle'?4:r.kind==='cannon'?16:7;
+      for(let k=0;k<n;k++) spark(at,tip.set(Math.random()*12-6-r.vx*.008,2+Math.random()*7,Math.random()*12-6-r.vz*.008).clone(),.05+.05*Math.random(),.18+.4*Math.random());
+      if(near<130) sfx.play('metal',at,{gain:r.kind==='cannon'?1.7:r.kind==='rifle'?.7:1,pitch:r.kind==='cannon'?.62:r.kind==='heavy'?.8:1});
+    } else if(near<34) sfx.play('snow',at,{gain:r.kind==='rifle'?1:1.7});
+    if(bounced && near<90 && Math.random()<.22) sfx.play('whine',at,{delay:.01});
+  }
+  // How many of a side the fight still needs.
+  const stillUp=ridge=>ridge?7:ambushTime<24?13:ambushTime<40?11:ambushTime<62?8:ambushTime<ambush.lull?6:3;
+  const obstacles=[], crowd=[...infantryUnits,...rim];
+  const crags=envGroup.children.filter(o=>o.name==='basalt_crag_formation').map(o=>{
+    const box=new T.Box3(); o.updateWorldMatrix(true,true);
+    for(const c of o.children) if(/^crag_(main|sub)/.test(c.name)) box.expandByObject(c);
+    const size=box.getSize(new T.Vector3()), mid=box.getCenter(new T.Vector3());
+    return {x:mid.x,z:mid.z,y:box.min.y,h:size.y,r:Math.max(size.x,size.z)*.42,o};
+  });
+  // What cannot be walked through, as outlines seen from above: each rock where a
+  // man would meet it, each hull with its corners.
+  const outline=points=>{
+    const p=points.sort((a,b)=>a[0]-b[0]||a[1]-b[1]), half=list=>{ const h=[]; for(const q of list){ while(h.length>1 && (h.at(-1)[0]-h.at(-2)[0])*(q[1]-h.at(-2)[1])-(h.at(-1)[1]-h.at(-2)[1])*(q[0]-h.at(-2)[0])<=0) h.pop(); h.push(q); } h.pop(); return h; };
+    return p.length<3?null:[...half(p),...half([...p].reverse())];
+  };
+  const wall=at=>{ const n=at.length, x=at.reduce((s,p)=>s+p[0],0)/n, z=at.reduce((s,p)=>s+p[1],0)/n; return {at,x,z,r:Math.max(...at.map(p=>Math.hypot(p[0]-x,p[1]-z)))}; };
+  const rocks=crags.flatMap(({o})=>o.children.filter(c=>c.isMesh && !/drift|snow/.test(c.name)).flatMap(c=>{
+    const list=[], p=c.geometry.attributes.position, q=new T.Vector3();
+    for(let i=0;i<p.count;i++){ q.fromBufferAttribute(p,i).applyMatrix4(c.matrixWorld); const up=q.y-valley.rockBed(q.x,q.z); if(up>.10 && up<1.5) list.push([q.x,q.z]); }
+    const at=outline(list); return at && at.length>2 ? [wall(at)] : [];
+  }));
+  const walls=[];
+  function hindrances(){
+    walls.length=0; walls.push(...rocks);
+    for(const e of enemies){
+      const y=e.mesh.rotation.y, s=Math.sin(y), c=Math.cos(y), w=e.type==='scout'?.80:1.72, l=e.type==='scout'?1.6:4.25;
+      walls.push(wall([[-w,-l],[w,-l],[w,l],[-w,l]].map(([a,b])=>[e.mesh.position.x+c*a+s*b,e.mesh.position.z+c*b-s*a])));
+    }
+    obstacles.length=0;
+    for(const c of crags) obstacles.push(c);
+    for(const e of [...enemies,...squad]){
+      const hot=e.type && !e.alive?1.1:0, y=e.mesh.rotation.y, d=e.type==='scout'?.6:e.type?2.4:.9, r=e.type==='scout'?1.2:e.type?2.0:1.9;
+      for(const k of [-1,1]) obstacles.push({x:e.mesh.position.x+k*d*Math.sin(y),z:e.mesh.position.z+k*d*Math.cos(y),r:r+hot});
+    }
+  }
+  const squads=CM.skirmish(T,{ground:valley.rockBed,guns,seen:mainCam.position,traces,blocks:()=>obstacles,walls:()=>walls,men:()=>crowd,
+    say:(name,pos)=>sfx.play(name,pos),
+    pick:man=>tactics.pick(man)
+  });
+  const dismounts=CM.dismount(T,{ground:valley.rockBed,squads,landed:man=>{
+    sfx.play('fall',man.mesh.position,{gain:.6});
+    for(let i=0;i<12;i++){ const a=i*.5236, x=man.x+.3*Math.cos(a), z=man.z+.3*Math.sin(a); guns.kick(tip.set(x,valley.rockBed(x,z),z).clone(),.34); }
+  }});
+  const tactics=CM.tactics(T,{solid:(x,z)=>squads.out(x,z,.5),height:valley.rockBed,roadZ,rim,infantry:infantryUnits,enemies,squad,crags,firstContact:CM.firstContact,sees});
+  const dust=(p,size)=>{ for(let i=0;i<26;i++){ const a=i*.242*Math.PI*2, r=1.2+2.2*Math.random(); guns.kick(tip.set(p.x+Math.cos(a)*r,terrainHeight(p.x+Math.cos(a)*r,p.z+Math.sin(a)*r),p.z+Math.sin(a)*r).clone(),size*(.3+.3*Math.random())); } };
+  const crews=CM.crews(T,{height:terrainHeight,squad,enemies,rim,infantry:infantryUnits,firstContact:CM.firstContact,discharge,dust,time:()=>ambushTime});
+  for(const [i,man] of rim.entries())
+    squads.enlist(man,0,{gun:i%4===1?'machine':'rifle',rest:i%5===3?'kneeling':'prone',stance:'prone',idle:Math.PI+(i%3-1)*.3,drop:12,look:Math.PI+(i%3-1)*.3});
+
+  function triggerAmbush() {
+    state.ambushActive = true;
+
+    for(const inf of infantryUnits){
+      if(!inf.alive) continue;
+      const lane=x=>roadZ(x);
+      if(inf.mountedOn){
+        const e=inf.mountedOn, at=e.mesh.localToWorld(new T.Vector3((inf.seatOffset[0]<0?-1:1)*2.3,0,inf.seatOffset[2]));
+        dismounts.begin(inf,e,.2+.35*(inf.idleId%4),scene);
+        inf.x=at.x; inf.z=at.z;
+      }
+      // Off the road to either side, clear of the hulls that still roll.
+      const k=inf.idleId, side=inf.z>lane(inf.x)?1:-1;
+      squads.enlist(inf,1,{gun:k%5===2?'machine':'rifle'});
+      tactics.begin(inf,k%4===3||k%4===2?'flank':'base');
+      inf.due=ambush.spared[inf.idleId]??0;
+    }
+    for(const [i,man] of rim.entries()) man.due=ambush.needed.includes(i)?1e9:ambush.fates.find(f=>f[0]==='r'+i)?.[1]??0;
+    for(const [who,at] of ambush.rockets){
+      const inf=infantryUnits[who];
+      if(inf.alive && inf.f){ inf.f.launch=at; inf.f.keep='kneeling'; }
+    }
+  }
+  // Down, by a round or by a blast: `push` is what it does to him, m/s. Unless it
+  // was quick his legs still do something before they give.
+  function fell(inf, push, {part='chest',lift=0,spin=(Math.random()-.5)*2,quick=false,cuts=[],tear=1}={}) {
+    if(!inf.alive) return;
+    inf.alive=false; inf.marked=false;
+    if(inf.f?.tube) squads.shed(inf,.6);
+    const going=new T.Vector3(), f=inf.f, bones=inf.mesh.userData.rig.bones;
+    if(inf.mountedOn){ const e=inf.mountedOn; going.set(e.curSpeed||0,0,0); scene.attach(inf.mesh); inf.mountedOn=null; }
+    else if(f?.v) going.set(Math.sin(f.look)*f.v,0,Math.cos(f.look)*f.v);
+    inf.dismount=null;
+    if(!cuts.length) gore.run(bones[part]||bones.chest,part==='head'?[0,.08,.08]:[0,.02,.13],[(Math.random()-.5)*.6,.25,1],part==='head'?1.6:3.4,part==='chest'||part==='head'?1:.7);
+    const upright=f && (f.stance==='stand'||f.stance==='kneeling'||f.stance==='go'&&f.v<2);
+    if(upright && !quick && !lift){
+      const l=Math.hypot(push.x,push.z)||1, knees=f.stance==='kneeling' || Math.random()<.5;
+      f.script=null; f.goal=null; f.load=0; f.roll=null; f.duck=0; f.dying={age:0,long:knees?.55+.75*Math.random():.6+.6*Math.random(),kind:knees?'knees':'stagger',x:push.x/l,z:push.z/l,speed:knees?.25:.9+.6*Math.random(),spin:(Math.random()-.5)*1.6,
+        at:part==='head'?[-.06,.2,.12]:part.startsWith('thigh')?[-.02,-.42,.16]:[-.05+.1*Math.random(),-.12-.12*Math.random(),.16],push:push.clone().multiplyScalar(.45),part};
+    } else limp.drop(inf,{push,part,lift,spin,going,cuts,tear,hold:lift?.001:part==='head'?.05:undefined});
+    if(inf.mesh.position.distanceTo(mainCam.position)<45) sfx.play('fall',inf.mesh.position,{delay:upright&&!quick?1.0:.45});
+  }
+  // Ways a body comes apart; the hide for each is cut while loading.
+  const TORN=[['shinL','forearmR'],['thighR','forearmL'],['upperArmL','shinR','shinL'],['upperArmR','thighL','shinR'],
+    ['lumbar','thighR','upperArmL'],['lumbar','shinL','forearmR','thighR'],['thighL','thighR','upperArmR'],['lumbar','upperArmR','upperArmL','thighL']];
+  function blown(inf, from, scale, torn=false, whole=false) {
+    if(!inf.alive) return;
+    inf.by='blast';
+    const at=inf.mesh.getWorldPosition(new T.Vector3()), away=at.clone().sub(from).setY(0), far=Math.max(1,away.length());
+    away.divideScalar(far).multiplyScalar(scale*(1.5+4.8/(1+far*.2)));
+    const cuts=whole?TORN[4+Math.floor(Math.random()*4)]:torn?TORN[Math.floor(Math.random()*TORN.length)]:Math.random()<.4?TORN[Math.floor(Math.random()*2)]:[];
+    at.y+=.8; gore.burst(at,away,cuts.length?(whole?2.3:torn?1.7:.9):.4); if(cuts.length) shellfall.redden(at,away,whole?1.7:torn?1.1:.5);
+    for(const b of ['chest','pelvis','thighL','upperArmR']) gore.stain(inf,b,.13+.14*Math.random(),[(Math.random()-.5)*.2,(Math.random()-.5)*.2,.08]);
+    const bones=inf.mesh.userData.rig.bones, parents=cuts.map(c=>bones[c].parent);
+    fell(inf,away,{lift:scale*(1.6+3.2/(1+far*.12)),spin:(Math.random()-.5)*9,quick:true,cuts,tear:whole?1.7:torn?1.35:1});
+    if(cuts.length){
+      const ends=cuts.map(c=>bones[c].position.toArray());
+      CM.sever(T,inf.mesh,cuts);
+      cuts.forEach((c,i)=>{ const big=c==='lumbar'?.135:/thigh/.test(c)?.085:/upper|shin/.test(c)?.062:.045; gore.stump(parents[i],big,inf.limp.sockets?.[c]||ends[i]); gore.stump(bones[c],big); gore.run(parents[i],ends[i],[0,-1,.2],4,1.3); gore.run(bones[c],[0,0,0],[0,1,0],1.6,.8); });
+    }
+    sfx.play('hit',at,{gain:1.6,pitch:.7});
+  }
+  function sinking(man,dt){
+    const d=man.f?.dying;
+    if(d){ if(squads.dying(man,dt,ambushTime)){ man.f.dying=null; limp.drop(man,{push:d.push,part:d.part,going:new T.Vector3(d.x,0,d.z).multiplyScalar(d.speed*.4)}); } return true; }
+    if(man.limp){ falling(man,dt); return true; }
+    return false;
+  }
+  function falling(inf, dt) {
+    const {p}=inf.limp, was=inf.lain??={};
+    // Each part presses into the snow where it comes down, and ploughs where it slides.
+    for(const [i,wide,long] of [[0,.19,.24],[1,.22,.28],[2,.10,.12],[11,.08,.10],[12,.08,.10],[13,.07,.13],[14,.07,.13]]){
+      const q=p[i]; if(q.y-valley.rockBed(q.x,q.z)>.13) continue;
+      const w=was[i]; if(w && Math.hypot(q.x-w[0],q.z-w[1])<.10) continue;
+      traces.mark('body',q.x,q.z,Math.atan2(p[1].x-p[0].x,p[1].z-p[0].z),wide,long,.95); if(w) traces.drag(w[0],w[1],q.x,q.z,wide*.8,1.3); was[i]=[q.x,q.z];
+    }
+    if(!limp.update(inf,dt)) return;
+    if(!inf.pooled){ inf.pooled=true; gore.pool(p[1].x,p[1].z,1.0+.5*Math.random()); for(const c of inf.limp.cuts) gore.pool(p[c.top].x,p[c.top].z,.7); }
+    inf.x=p[0].x; inf.z=p[0].z;
+  }
+  function hurt(inf){ inf.f.hurt=true; inf.f.script=parts.crawls(inf); inf.f.foe=null; }
+  let prisoner=null;
+  const parts=CM.aftermath(T,{orders:squads.orders,roadZ,ground:valley.rockBed,
+    dead:()=>infantryUnits.filter(i=>!i.alive && i.limp?.done && Math.abs(i.mesh.position.z-roadZ(i.mesh.position.x))<24),
+    wrecks:()=>enemies.filter(e=>!e.alive), fellows:()=>rim.filter(i=>!i.alive), prisoner:()=>prisoner});
+  // The column's last men: one gives up, two get away.
+  const clear=i=>Math.min(14,...enemies.filter(e=>!e.alive).map(e=>e.mesh.position.distanceTo(i.mesh.position)));
+  function giveIn(){
+    const left=infantryUnits.filter(i=>i.alive && i.f && !i.f.hurt).sort((a,b)=>Math.abs(a.x+25)-Math.abs(b.x+25)+3*(clear(b)-clear(a)));
+    for(const i of infantryUnits) if(i.f) { i.f.launch=0; i.f.up=0; }
+    prisoner=left[0]||null;
+    if(prisoner){ prisoner.due=1e9; prisoner.f.script=parts.yields(prisoner); }
+    left.slice(1).forEach((i,k)=>{ i.due=1e9; i.f.script=parts.runs(i,.3+1.1*k); });
+  }
+  function sweep(late){
+    const up=rim.filter(i=>i.alive), n=up.length;
+    up.forEach((man,i)=>{
+      const id=rim.indexOf(man), first=id===4||id===5;
+      if(first!==late) return;
+      man.f.up=0; man.due=1e9;
+      man.f.script=id===4?parts.leader(man):id===9?parts.medic(man):id===0?parts.escort(man,i,n):id===3?parts.wrecker(man,i,n,'cmdapc'):parts.searcher(man,i,n,{shots:id===5?2:0});
+    });
+  }
+  // Burnt paint, made once for each kind so that nothing is compiled in the fire.
+  const burnt=new Map();
+  function charred(mat){
+    if(!burnt.has(mat)){ const m=mat.clone(); m.color.multiplyScalar(.28); m.emissive?.setScalar(0); burnt.set(mat,m); burnt.set(m,m); }
+    return burnt.get(mat);
+  }
+  function blowTurret(e, speed) {
+    e.tossed=true;
+    debris.toss(e.mesh.userData.rig.turret,speed,at=>{
+      displacedSnow.release(at,1.1);
+      fire.add(at.clone(),.7,'turret');
+      sfx.play('metal',at,{gain:2.4,pitch:.42});
+    });
+  }
+  function damageEnemy(e, dmg) {
+    if (!e.alive) return;
+    e.hp -= dmg;
+    // Kept for the round that is meant for it.
+    if (ambushTime < (e.due || 0)) e.hp = Math.max(1, e.hp);
+
+    if (e.hp <= 0) {
+      e.hp = 0;
+      e.alive = false;
+      e.burning = true;
+      e.curSpeed = 0;
+      e.searchlightOn = false;
+      const vent=e.mesh.position.clone();
+      vent.y+=e.type==='scout'?.78:1.53;
+      fire.add(vent,e.type==='scout'?1:e.type==='ammotruck'?3:2.1,e.type);
+      // Darken wreck
+      e.mesh.traverse(o => {
+        if (o.isMesh && o.material && o.material.color) {
+          const wreck=charred(thermalSaved.get(o) || o.material);
+          if(thermalSaved.has(o)){
+            thermalSaved.set(o,wreck);
+            o.material=thermalWarmMat;
+          } else o.material=wreck;
+        }
+      });
+
+      if (e.type === 'cmdapc') {
+        spawnExplosion(e.mesh.position, 1.72, false, true);
+        spawnFraktDebris(e.mesh.position, 'cmdCookOff');
+        cookOff(e.mesh.position,3,4,.6,2.5);
+      } else if (e.type === 'ammotruck') {
+        spawnExplosion(e.mesh.position, 3.2, true);
+        spawnFraktDebris(e.mesh.position, 'ammoSeismic');
+        cookOff(e.mesh.position,11,8,.95,13);
+        // Massive splash damage to nearby enemies & infantry!
+        for (const other of enemies) {
+          if (other.alive && other !== e) {
+            const d = other.mesh.position.distanceTo(e.mesh.position);
+            if (d < 52) damageEnemy(other, Math.round(240 * (1 - d / 52)));
+          }
+        }
+        for (const inf of infantryUnits) {
+          if (inf.alive && inf.mesh.getWorldPosition(tip).distanceTo(e.mesh.position) < 23) blown(inf, e.mesh.position, 1.2);
+        }
+      } else if (e.type === 'supertank') {
+        spawnExplosion(e.mesh.position, 2.6, false);
+        spawnFraktDebris(e.mesh.position, 'cmdCookOff');
+        cookOff(e.mesh.position,4,5,.7,2.5);
+        blowTurret(e,15.5);
+      } else {
+        spawnExplosion(e.mesh.position, e.type==='scout'?1.4:2, false);
+        if(e.type==='ifv'){ cookOff(e.mesh.position,2,3,.6,2); if(e.id==='ifv3') blowTurret(e,11); }
+      }
+    }
+  }
+
+  function detonateBuriedMines() {
+    for (const mine of buriedMines) {
+      if (!mine.armed) continue;
+      let near = false;
+      for (const e of enemies) {
+        if (e.alive && Math.hypot(e.x - mine.x, e.z - mine.z) < 34) { near = true; break; }
+      }
+      if (near) {
+        if(!state.ambushActive) triggerAmbush();
+        mine.armed = false;
+        mine.mound.visible = false;
+        const pos = new T.Vector3(mine.x, terrainHeight(mine.x, mine.z), mine.z);
+        spawnExplosion(pos, 2.1, false);
+        for (const e of enemies) {
+          if (e.alive) {
+            const d = Math.hypot(e.x - mine.x, e.z - mine.z);
+            // Under the belly it is the end of it; farther off the hull only rocks.
+            if (d < 9) damageEnemy(e, 9999);
+            if (d < 26) { crews.settleBody(e,0); const k=1.6/(1+d*.16); e.rock.rollV=(e.rock.rollV||0)+(e.z>mine.z?-1:1)*k; e.rock.pitchV=(e.rock.pitchV||0)+(e.x>mine.x?-1:1)*k; e.stun=Math.max(e.stun||0,2.4-d*.06); }
+          }
+        }
+        for (const inf of infantryUnits) {
+          if (inf.alive && Math.hypot(inf.x - mine.x, inf.z - mine.z) < 11) blown(inf, pos, 1);
+        }
+      }
+    }
+  }
+
+  // =========================================================================
+  // 9. THE FILM & THE AMBUSH AFTER IT
+  // =========================================================================
+  const film = CM.reel(enemies);
+  const airHUD= document.getElementById('airHUD');
+  const optics= airHUD.getContext('2d');
+  const ambush= CM.ambush(), fade=document.getElementById('fade');
+  let ambushTime=0, attrition=0;
+  const byId=id=>enemies.find(e=>e.id===id);
+  const rounds=ambush.rounds.map(([at,id])=>({at,foe:byId(id)})), answers=ambush.answers.map(([at,id])=>({at,by:byId(id),point:new T.Vector3()}));
+  const fighting=()=>state.ambushActive && ambushTime<ambush.lull;
+  function airOverlay(){
+    airHUD.hidden=!state.thermal;
+    if(state.thermal) CM.telemetry(optics,mainCam,tracking==='ambush'?film.duration+ambushTime:filmTime,terrainHeight);
+  }
+  // Takes the column back to where the film came over the ridge, now in earnest.
+  function beginAmbush(){
+    runReel(film.duration,16.95);
+    delete state.previewTime;
+    tracking='ambush';
+    ambushTime=0;
+    for(const [t,id] of ambush.rounds) enemies.find(e=>e.id===id).due=t;
+  }
+  function playAmbush(dt){
+    const was=ambushTime;
+    ambushTime+=dt;
+    const due=t=>was<t && ambushTime>=t;
+    if(due(ambush.mines)){ detonateBuriedMines(); sfx.cue('mines'); }
+    for(const [who,t] of ambush.fates) if(due(t-1)){ const man=played(who); if(!man.mountedOn) tactics.order(man,ambushTime); }
+    // Now and then one more of the column, up to what the fight can spare.
+    if(ambushTime>12 && fighting() && (attrition-=dt)<0){
+      attrition=3.6+3.4*Math.random();
+      const up=infantryUnits.filter(i=>i.alive), list=up.filter(i=>i.f && !i.dismount && !i.f.launch && ambushTime>(i.due||0) && handle?.on!=='s'+infantryUnits.indexOf(i));
+      if(up.length>stillUp(false) && list.length) tactics.order(list[Math.floor(Math.random()*list.length)],ambushTime);
+    }
+    for(const s of shells){ if(due(s.at-1.7)) aimShell(s); if(s.pos && due(s.at)) burstShell(s); }
+    if(due(ambush.lull)) for(const man of [...infantryUnits,...rim]) if(man.f){ man.mind=null; Object.assign(man.f,{quiet:false,order:null,sure:false,side_:false,duckTo:0}); man.f.goal=null; }
+    if(due(ambush.lull+.6)) giveIn();
+    if(due(ambush.sweep)) sweep(false);
+    if(due(ambush.rise)) sweep(true);
+    // The heavy guns speak when they are due and really laid.
+    for(const r of rounds){
+      if(!r.fired && ambushTime>=r.at && r.foe.alive && (player.miss<.010 || ambushTime>r.at+1.5)){ r.fired=ambushTime; crews.mainShot(player); }
+      if(r.fired && !r.done && ambushTime>r.fired+.4){ r.done=true; damageEnemy(r.foe,999); sfx.cue(r.foe.id); }
+    }
+    for(const r of answers) if(!r.done && ambushTime>=r.at && r.by.alive && (r.by.miss<.012 || ambushTime>r.at+1.5)){ r.done=true; crews.tankShot(r.by); }
+    // Drivers: the lead car stops to fight, those without a gun back away from the fire.
+    const lead=byId('ifv1');
+    if(lead.x>30) lead.speed=0;
+    if(due(ambush.mines+1.1)) for(const id of ['cmdapc','ammo']) byId(id).wish=-2.4;
+    if(due(ambush.mines+5)) for(const id of ['cmdapc','ammo']) byId(id).wish=0;
+  }
+  let tracking = 'convoy', filmTime = 0;
+  function runReel(t, clock) {
+    filmTime = Math.min(film.duration,Math.max(0,t));
+    clock ??= film.clock(filmTime);
+    film.sample(clock);
+    state.previewTime = filmTime;
+    valley.driftTime.value = filmTime;
+    for(const e of enemies) {
+      e.z = roadZ(e.x)+e.zOff+CM.wander(e.laneId,e.x);
+      e.mesh.position.set(e.x,roadSurfaceY(e.x,e.z),e.z);
+      e.mesh.rotation.y = Math.PI*.5-Math.atan(roadSlopeX(e.x)+CM.steering(e.laneId,e.x));
+      e.wheelSpin = e.travel/(e.type==='ifv' ? .62 : .68);
+      if(e.type==='ifv' || e.type==='supertank' || e.type==='scout') {
+        const w=CM.sector(e.laneId,filmTime);
+        e.turretYaw=w.yaw; e.gunPitch=w.pitch;
+        if(e.type==='supertank') e.searchlightPitch = .062+.114*Math.sin(filmTime*.63);
+      }
+      if(e.type==='cmdapc') e.radarYaw = filmTime*1.4;
+      e.pose(e.mesh,e);
+      CM.ride(e,roadSurfaceY,state.previewTime);
+    }
+    squad.forEach((u,i)=>{
+      const t = filmTime+i*2.61;
+      CM.poseWarhorse(u.mesh,{...u,scanTime:t,idleTime:filmTime,idleId:i+31,ground:u.ground,
+        climb:Math.max(0,(clock-12.6-i*.09)/.82),
+        brace:ease((clock-14.35-i*.14)/1.68),
+        turretYaw:u.turretYaw+.39*Math.sin(.67*t),gunPitch:u.gunPitch+.092*Math.sin(.84*t),
+        mastHeight:1.59+.51*Math.sin(.76*t)});
+    });
+    rideConvoy(filmTime);
+    followEscorts(filmTime);
+    for(const man of rim) squads.update(man,0,filmTime,false);
+  }
+  // The snow shows every step taken so far, also after a jump in the film.
+  let walked=null;
+  function leaveSteps(ammo){
+    const d=ammo.travel, back=walked==null || d<walked-1e-6;
+    if(back){
+      traces.clear();
+      // The machines walked up as well: four pads each, and what they ploughed.
+      for(const u of squad){
+        u.stamps=null; u.mesh.updateMatrixWorld(true);
+        for(const [tag,leg] of Object.entries(u.mesh.userData.rig.limbs)){
+          // The hind feet go where the fore feet were.
+          leg.foot.getWorldPosition(tip); const at=n=>tip.x+.09*Math.sin(n*2.3+u.x);
+          for(let n=tag[0]==='f'?1:15;n>0;n--){ const z=tip.z+1.72*n; traces.drag(at(n),z,at(n-1),z-1.72,.17,.62); traces.mark('pad',at(n),z,Math.PI+.05*Math.sin(n*1.7),.33,.43,1); }
+        }
+      }
+      // The men on the ridge came up from behind and lay down.
+      for(const man of rim){
+        const rng=(n=>()=>{n=Math.sin(n*91.7+3.1)*4375.85;return n-=Math.floor(n);})(man.idleId+.37), bend=(rng()-.5)*9;
+        const line=u=>[man.x+bend*Math.sin(u*2.4)*u+.35*Math.sin(u*31+man.idleId),man.z+.9+26*u];
+        for(let k=0;k<37;k++){
+          const u=k/37, [x,z]=line(u), [ax,az]=line(u+.01), yaw=Math.atan2(x-ax,z-az), side=k%2?1:-1;
+          const [bx,bz]=line(u+2/37); traces.drag(bx+side*.12*Math.cos(yaw),bz-side*.12*Math.sin(yaw),x+side*.12*Math.cos(yaw),z-side*.12*Math.sin(yaw),.046,.8);
+          traces.boot(x+side*.12*Math.cos(yaw)+.05*(rng()-.5),z-side*.12*Math.sin(yaw)+.08*(rng()-.5),yaw+.12*side+.15*(rng()-.5));
+        }
+        traces.mark('body',man.x,man.z,Math.PI,.27,.95,.8);
+      }
+    }
+    if(!back && d-walked<.05) return;
+    for(const inf of infantryUnits) if(inf.escort && !inf.mountedOn)
+      for(const [x,z,yaw] of CM.escortSteps(inf,ammo,roadZ,back?d-70:Math.max(walked,d-70),d)){
+        const long=2.53+.095*Math.sin(inf.idleId); traces.drag(x-long*Math.sin(yaw),z-long*Math.cos(yaw),x,z,.046,.72);
+        traces.boot(x,z,yaw);
+      }
+    walked=d;
+  }
+  function followEscorts(t){
+    const ammo = enemies.find(e=>e.id==='ammo');
+    for(const inf of infantryUnits){
+      if(inf.escort && inf.alive && !inf.mountedOn)
+        CM.escortPose(inf,ammo,roadZ,roadSlopeX,(x,z)=>valley.rockBed(x,z)-CM.sink,t);
+    }
+    leaveSteps(ammo);
+  }
+  function ease(t) {
+    const a = Math.min(1,Math.max(0,t));
+    return a*a*(3-2*a);
+  }
+  let idleClock = Math.random()*120;
+  function poseWatch(t){
+    for(const inf of infantryUnits){
+      if(inf.alive && !inf.mountedOn)
+        CM.poseInfantry(inf.mesh,{mode:'aiming',idleTime:t,idleId:inf.idleId});
+    }
+    squad.forEach((unit,i)=>{
+      if(unit.alive) CM.poseWarhorse(unit.mesh,{...unit,idleId:i+31,idleTime:t,watch:true});
+    });
+    renderer.shadowMap.needsUpdate = true;
+  }
+  function rideConvoy(t,parked=false) {
+    for(const rider of infantryUnits){
+      if(!rider.mountedOn || !rider.alive) continue;
+      const [x,,z] = rider.seatOffset;
+      const rear   = rider.longCoat;
+      const seated = rider.initialPose==='seated';
+      const load   = rider.mountedOn.seatImpulse;
+      const sway   = parked || !load ? 0 : Math.tanh(46*(load.lift-z*load.pitch+x*load.roll));
+      CM.poseInfantry(rider.mesh,{
+        mode:rider.initialPose,idleId:rider.idleId,idleTime:t,sway,
+        look:seated ? (x<0?.91:-.91) : 0,
+        lean:seated ? (rear?.185:-.128) : 0,
+        bend:seated ? (rear?.135:.046)+.043*sway : .022*sway
+      });
+    }
+  }
+  // Whether something stands in the picture. Rocks as they are, hulls as boxes.
+  const both=new T.MeshBasicMaterial({side:T.DoubleSide}), probe=new T.Raycaster(), flat=new T.Matrix4(), ray=new T.Ray(), hull=new T.Box3();
+  const boulders=crags.flatMap(({o})=>o.children.filter(c=>c.isMesh).map(c=>{ const m=new T.Mesh(c.geometry,both); m.matrixWorld.copy(c.matrixWorld); m.geometry.computeBoundingSphere(); return m; }));
+  const AROUND=[[1,0,0],[-1,0,0],[0,0,1],[0,0,-1],[.7,0,.7],[-.7,0,.7],[.7,0,-.7],[-.7,0,-.7],[0,1,0],[0,-1,0]].map(a=>new T.Vector3(...a).normalize());
+  function blocked(eye,aim,own){
+    const near=boulders.filter(m=>tip.copy(m.geometry.boundingSphere.center).applyMatrix4(m.matrixWorld).distanceTo(eye)<30+m.geometry.boundingSphere.radius*3);
+    const hit=(dir,far)=>{ probe.set(eye,dir); probe.far=far; return probe.intersectObjects(near,false).length>0; };
+    for(const a of AROUND) if(hit(a,a.y>0?14:1.1)) return true;
+    const to=aim.clone().sub(eye), far=to.length(); to.divideScalar(far);
+    if(hit(to,far-.5)) return true;
+    for(let d=.6;d<far-.6;d+=.6) if(eye.y+to.y*d<valley.rockBed(eye.x+to.x*d,eye.z+to.z*d)+.16) return true;
+    // Nor may he stand in a fire.
+    for(const e of enemies) if(!e.alive && e.mesh.position.distanceTo(eye)<(e===own?7.5:8.5)) return true;
+    for(const e of [...enemies,...squad]){
+      if(e===own) continue;
+      const wide=e.type==='scout'?.8:1.75, long=e.type==='scout'?1.6:e.type?4.3:2.4;
+      hull.min.set(-wide,-.4,-long); hull.max.set(wide,e.type==='scout'?1.7:2.9,long);
+      e.mesh.updateWorldMatrix(true,false);
+      ray.origin.copy(eye); ray.direction.copy(to); ray.applyMatrix4(flat.copy(e.mesh.matrixWorld).invert());
+      if(hull.containsPoint(ray.origin)) return true;
+      const at=ray.intersectBox(hull,tip); if(at && at.distanceTo(ray.origin)<far-.6) return true;
+    }
+    return false;
+  }
+  // Turns a framing about its subject until nothing is in the way, the least turn first.
+  const turned={turn:0,rise:0};
+  function settle(shot){
+    turned.turn=turned.rise=0;
+    if(shot.how==='air' || shot.how==='heat' || shot.how==='rig') return;
+    const at=originOf(shot.on), own=enemies.find(e=>e.id===shot.on), eye=new T.Vector3(), aim=new T.Vector3(), {a,b=a}=shot;
+    // Clear of the smoke as well, if there is such a place.
+    const inSmoke=e=>fire.active.some(({mesh:m,burst})=>!burst && Math.abs(e.x-m.position.x)<m.scale.x*.8 && Math.abs(e.y-m.position.y)<m.scale.y && Math.abs(e.z-m.position.z)<m.scale.z*.7);
+    for(const picky of [1,0]) for(const rise of [0,.7,1.8]) for(const turn of [0,.25,-.25,.5,-.5,.8,-.8,1.15,-1.15,1.6,-1.6,2.2,-2.2,3.1]){
+      const c=Math.cos(turn), s=Math.sin(turn);
+      const bad=[a,b].some(p=>{
+        eye.set(at.x+c*p[0]+s*p[2],at.y+p[1]+rise,at.z+c*p[2]-s*p[0]); eye.y=Math.max(eye.y,valley.rockBed(eye.x,eye.z)+.55);
+        // Seen down to the knees, not only the head over a bank.
+        aim.set(at.x+(c*p[3]+s*p[5])*.4,at.y+Math.min(.55,Math.max(.4,p[4]*.6)),at.z+(c*p[5]-s*p[3])*.4);
+        return picky && inSmoke(eye) || blocked(eye,aim,own);
+      });
+      if(!bad){ turned.turn=turn; turned.rise=rise; return; }
+    }
+  }
+  const stature={shot:-1,at:1};
+  let taken=-1, stand=new T.Vector3(), handle=null;
+  const originOf=id=>id==='ridge' ? warhorse2.mesh.position : id==='actual' ? player.mesh.position :
+    /^[rs]\d+$/.test(id) ? played(id).mesh.position :
+    id==='fallen' ? holding(id,()=>infantryUnits.filter(i=>i.limp?.done).sort((a,b)=>Math.abs(a.x+20)-Math.abs(b.x+20))[0]||infantryUnits[0]).mesh.position :
+    id==='yield' ? holding(id,()=>prisoner||played('r3')).mesh.position :
+    enemies.find(e=>e.id===id).mesh.position;
+  // The man a shot was meant for or, if he is down by then, the next one still up.
+  let cast={}, castFor=-1;
+  const chosen={shot:-1};
+  function holding(id,pick){ if(chosen.shot!==taken || chosen.id!==id) Object.assign(chosen,{shot:taken,id,man:pick()}); return chosen.man; }
+  // Whoever holds the camera has weight of his own: he goes along with what he
+  // follows, neither leaps when it leaps nor falls when it falls.
+  const operator={shot:-1,t:0,at:new T.Vector3(),v:new T.Vector3(),was:new T.Vector3(),go:new T.Vector3(),eye:new T.Vector3()}, pull=new T.Vector3();
+  function follow(shot,origin){
+    const o=operator, mark=shot.index+(tracking==='ambush'?100:0);
+    if(tracking!=='ambush' || shot.how==='rig') return null;
+    const man=/^[rs]\d+$/.test(shot.on)?played(shot.on):shot.on==='yield'||shot.on==='fallen'?chosen.man:null;
+    const dt=ambushTime-o.t; o.t=ambushTime;
+    if(o.shot!==mark || dt<0 || dt>.5){
+      o.shot=mark; o.at.copy(origin); o.was.copy(origin); o.eye.copy(origin); o.v.set(0,0,0); o.go.set(0,0,0); o.fresh=true; return o;
+    }
+    for(let left=dt, whole=dt;left>1e-6;){
+      const h=Math.min(left,1/60), W=5; left-=h;
+      if(left<1e-6){ pull.subVectors(origin,o.was).divideScalar(whole); if(pull.length()>7) pull.setLength(7); if(o.fresh){ o.go.copy(pull); o.v.copy(pull); o.fresh=false; } o.go.lerp(pull,1-Math.exp(-whole*6)); o.was.copy(origin); }
+      pull.subVectors(origin,o.at).multiplyScalar(W*W).addScaledVector(o.go,2*W).addScaledVector(o.v,-2*W);
+      if(pull.length()>11) pull.setLength(11);
+      o.v.addScaledVector(pull,h); o.at.addScaledVector(o.v,h);
+    }
+    // A man hit or thrown is watched, not run after.
+    if(!man?.limp && !man?.blast) o.eye.copy(o.at);
+    return o;
+  }
+  function played(id){
+    const list=id[0]==='r'?rim:infantryUnits, n=+id.slice(1);
+    if(castFor!==taken){ cast={}; castFor=taken; }
+    if(cast[id]!=null) return list[cast[id]];
+    if(list[n].alive) return list[cast[id]=n];
+    const near=list[n].mesh.position;
+    const next=list.map((o,i)=>[o,i]).filter(([o])=>o.alive && o.f && !o.dismount).sort((a,b)=>a[0].mesh.position.distanceTo(near)-b[0].mesh.position.distanceTo(near))[0];
+    return list[cast[id]=next?next[1]:n];
+  }
+  // The shot now running; at a cut it settles where the eye stands and what it sees by.
+  function takeShot(){
+    const live=tracking==='ambush';
+    const shot=live ? ambush.shotAt(ambushTime) : tracking==='opening' ? film.shotAt(Math.min(filmTime,film.duration-1e-3)) : null;
+    handle=shot;
+    if(!shot) return null;
+    const mark=shot.index+(live?100:0);
+    if(mark!==taken){
+      taken=mark;
+      stand.copy(originOf(shot.on));
+      settle(shot);
+      if(state.thermal!==(shot.how==='heat')) applyThermalMode(shot.how==='heat');
+      // From up there one looks through less of the driven snow than along it.
+      if(!state.thermal) scene.fog.density=shot.how==='air'?.0056:.0084;
+    }
+    if(shot.stay && !live){
+      const e=enemies.find(e=>e.id===shot.on), x=film.placeAt(shot.on,shot.clock);
+      if(e){ const z=roadZ(x)+e.zOff+CM.wander(e.laneId,x); stand.set(x,roadSurfaceY(x,z),z); }
+    }
+    return shot;
+  }
+  function frameSubject(preset) {
+    const shot = takeShot();
+    const subject = enemies.find(e=>e.id===({ifv:'ifv1',second:'ifv2',scout:'scout1'}[preset]||'ifv2'));
+    const target  = subject.mesh.position.clone();
+    const p       = target.clone();
+    let fov       = 27;
+    if(shot){
+      let [x,y,z,ax,ay,az,lens]=shot.values;
+      if(turned.turn || turned.rise){ const c=Math.cos(turned.turn), s=Math.sin(turned.turn); [x,z,ax,az]=[c*x+s*z,c*z-s*x,c*ax+s*az,c*az-s*ax]; y+=turned.rise; }
+      const origin = originOf(shot.on);
+      // Goes down and comes up with the man it follows.
+      if(/^[rs]\d+$|^yield$/.test(shot.on) && shot.how!=='air'){
+        const man=shot.on==='yield'?prisoner:played(shot.on), tall=man?.limp?.25:man?.f?Math.min(1,squads.high(man)/.95):1;
+        if(stature.shot!==shot.index){ stature.shot=shot.index; stature.at=tall; }
+        stature.at+=(tall-stature.at)*.045; ay*=.28+.72*stature.at;
+      }
+      const held=follow(shot,origin);
+      p.copy(shot.stay?stand:held?held.eye:origin).add(new T.Vector3(x,y,z));
+      p.y=Math.max(p.y,terrainHeight(p.x,p.z)+(shot.how==='air'||shot.how==='heat'?6:.55));
+      target.copy(held?held.at:origin).add(new T.Vector3(ax,ay,az));
+      fov=lens;
+    } else if(preset==='trench') {
+      const x=subject.x-6;
+      target.set(x,0,roadZ(x)+1.36+CM.wander(subject.laneId,x));
+      p.set(x-1.97,.59,roadZ(x-1.97)+1.75+CM.wander(subject.laneId,x-1.97));
+      fov=42;
+    } else if (preset==='ifv'||preset==='second') {
+      // A single travelling camera crosses the physical 24 metre gap.
+      const t = tracking==='opening' ? 5.5 : preset==='second' ? 5.5 : 2.65;
+      const u = ease((t-3.535)/1.32);
+      const a = enemies.find(e=>e.id==='ifv1').mesh.position;
+      const b = enemies.find(e=>e.id==='ifv2').mesh.position;
+      target.lerpVectors(a,b,u);
+      const off = (1-u)*(-.48-.21*(1-ease((t-.15)/.22))+.036*Math.sin(1.36*t));
+      target.x+=off-.255*u;
+      target.y+=2.287-.087*u+.018*Math.sin(2*t);
+      const theta = .93-.525*u-Math.atan(roadSlopeX(target.x));
+      p.copy(target).add(new T.Vector3(19*Math.sin(theta),1.24+.24*u,19*Math.cos(theta)));
+      fov=11.43-.02*u;
+    } else if (preset==='halt') {
+      target.set(116,0,roadZ(116));
+      p.copy(target).add(new T.Vector3(2,91,44));
+      fov=37;
+    } else if (preset==='ruts') {
+      target.set(subject.x-7,.45,roadZ(subject.x-7));
+      p.copy(target).add(new T.Vector3(-9,5.4,7));
+      fov=40;
+    } else if(preset==='escort'){
+      const escort = infantryUnits.find(i=>i.escort);
+      target.copy(escort.mesh.position);
+      target.y+=.93;
+      p.copy(target).add(new T.Vector3(4.3,2.15,4.7));
+      fov=29;
+    } else if(preset==='headwind'){
+      target.copy(subject.mesh.position);
+      target.y+=.94;
+      p.copy(target).add(new T.Vector3(23,2.2,1));
+      fov=28;
+    } else if(preset==='driver'){
+      const scout = enemies.find(e=>e.type==='scout').mesh;
+      scout.localToWorld(target.set(0,1.62,.05));
+      scout.localToWorld(p.set(-3.6,2.28,2.31));
+      fov=32;
+    } else if(preset==='watch'){
+      target.copy(warhorse2.mesh.position);
+      target.y+=2;
+      p.copy(target).add(new T.Vector3(7,2,-8));
+      fov=34;
+    } else if(preset==='ground'){
+      const soldier = infantryUnits.find(i=>i.escort&&i.initialPose==='aiming').mesh;
+      soldier.localToWorld(target.set(0,.66,0));
+      soldier.localToWorld(p.set(-1.72,3.32,1.37));
+      fov=37;
+    } else if(preset==='axles'){
+      subject.mesh.localToWorld(target.set(0,.38,.4));
+      subject.mesh.localToWorld(p.set(-4.8,1.18,6.1));
+      fov=34;
+    } else if(preset==='aim'){
+      const soldier = infantryUnits.find(i=>i.escort&&i.initialPose==='aiming').mesh;
+      soldier.localToWorld(target.set(0,1.32,.27));
+      soldier.localToWorld(p.set(1.43,1.57,1.23));
+      fov=33;
+    } else if(preset==='boot'){
+      const scout = enemies.find(e=>e.type==='scout').mesh;
+      scout.localToWorld(target.set(-.65,.87,.37));
+      scout.localToWorld(p.set(-2.05,1.24,.78));
+      fov=32;
+    } else if(preset==='mount'){
+      const turret = enemies.find(e=>e.type==='supertank').mesh.userData.rig.turret;
+      turret.localToWorld(target.set(0,.87,.94));
+      turret.localToWorld(p.set(-3.63,2.38,5.12));
+      fov=29;
+    } else if(preset==='stone'){
+      const stone = envGroup.children.find(s=>s.name==='basalt_crag_formation'&&s.position.z>-45);
+      target.copy(stone.position);
+      target.y+=1.4;
+      p.copy(target).add(new T.Vector3(5,1.7,-8));
+      fov=36;
+    } else if(preset==='foot'){
+      const u = warhorse2;
+      u.mesh.userData.rig.limbs.fl.foot.getWorldPosition(target);
+      p.copy(target).add(new T.Vector3(2.9,.85,1.22));
+      fov=35;
+    } else if(preset==='bore'){
+      const slide=enemies.find(e=>e.type==='supertank').mesh.userData.rig.slide;
+      slide.localToWorld(target.set(0,0,5.21));
+      slide.localToWorld(p.set(-.55,.19,6.93));
+      fov=15;
+    } else if(preset==='spray'){
+      p.copy(target).add(new T.Vector3(-3.4,1.25,4.5));
+      target.y+=.68;
+      target.x-=.55;
+      fov=29;
+    } else if(preset==='kit'){
+      const rider=infantryUnits.find(i=>i.mountedOn===subject&&i.seatOffset[0]<0&&i.initialPose==='seated');
+      rider.mesh.userData.rig.rifle.getWorldPosition(target);
+      p.copy(target).add(new T.Vector3(.72,.45,1.85));
+      target.y+=.23;
+      fov=34;
+    } else if(preset==='search'){
+      const tank = enemies.find(e=>e.type==='supertank');
+      target.copy(tank.mesh.position).add(new T.Vector3(5.6,2.35,0));
+      p.copy(tank.mesh.position).add(new T.Vector3(10,3.7,20));
+      fov=34;
+    } else if (preset==='lamps') {
+      p.copy(target).add(new T.Vector3(13,3,6));
+      target.y+=1.1;
+      fov=36;
+    } else if (preset==='scout') {
+      p.add(new T.Vector3(10.6,4.15,15.8));
+      target.x-=1.33;
+      target.y+=1.22;
+      fov=24;
+    } else if (preset==='ridge') {
+      const reveal = tracking==='opening'?ease((filmTime-12.48)/4.47):.5;
+      p.copy(warhorse2.mesh.position).add(new T.Vector3(14.3-1.65*reveal,3.82,7.2+2.1*reveal));
+      target.copy(warhorse2.mesh.position).y+=2.10;
+      target.z-=.38;
+      fov=24;
+    } else if (preset==='bridge') {
+      p.set(bridgeX+18,9.5,bridgeZ+22);
+      target.set(bridgeX,1.2,bridgeZ-4);
+      fov=42;
+    } else {
+      p.add(new T.Vector3(15,38,94));
+      target.y+=1.9;
+    }
+    state.freeCam.fov=fov;
+    state.freeCam.pos.copy(p);
+    const dir = target.sub(p).normalize();
+    state.freeCam.yaw = Math.atan2(-dir.x, -dir.z);
+    state.freeCam.pitch = Math.asin(Math.max(-0.98, Math.min(0.98, dir.y)));
+  }
+
+
+  function resize() {
+    // As wide as a cinema screen; the rest of the window stays black.
+    const w = window.innerWidth, h = Math.min(window.innerHeight, Math.round(w/2.39));
+    renderer.setSize(w, h);
+    airHUD.style.height = h+'px';
+    mainCam.aspect = w / h;
+    mainCam.updateProjectionMatrix();
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // =========================================================================
+  // 12. MAIN SIMULATION & RENDER LOOP
+  // =========================================================================
+  let lastT = null;
+
+  function update(dt) {
+    if (state.previewTime!=null) valley.driftTime.value = state.previewTime;
+    else valley.driftTime.value += dt;
+    if (state.paused) {
+      updateCameras();
+      return;
+    }
+    idleClock+=dt;
+    state.time += dt;
+    state.airShock=(state.airShock||0)*Math.exp(-2.9*dt);
+    for(let i=pending.length-1;i>=0;i--) if(state.time>=pending[i].at){
+      const {pos,scale}=pending.splice(i,1)[0];
+      spawnExplosion(pos,scale,false,false,true);
+    }
+    flashLife=Math.max(0,flashLife-dt);
+    flashPower*=Math.exp(-6.8*dt);
+    blastLight.intensity=flashPower;
+    if(!flashLife){
+      flashPower=0;
+      let closest=Infinity;
+      for(const e of enemies){
+        if(!e.burning) continue;
+        const d=mainCam.position.distanceToSquared(e.mesh.position);
+        if(d>=closest) continue;
+        closest=d;
+        blastLight.position.copy(e.mesh.position).y+=3.25;
+        blastLight.intensity=34+7*Math.sin(state.time*13)+5*Math.sin(state.time*23);
+      }
+    }
+
+    // 1. The squad on the ridge
+    for (const ally of squad) {
+      const main=ally===player ? rounds.find(r=>!r.fired && r.foe.alive) : null;
+      crews.walker(ally,dt,ambushTime,{fight:fighting(),main});
+      CM.poseWarhorse(ally.mesh, {
+        stance: ally.stance, mastHeight: ally.mastHeight,
+        turretYaw: ally.turretYaw, gunPitch: ally.gunPitch,
+        recoil: ally.recoil, push:ally.push, low:ally.low, set:state.ambushActive, snowSink:.17, ground:ally.ground, idleTime:idleClock, idleId:31+squad.indexOf(ally), scanTime:state.time+ally.x*.13, walkPhase: ally.walkPhase
+      });
+    }
+
+    // 3. Enemy Convoy Movement, Return Fire & Supertank Searchlight
+    CM.advanceColumn(enemies,dt,state.ambushActive);
+
+    for (const e of enemies) {
+      if (!e.alive) {
+        e.burnTimer+=dt;
+        if(e.type==='cmdapc' && e.burnTimer<4.6 && Math.random()<dt*11){
+          const vent=e.mesh.position.clone();
+          vent.y+=2.3;
+          spark(vent,new T.Vector3(Math.random()*9-5,9+Math.random()*14,Math.random()*8-4),.31,1.3);
+        }
+        crews.wreck(e,dt);
+        if(!e.tossed && (e.type==='ifv' || e.type==='supertank')) e.pose(e.mesh,{recoil:e.kick,turretYaw:e.turretYaw,gunPitch:e.gunPitch,wheelSpin:e.wheelSpin,steer:0});
+        CM.ride(e,roadSurfaceY,state.time);
+        continue;
+      }
+
+      e.z = roadZ(e.x)+e.zOff+CM.wander(e.laneId,e.x);
+      const slope = roadSlopeX(e.x)+CM.steering(e.laneId,e.x);
+      e.mesh.position.set(e.x, roadSurfaceY(e.x, e.z), e.z);
+      e.mesh.rotation.y = Math.PI * 0.5 - Math.atan(slope);
+      e.wheelSpin = e.travel/(e.type==='ifv' ? .62 : .68);
+
+      // Turret & weapon tracking
+      if (e.type==='ifv' || e.type==='supertank') {
+        const main=e.type==='supertank' ? answers.find(r=>!r.done) : null;
+        if(main){ const at=player.mesh.position; main.point.set(at.x-7,terrainHeight(at.x-7,at.z-9)+.6,at.z-9); }
+        crews.gunner(e,dt,ambushTime,{fight:fighting() && ambushTime>ambush.mines+.9+.2*e.laneId,main});
+      } else crews.settleBody(e,dt);
+
+      if (e.type === 'ifv') e.pose(e.mesh, { recoil: e.kick, turretYaw: e.turretYaw, gunPitch: e.gunPitch, wheelSpin: e.wheelSpin, steer: -slope * 0.4 });
+      else if (e.type === 'cmdapc') e.pose(e.mesh, { radarYaw: state.time * 1.4 });
+      else if (e.type === 'supertank') e.pose(e.mesh, { recoil: e.kick, turretYaw: e.turretYaw, gunPitch: e.gunPitch, searchlightPitch: state.ambushActive ? e.gunPitch + 0.04 : .097+.064*Math.sin(state.time*.49) });
+      else if (e.type === 'ammotruck' || e.type === 'truck') e.pose(e.mesh, { wheelSpin: e.wheelSpin, steer: -slope * 0.4 });
+      else if (e.type === 'scout') e.pose(e.mesh, { turretYaw: e.turretYaw });
+      CM.ride(e,roadSurfaceY,state.time);
+    }
+
+    hindrances();
+    rideConvoy(idleClock);
+    if(!state.ambushActive) followEscorts(idleClock);
+    // 4. Dismounted Winter Infantry
+    if(fighting()) tactics.command(dt,ambushTime);
+    for (const inf of infantryUnits) {
+      if(sinking(inf,dt)) continue;
+      if(inf.gone) continue;
+      if (!inf.alive || inf.mountedOn || (inf.escort && !state.ambushActive)) continue;
+      if(inf.dismount){
+        dismounts.step(inf,dt,ambushTime);
+        continue;
+      }
+      if(fighting()) tactics.column(inf,dt,ambushTime);
+      squads.update(inf,dt,ambushTime,ambushTime<ambush.lull+4);
+    }
+    for(const man of rim){
+      if(sinking(man,dt)) continue;
+      if(fighting()) tactics.ridge(man,dt,ambushTime);
+      squads.update(man,dt,ambushTime,state.ambushActive && ambushTime<ambush.lull+2);
+    }
+
+    squads.settle(dt);
+    gore.update(dt,mainCam,state.thermal);
+    // 8. Particles, Smoke & Shockwaves
+    streaks.count=0;
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const pt = particles[i];
+      pt.life -= dt;
+      pt.vel.x+=(-8-pt.vel.x)*Math.min(1,dt*.73);
+      pt.vel.y-=dt*16;
+      const p=pt.pos.addScaledVector(pt.vel,dt);
+      if(pt.life<=0 || p.y<terrainHeight(p.x,p.z)){
+        particles.splice(i,1);
+        continue;
+      }
+      const t=pt.life/pt.maxLife;
+      tracer.position.copy(p);
+      tracer.scale.set(pt.size,pt.size,pt.size*(.55+.072*pt.vel.length()));
+      tracer.lookAt(tip.copy(p).add(pt.vel));
+      tracer.updateMatrix();
+      tint.setRGB(1,.15+.7*t,.025+.48*t*t).multiplyScalar(Math.min(1,t*2.5));
+      streaks.setMatrixAt(streaks.count,tracer.matrix);
+      streaks.setColorAt(streaks.count++,tint);
+    }
+    if(streaks.count){
+      streaks.instanceMatrix.needsUpdate=true;
+      streaks.instanceColor.needsUpdate=true;
+    }
+    // Update Frakt Baked Rigid-Body Debris Chunks & Water-Fusion River Wave Shimmer
+    for (let i = fraktDebris.length - 1; i >= 0; i--) {
+      const d = fraktDebris[i];
+      d.age += dt;
+      const idx = Math.min(d.traj.length - 1, Math.floor(d.age / 0.08));
+      const a=d.traj[idx], b=d.traj[Math.min(idx+1,d.traj.length-1)];
+      const mix=k=>a[k]+(b[k]-a[k])*Math.min(1,d.age/.08-idx);
+      d.mesh.position.set(d.origin.x+mix(0),d.origin.y+mix(1),d.origin.z+mix(2));
+      d.mesh.rotation.x += d.spin[0] * dt;
+      d.mesh.rotation.y += d.spin[1] * dt;
+      d.mesh.rotation.z += d.spin[2] * dt;
+      if (d.age > d.maxAge + 8) { scene.remove(d.mesh); fraktDebris.splice(i, 1); }
+    }
+    if (CM.bakedEngines && CM.bakedEngines.waterFusion && CM.bakedEngines.waterFusion.frames.length) {
+      const wf = CM.bakedEngines.waterFusion;
+      const fi = Math.floor(state.time * 8) % wf.frames.length;
+      const sampleH = wf.frames[fi][0] || 0;
+      creekMesh.position.y = -1.05 + sampleH * 0.25;
+      iceMat.roughness = 0.20 + Math.abs(sampleH) * 0.15;
+    }
+
+    updateCameras();
+  }
+
+  function updateCameras() {
+    if (tracking) frameSubject(tracking);
+    const targetFov = state.freeCam.fov;
+    if (Math.abs(mainCam.fov - targetFov) > 0.1) {
+      mainCam.fov = targetFov;
+      mainCam.updateProjectionMatrix();
+    }
+
+    const fc = state.freeCam;
+    mainCam.position.copy(fc.pos);
+    const lookDir = new T.Vector3(
+      -Math.sin(fc.yaw) * Math.cos(fc.pitch),
+      Math.sin(fc.pitch),
+      -Math.cos(fc.yaw) * Math.cos(fc.pitch)
+    );
+    mainCam.lookAt(fc.pos.clone().add(lookDir));
+    if(handle && tracking) holdCamera(handle,tracking==='opening'?filmTime:state.time);
+  }
+  // Breath and tired arms, the hum of a hull, the blast that knocks at them all.
+  const HOLD={hand:[.0105,.35,.05],long:[.0032,.8,0],rig:[.0016,2.6,.012],air:[.0042,.22,.55],heat:[.0012,.12,0]};
+  function holdCamera(shot,t){
+    const [reach,quick,shift]=HOLD[shot.how], wide=Math.min(1.2,Math.max(.35,mainCam.fov/34));
+    const slow=k=>.55*Math.sin(t*.83+k)+.3*Math.sin(t*1.91+k*2.7)+.2*Math.sin(t*3.37+k*4.1);
+    const fast=k=>.5*Math.sin(t*11.3+k)+.32*Math.sin(t*17.9+k*3)+.2*Math.sin(t*41+k*5);
+    const sway=k=>slow(k+shot.index*5)+quick*.3*fast(k), knock=(state.airShock||0)*.011;
+    mainCam.translateX(shift*sway(9)); mainCam.translateY(shift*sway(6));
+    mainCam.rotateX(reach*wide*sway(1)+knock*fast(2));
+    mainCam.rotateY(reach*wide*1.25*sway(4)+knock*fast(5));
+    mainCam.rotateZ(reach*.8*sway(7)+knock*.7*fast(8)-(shot.bank||0)*.8);
+  }
+
+  const updateContact = CM.contactLight(T,valley,terrainMesh,envGroup,valleyBridge);
+  const updateDrift   = CM.driftVolume(T,scene);
+  // Fewer draws: what never moves apart is joined, men are knit into one hide.
+  const FINE=/^(.*_sole[012]|.*_bolt_[0-9]|tread_|track_pins_|skirt_rivets_|guard_studs|hub_retainer|lid_fastener_)/;
+  const kept=new Set(squad.flatMap(u=>Object.values(u.mesh.userData.rig.limbs).map(l=>l.foot)));
+  for(const e of [...enemies,...squad]){
+    const riders=infantryUnits.filter(i=>i.mountedOn===e);
+    for(const i of riders) e.mesh.remove(i.mesh);
+    const still={...e}, wild={...e,turretYaw:1.1,gunPitch:.2,recoil:.5,kick:.5,wheelSpin:2,steer:.2,radarYaw:1,searchlightPitch:.3,mastHeight:2.2,scanTime:4,idleTime:4,idleId:3,climb:.4,walkPhase:1};
+    const pose=x=>e.type?e.pose(e.mesh,x):CM.poseWarhorse(e.mesh,x);
+    const moves=CM.movers(e.mesh,[()=>pose(still),()=>pose(wild)]);
+    pose(still);
+    CM.weld(T,e.mesh,{moving:o=>moves(o)||kept.has(o)||/^(axle_shaft_|truck_axle_)/.test(o.name),fine:FINE});
+    for(const i of riders) e.mesh.add(i.mesh);
+  }
+  for(const o of envGroup.children) if(o.name==='basalt_crag_formation') o.updateMatrixWorld(true);
+  CM.weld(T,envGroup,{chunk:64});
+  for(const man of [...infantryUnits,...rim]) CM.knit(T,man.mesh,(man.longCoat?'coat':'short')+(man.rim?'white':''));
+  for(const [who] of ambush.rockets) CM.launcher(T,M,infantryUnits[who].mesh);
+  // Keep silhouette geometry. Cull only fittings smaller than a pixel.
+  const detail = [], smallCasters = [];
+  scene.traverse(o=>{
+    if (!o.isMesh || o.isSkinnedMesh || !o.geometry.attributes.normal) return;
+    const g = o.geometry;
+    if (!g.boundingSphere) g.computeBoundingSphere();
+    const r = o.userData.grain || g.boundingSphere.radius;
+    if (o.castShadow && !o.userData.grain) {
+      if (r<.118 || FINE.test(o.name)) o.castShadow=false;
+      else if (r<.38) smallCasters.push({o,r});
+    }
+    if (o.name==='welded_fine' || FINE.test(o.name)) detail.push({o,r});
+  });
+  const everyone=[...infantryUnits,...rim];
+  const centre = new T.Vector3();
+  renderer.shadowMap.autoUpdate=false;
+  renderer.shadowMap.needsUpdate=true;
+  let drawn;
+  let beat=0; const lastEye=new T.Vector3();
+  function render() {
+    const scale = canvas.clientHeight/Math.tan(mainCam.fov*Math.PI/360);
+    for (const {o,r} of detail) {
+      centre.setFromMatrixPosition(o.matrixWorld);
+      o.visible = scale*r > centre.distanceTo(mainCam.position)*1.5;
+    }
+    for(const {mesh} of everyone)
+      mesh.userData.grade(scale*.5/Math.max(.5,centre.setFromMatrixPosition(mesh.matrixWorld).distanceTo(mainCam.position)));
+    // Stabilise the shadow texels around the visible road, not the world origin.
+    const pixels = sunLight.shadow.mapSize.x*.5/sc;
+    const snap = v=>Math.round(v*pixels)/pixels;
+    mainCam.getWorldDirection(centre);
+    const ahead = Math.min(36,Math.max(4,mainCam.position.y/Math.max(.16,-centre.y)));
+    // The sun's shadows every other frame; at a cut at once.
+    const fresh = !(++beat%2) || mainCam.position.distanceToSquared(lastEye)>4 || state.paused;
+    lastEye.copy(mainCam.position);
+    const cx = snap(mainCam.position.x+centre.x*ahead);
+    const cz = snap(mainCam.position.z+centre.z*ahead);
+    for(const {o,r} of smallCasters){
+      centre.setFromMatrixPosition(o.matrixWorld);
+      o.castShadow = centre.distanceToSquared(mainCam.position)<(r*105)**2;
+    }
+    if(fresh && (sunLight.target.position.x!==cx || sunLight.target.position.z!==cz)){
+      sunLight.target.position.set(cx,0,cz);
+      sunLight.position.set(cx+63,178,cz+46);
+      renderer.shadowMap.needsUpdate=true;
+    }
+    if (!state.paused && fresh) renderer.shadowMap.needsUpdate=true;
+    const w = canvas.width/renderer.getPixelRatio(), h = canvas.height/renderer.getPixelRatio();
+    renderer.setScissorTest(false);
+    renderer.setViewport(0, 0, w, h);
+    traces.update(renderer,mainCam,state.thermal);
+    drawn = lens.draw(scene, mainCam, state.thermal, fire);
+
+  }
+
+  // Frame-indexed, paused inspection of the real opening rig (60 Hz reference).
+  const request = new URLSearchParams(location.search);
+  const review = request.get('review');
+  if (['halt','ruts','lamps','trench','search','kit','bore','spray','aim','boot','mount','foot','stone','ground','axles','driver','watch','escort','headwind'].includes(review)) {
+    tracking = review;
+    state.paused = true;
+    const seconds = review==='halt' ? 91 : review==='escort' && request.has('later') ? 7 : 5;
+    for(let i=0;i<seconds*20;i++) CM.advanceColumn(enemies,.05,false);
+    const subframe = Math.max(0,Math.min(59,Number(request.get('subframe'))||0))/60;
+    if(subframe) CM.advanceColumn(enemies,subframe,false);
+    state.previewTime = seconds+subframe;
+    if(review==='escort') followEscorts(state.previewTime);
+    if(request.has('idle')){
+      const t = Number(request.get('idle'))||0;
+      poseWatch(t);
+      rideConvoy(t,true);
+    }
+    if(review==='foot') {
+      CM.poseWarhorse(warhorse2.mesh,{...warhorse2,scanTime:13,climb:Number(request.get('step')||.47)});
+    }
+    for(const e of enemies) {
+      e.z = roadZ(e.x)+e.zOff+CM.wander(e.laneId,e.x);
+      e.mesh.position.set(e.x,roadSurfaceY(e.x,e.z),e.z);
+      e.mesh.rotation.y = Math.PI*.5-Math.atan(roadSlopeX(e.x)+CM.steering(e.laneId,e.x));
+      e.wheelSpin = e.travel/(e.type==='ifv' ? .62 : .68);
+      e.pose(e.mesh,e);
+      CM.ride(e,roadSurfaceY,state.previewTime);
+    }
+    if(!request.has('idle')) rideConvoy(state.previewTime);
+  } else {
+    // ?frame holds one picture of the film; ?from starts it so many seconds in.
+    tracking = 'opening';
+    state.paused = request.has('frame');
+    runReel(state.paused ? (Number(request.get('frame'))||0)/60 : Number(request.get('from'))||0);
+  }
+  let meter;
+  if (location.search.includes('meter') && location.protocol==='http:') {
+    import('./modeling/inspect.mjs').then(({frameMeter})=>{
+      meter = frameMeter({triangles:3500000,calls:2500,fps:30},60);
+    });
+  }
+
+  function listen(dt){
+    const battle=state.ambushActive;
+    sfx.listen(mainCam,{dt,battle,tense:tracking==='ambush',quiet:battle && ambushTime>ambush.lull+1.5,height:mainCam.position.y-terrainHeight(mainCam.position.x,mainCam.position.z),air:handle?.how==='air' || handle?.how==='heat',
+      engines:enemies.filter(e=>e.alive).map(e=>({p:e.mesh.position,speed:e.curSpeed,tracked:!!e.tracks.length,power:e.type==='scout'?.5:e.type==='supertank'?1.25:1})),
+      fires:enemies.filter(e=>e.burning).map(e=>({p:e.mesh.position,power:e.type==='scout'?.6:1.1}))});
+    if(battle || state.paused) return;
+    // The escort's own steps while they still only walk.
+    for(const inf of infantryUnits) if(inf.escort && inf.plants) for(const tag of ['L','R']){
+      const down=inf.plants[tag].planted;
+      if(down && !(inf.heard??={})[tag]) sfx.play('step',inf.mesh.position);
+      (inf.heard??={})[tag]=down;
+    }
+  }
+  // Fewer points when the card falls behind, more again when it has room; each
+  // vain try to go back up makes the next one wait longer.
+  const SHARES=[1,.88,.77,.68,.6]; let rung=0, lag=16.7, since=0, patience=4000;
+  function keepPace(ms){
+    if(ms>120) return;
+    lag+=(ms-lag)*.06; since+=ms;
+    if(lag>19.5 && since>(lag>26?240:700) && rung<SHARES.length-1){ if(since<2500) patience=Math.min(60000,patience*2); rung++; since=0; lag=16.7; }
+    else if(lag<17.4 && since>patience && rung>0){ rung--; since=0; }
+    lens.share=SHARES[rung];
+  }
+  function loop(now) {
+    requestAnimationFrame(loop);
+    const elapsed = Math.max(0,(now-(lastT??now))/1000);
+    let dt        = Math.min(.05,elapsed);
+    lastT = now;
+    if(elapsed) keepPace(elapsed*1000);
+    if(tracking==='opening') {
+      if(!state.paused) runReel(filmTime+elapsed);
+      if(filmTime>=film.duration) beginAmbush();
+      updateCameras();
+    } else {
+      const step=dt*(tracking==='ambush'?handle?.pace||1:1);
+      if(tracking==='ambush' && !state.paused) playAmbush(step);
+      update(step);
+      dt=step;
+    }
+    fade.style.opacity=tracking==='opening'?Math.max(0,1-filmTime/1.6):0;
+    // Sample the newly committed transforms, including paused camera inspections.
+    valley.imprint(enemies,state.thermal,mainCam);
+    for(const u of squad) traces.stamp(u);
+    updateContact(mainCam,enemies,squad,everyone,state.paused);
+    const gust = updateSnow(dt,state,enemies,squad);
+    fire.update(state.paused?0:dt,gust,state.thermal,mainCam,lens.share);
+    guns.update(state.paused?0:dt,mainCam,state.thermal,meet,struck);
+    debris.update(state.paused?0:dt,state.thermal,mainCam);
+    listen(dt);
+    displacedSnow.update(state.paused?0:dt,gust,state.thermal,mainCam); shellfall.update(state.paused?0:dt,state.thermal,mainCam);
+    updateDrift(state.previewTime ?? valley.driftTime.value,enemies,gust,!state.paused || state.previewTime!=null);
+
+    render();
+    airOverlay();
+    if (meter) {
+      const result = meter(drawn,now);
+      if (result) {
+        console.info('FrameMeter '+JSON.stringify(result));
+        meter = null;
+      }
+    }
+  }
+
+  // Sets off one vehicle and holds the picture so many seconds later.
+  async function stage(id, seconds, view=[34,7,52,9,40], paused=true) {
+    await fire.ready;
+    tracking=null;
+    delete state.previewTime;
+    state.paused=false;
+    const e=enemies.find(e=>e.id===id), p=e.mesh.position.clone(), [dx,dy,dz,ty,fov]=view;
+    const f=state.freeCam;
+    f.pos.set(p.x+dx,p.y+dy,p.z+dz);
+    f.yaw=Math.atan2(dx,dz); f.pitch=Math.asin((ty-dy)/Math.hypot(dx,ty-dy,dz)); f.fov=fov;
+    if(e.alive) damageEnemy(e,9999);
+    const calm=new T.Vector4();
+    for(let t=0;t<seconds-1e-6;t+=.05){
+      update(.05); fire.update(.05,calm,state.thermal,mainCam); guns.update(.05,mainCam,state.thermal,meet,struck); debris.update(.05,state.thermal,mainCam); displacedSnow.update(.05,calm,state.thermal,mainCam);
+    }
+    updateCameras();
+    state.paused=paused;
+    return p.toArray();
+  }
+  // How long one frame takes to draw, the queue emptied each time.
+  function cost(n=12) {
+    const gl=renderer.getContext(), px=new Uint8Array(4), times=[];
+    for(let i=0;i<n;i++){
+      const from=performance.now();
+      renderer.shadowMap.needsUpdate=true;
+      render(); gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,px);
+      times.push(performance.now()-from);
+    }
+    return times.sort((a,b)=>a-b)[n>>1];
+  }
+  window.__CALIGO__ = {
+    stage, cost,
+    get walls(){ return walls; }, rocks, shells, shellfall, valley, state, player, squad, enemies, infantryUnits, rim, guns, fire, mainCam, sfx, traces, gore, fell, blown, tactics, squads, height:valley.rockBed, scene, lens, renderer, get handle(){ return handle; }, get turned(){ return turned; }, get prisoner(){ return prisoner; },
+    seek(t){ state.paused=true; if(t<film.duration){ runReel(t); updateCameras(); listen(1/30); } else { if(tracking!=='ambush') beginAmbush(); const d=t-film.duration;
+      while(ambushTime<d-1e-6){ const s=Math.min(1/30,d-ambushTime); state.paused=false; playAmbush(s); update(s); fire.update(s,new T.Vector4(),state.thermal,mainCam); guns.update(s,mainCam,state.thermal,meet,struck); debris.update(s,state.thermal,mainCam); displacedSnow.update(s,new T.Vector4(),state.thermal,mainCam); shellfall.update(s,state.thermal,mainCam); listen(s); state.paused=true; } } },
+    triggerAmbush, detonateBuriedMines, spawnExplosion, damageEnemy,
+    get filmTime() { return filmTime; }, get ambushTime() { return ambushTime; }
+  };
+
+  await loading.begin('sound');
+  await sfx.init(null,(done,count)=>loading.part(done,count));
+  // Not a control: some browsers keep a page silent until it is first touched.
+  for(const type of ['pointerdown','keydown'])
+    window.addEventListener(type,()=>{ if(sfx.ctx?.state==='suspended') sfx.ctx.resume(); });
+
+  await loading.begin('shaders');
+  updateCameras();
+  // Everything the film will show is drawn once now, by day and by heat, with a
+  // fire of each kind and burnt paint on the hulls: nothing is made for the
+  // first time in the middle of a shot.
+  const samples=new T.Group();
+  for(const e of enemies) e.mesh.traverse(o=>{ if(o.isMesh && o.material.color && !burnt.has(o.material)){ const m=charred(o.material); samples.add(o.isInstancedMesh?new T.InstancedMesh(o.geometry,m,1):new T.Mesh(o.geometry,m)); } });
+  for(const m of shards) samples.add(m.clone());
+  samples.traverse(o=>{ if(o.isMesh) o.castShadow=o.receiveShadow=true; });
+  samples.position.set(0,-60,0);
+  scene.add(samples);
+  gore.stump(samples,.05);
+  const cutFor=new Set();
+  for(const man of [...infantryUnits,...rim]){
+    const hides=[]; man.mesh.traverse(o=>{ if(o.isSkinnedMesh) hides.push([o,o.geometry]); });
+    const kind=hides.map(([,g])=>g.uuid).join(); if(cutFor.has(kind)) continue; cutFor.add(kind);
+    for(const cuts of TORN){ CM.sever(T,man.mesh,cuts); for(const [o,g] of hides) o.geometry=g; }
+  }
+  mainCam.getWorldDirection(tip); const before=mainCam.position.clone().addScaledVector(tip,30);
+  for(const kind of ['burst','ventBurst','scout']) fire.add(before,1,kind);
+  debris.front(before,1.5);
+  fire.update(.4,new T.Vector4(),false,mainCam); debris.update(.02,false,mainCam);
+  for(const map of fire.maps()) renderer.initTexture(map);
+  await loading.part(1,4);
+  async function showAll(){
+    const was=[];
+    scene.traverse(o=>{
+      const g=o.geometry; was.push([o,o.visible,o.frustumCulled,o.count,g?.instanceCount]);
+      o.visible=true; o.frustumCulled=false;
+      if(o.isInstancedMesh && !o.count) o.count=1;
+      if(g?.isInstancedBufferGeometry && !g.instanceCount) g.instanceCount=1;
+    });
+    await renderer.compileAsync(scene,mainCam);
+    renderer.shadowMap.needsUpdate=true;
+    lens.draw(scene,mainCam,state.thermal,fire);
+    const gl=renderer.getContext(); gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array(4));
+    for(const [o,visible,culled,count,n] of was){ o.visible=visible; o.frustumCulled=culled; if(o.isInstancedMesh) o.count=count; if(o.geometry?.isInstancedBufferGeometry) o.geometry.instanceCount=n; }
+  }
+  await showAll();
+  await loading.part(2,4);
+  const heat=state.thermal;
+  applyThermalMode(!heat); await showAll();
+  await loading.part(3,4);
+  applyThermalMode(heat);
+  fire.clear(); debris.update(9,false,mainCam); scene.remove(samples);
+  render();
+  await loading.finish();
+  requestAnimationFrame(loop);
+})().catch(window.loading.fail);
+</script>
+</body>
+</html>
