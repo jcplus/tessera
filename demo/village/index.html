@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tessera｜A1 村庄联动验收</title>
+<style>
+:root {
+	color-scheme: dark;
+	--bg: #111a1b;
+	--panel: #1b292a;
+	--line: #425554;
+	--fg: #f0f6f2;
+	--muted: #b2c3bd;
+	--mint: #9adeb6;
+}
+* { box-sizing: border-box; }
+body { background: var(--bg); color: var(--fg); font: 15px/1.55 system-ui, sans-serif; margin: 0; }
+main { margin: 0 auto; max-width: 1200px; padding: 24px; }
+h1 { font-size: clamp(24px, 4vw, 35px); line-height: 1.2; margin: 0 0 6px; }
+p { color: var(--muted); margin: 5px 0; }
+
+.controls { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0; }
+
+button,
+select {
+	background: var(--panel);
+	border: 1px solid var(--line);
+	border-radius: 4px;
+	color: var(--fg);
+	font: inherit;
+	min-height: 42px;
+	padding: 5px 12px;
+}
+
+button { cursor: pointer; }
+
+button:disabled,
+select:disabled { cursor: default; opacity: .55; }
+
+button[aria-pressed="true"] { border-color: var(--mint); color: var(--mint); }
+:is(button,select):focus-visible { outline: 2px solid var(--mint); outline-offset: 2px; }
+
+.layout {
+	align-items: start;
+	display: grid;
+	gap: 16px;
+	grid-template-columns: minmax(0, 1fr) 230px;
+}
+figure { background: var(--panel); border: 1px solid var(--line); margin: 0; }
+img { aspect-ratio: 580 / 346; display: block; width: 100%; }
+
+figcaption,
+.panel { padding: 10px 12px; }
+
+.panel { background: var(--panel); border: 1px solid var(--line); }
+h2 { font-size: 15px; margin: 0 0 6px; }
+
+dl {
+	display: grid;
+	font-variant-numeric: tabular-nums;
+	gap: 6px 10px;
+	grid-template-columns: 1fr auto;
+	margin: 0;
+}
+
+dt { color: var(--muted); }
+dd { color: var(--mint); margin: 0; text-align: right; }
+
+.panel p,
+footer { font-size: 13px; }
+
+#notice { min-height: 1.6em; }
+
+@media (max-width: 700px) {
+	main { padding: 14px; }
+
+	.layout { grid-template-columns: 1fr; }
+}
+</style>
+<main>
+	<header>
+		<h1>A1 · 村庄联动验收</h1>
+		<p>同一座村庄：通勤过桥，随后下雨、涨水和失火。画面与读数来自本地运行的 Tessera。</p>
+	</header>
+	<div class="controls" aria-label="场景操作">
+		<button id="play" type="button" disabled aria-pressed="false">播放</button>
+		<button id="step" type="button" disabled>单步 0.5 秒</button>
+		<button id="storm" type="button" disabled>推进到风雨与火情</button>
+		<button id="night" type="button" disabled aria-pressed="false">切到夜景</button>
+		<button id="reset" type="button" disabled>重置</button>
+		<select id="camera" aria-label="镜头" disabled>
+			<option value="overview">村庄全景</option>
+			<option value="bridge">桥面与河道</option>
+			<option value="village">东岸与火情</option>
+		</select>
+	</div>
+	<div class="layout">
+		<figure>
+			<img id="frame" alt="Tessera 引擎渲染的村庄实时画面">
+			<figcaption id="notice" role="status">正在加载本地引擎…</figcaption>
+		</figure>
+		<aside class="panel" aria-label="引擎观测">
+			<h2>本次运行</h2>
+			<dl id="readout"></dl>
+			<p>网格 65 × 65 米，种子 5。第 34 秒触发降雨、上游来水和火情。夜景只切换引擎时钟。</p>
+		</aside>
+	</div>
+	<footer><p>单文件离线预览。画面由引擎逐帧输出；页面不另画雨、灯、人物或水面。</p></footer>
+</main>
+<!-- A1_RUNTIME -->
