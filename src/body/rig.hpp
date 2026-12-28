@@ -136,6 +136,8 @@ struct Kind {
   Frame (*motion)(const Design&, const Rig&, const std::string& clip, double phase);
   // Its skin at a level of detail, 0 the finest; none: grown around the rig.
   Mesh (*skin)(const Design&, int level) = nullptr;
+  // The machinery in it, if it has any, on the same joints.
+  Mesh (*works)(const Design&, int level) = nullptr;
 };
 const Kind& kind(const std::string& type);
 
@@ -144,10 +146,16 @@ const Kind& quadruped_kind();
 const Kind& equine_kind();
 const Kind& winged_kind();
 const Kind& finned_kind();
+const Kind& larva_kind();
+const Kind& medusa_kind();
+const Kind& cetacean_kind();
+const Kind& roe_kind();
 
 // A clip of one moment.
 Clip still(const Rig& rig, const Frame& f, const std::string& name);
 
+// The skeleton of a rig as a skin holds it.
+std::vector<Joint> joints_of(const Rig& rig);
 // Surface, weights and colours around a rig.
 Mesh grow(const Design& d, const Rig& rig);
 

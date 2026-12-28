@@ -5,6 +5,7 @@
 #include <cmath>
 
 #include "tessera/kernel/clip.hpp"
+#include "tessera/kernel/noise.hpp"
 #include "tessera/kernel/shape.hpp"
 
 namespace tessera {
@@ -44,6 +45,22 @@ void bare_ground(double x, double z, double rise, double tone, double out[3]) {
     c += (kStone[k] * .75 - c) * gravel;  // stones lean and shade each other
     out[k] = std::pow(clamp(c, 0, 1), 1 / 2.2);
   }
+}
+
+// Each hill's top is slid downwind by its own height: a long ramp towards the
+// wind, a steep side in its lee. u runs with the wind.
+double leaning(double u, double v, double size, double lean, double seed) {
+  u = u / size * .72 + seed, v = v / size + seed;
+  return layers(u - lean * layers(u, v, 2), v, 2);
+}
+
+// Wind wears hard snow down in sheets: a long shallow scoop that ends in a
+// rounded step and curves about the high spots.
+double ledges(double u, double v, double height) {
+  const double bx = layers(u * .6 + 9, v * .6 + 9, 2), bz = layers(u * .6 + 31, v * .6 + 31, 2);
+  const double level = height * 5 + 2 * layers(u * .26 + .9 * bx, v * .95 + .9 * bz, 2) + .3 * swells(u * .9 + 5, v * 2.6 + 5);
+  const double sheet = std::floor(level), f = level - sheet, here = step(-.1, .5, swells(u * .4 + sheet * 3.3, v * .7 + sheet * 3.3));
+  return (step(.62, 1, f) - step(0, .68, f)) * here;
 }
 
 }  // namespace
@@ -152,6 +169,83 @@ Mesh ground_mesh(const Context& ctx, bool level) {
     }
   }
   return m;
+}
+
+const std::map<std::string, uint32_t>& soils() {
+  static const std::map<std::string, uint32_t> s = {
+      {"grass", 0x98bf57}, {"dirt", 0x86705a}, {"sand", 0xecc780}, {"rock", 0x88837b}, {"snow", 0xeaf5ff}};
+  return s;
+}
+
+bool open_ground(const Context& ctx, int x, int z) {
+  const int n = ctx.n;
+  if (x < 0 || z < 0 || x + 1 >= n || z + 1 >= n) return false;
+  const Channel *edge = ctx.find("settlement.edge"), *face = ctx.find("stone.face"), *depth = ctx.find("hydro.depth");
+  for (int j = 0; j < 2; ++j)
+    for (int i = 0; i < 2; ++i) {
+      const int k = (z + j) * n + x + i;
+      if (edge && edge->n == n && edge->cell(k)[0] > 0) return false;
+      if (face && face->n == n && face->cell(k)[0] > 0) return false;
+      if (depth && depth->n == n && depth->data[size_t(k)] > .02f) return false;
+    }
+  return !(edge && edge->n == n && edge->comps > 1 && edge->cell(z * n + x)[1] > 0);  // divided the way a road is
+}
+
+double snow_at(const Context& ctx, double x, double z) {
+  const Channel* snow = ctx.find("weather.snow");
+  if (!(x >= 0 && z >= 0 && x < ctx.n && z < ctx.n)) return 0;
+  const int n = ctx.n, i = int(std::floor(x)), j = int(std::floor(z));
+  if (!snow || snow->n != n || !open_ground(ctx, i, j)) return 0;
+  const float* s = &snow->data[size_t(j) * n + i];
+  const double u = x - i, v = z - j;
+  return (s[0] * (1 - u) + s[1] * u) * (1 - v) + (s[n] * (1 - u) + s[n + 1] * u) * v;
+}
+
+double sink_in(double snow) {
+  constexpr double kPacked = .55, kBears = .3;
+  return snow > 0 ? kBears * (1 - std::exp(-kPacked * snow / kBears)) : 0;
+}
+
+double drift_form(double x, double z, double toward) {
+  const double c = std::cos(toward), s = std::sin(toward), u = x * c + z * s, v = z * c - x * s;
+  const double carved = step(0, .6, layers(x * .19 + 40, z * .19 + 40, 2) + .35);
+  double h = .62 * leaning(u, v, 6.4, .55, 0) + .17 * leaning(u, v, 2.3, .6, 20) * (.4 + .6 * carved);
+  h += .060 * ledges(u, v, h) * step(.2, .85, carved);
+  return h + .002 * layers(x * 13, z * 13, 3) + .010 * leaning(u, v, .75, .5, 60) + .010 * layers(x * 1.3 + 7, z * 1.3 + 7, 2);
+}
+
+double drift_share(const Context& ctx, double snow) {
+  const Json& d = ctx.record("terrain.drifts");
+  return d.size() == 1 && snow > .12 ? d[0][1].number() * step(.12, .6, snow) : 0;
+}
+
+double drift_at(const Context& ctx, double x, double z) {
+  const double snow = snow_at(ctx, x, z), share = drift_share(ctx, snow);
+  return share > 0 ? std::max(share * drift_form(x, z, ctx.record("terrain.drifts")[0][0].number()), -.7 * snow) : 0;
+}
+
+double tread_height(const Context& ctx, double x, double z) { return ctx.height(x, z) + drift_at(ctx, x, z) - sink_in(snow_at(ctx, x, z)); }
+
+const char* underfoot(const Context& ctx, double x, double y, double z) {
+  const int n = ctx.n, i = std::clamp(int(std::floor(x)), 0, n - 2), j = std::clamp(int(std::floor(z)), 0, n - 2), k = ctx.index(x, z);
+  if (y > ctx.height(x, z) + .1) return "wood";  // of a bridge
+  if (ctx.depth(x, z) > .02) return "water";
+  if (const Channel* edge = ctx.find("settlement.edge"); edge && edge->n == n && edge->cell(k)[0] > 0) return "paved";
+  if (snow_at(ctx, x, z) > .01) return "snow";
+  if (const Channel* face = ctx.find("stone.face"); face && face->n == n && face->cell(j * n + i)[0] > 0) return "rock";
+  if (const Channel* sand = ctx.find("sand.depth"); sand && sand->n == n && sand->data[size_t(k)] > .02f) return "sand";
+  if (const Channel* turf = ctx.find("flora.turf"); turf && turf->n == n && turf->cell(k)[0] > .3f) return "grass";
+  if (const Channel* cover = ctx.find("terrain.cover"); cover && cover->n == n && cover->cell(k)[3] > .5f) {
+    const float* c = cover->cell(k);
+    const char* best = "earth";
+    double least = 1e9;
+    for (const auto& [name, rgb] : soils()) {
+      const double r = c[0] - (rgb >> 16 & 255) / 255., g = c[1] - (rgb >> 8 & 255) / 255., b = c[2] - (rgb & 255) / 255., off = r * r + g * g + b * b;
+      if (off < least) least = off, best = name.c_str();
+    }
+    return std::string(best) == "dirt" ? "earth" : best;
+  }
+  return "earth";
 }
 
 }  // namespace tessera

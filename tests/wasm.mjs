@@ -119,7 +119,7 @@ view.update({ engines: ["physics"] });
 const hung = view.lamps.slice(0, 3);
 sea.tick(.05), view.update({ engines: ["physics"] });
 const gone = view.lamps.slice(0, 3);
-assert(view.lamps.length === LAMP && view.lamps[LAMP - 1] === ship);
+assert(view.lamps.length === LAMP && view.lamps[13] === ship);
 assert.deepEqual([...gone], [...sea.view("", "lamps").values.slice(0, 3)]);
 view.blend(0);
 assert(Math.hypot(...hung.map((v, i) => v - gone[i])) > 1e-4 && hung.every((v, i) => Math.abs(view.lamps[i] - v) < 1e-5));
@@ -142,3 +142,30 @@ view.update({ engines: ["weather"] });
 assert.equal(find("raindrop"), undefined);
 assert.equal(find("water"), water);
 sea.close();
+
+// Meshes in pieces: at its finest every triangle is there once, each coarser
+// degree has fewer and only corners of the mesh, and parts go by their size.
+const { piecesOf, coarserOf, STEP } = await import("../engines/render/live/sheets.mjs");
+{
+  const positions = [], normals = [], indices = [];
+  // Balls, large and small, strewn over a wide floor, and one bar longer than any cell.
+  const ball = (x, y, z, r) => { const n = 12, first = positions.length / 3;
+    for (let j = 0; j <= n; ++j) for (let i = 0; i < n; ++i) { const a = j * Math.PI / n, b = i * 2 * Math.PI / n, w = [Math.sin(a) * Math.cos(b), Math.cos(a), Math.sin(a) * Math.sin(b)]; positions.push(x + r * w[0], y + r * w[1], z + r * w[2]), normals.push(...w); }
+    for (let j = 0; j < n; ++j) for (let i = 0; i < n; ++i) { const p = first + j * n + i, q = first + j * n + (i + 1) % n; indices.push(p, q, p + n, q, q + n, p + n); } };
+  for (let i = 0; i < 40; ++i) ball(i % 8 * 25, 1, Math.floor(i / 8) * 25, i % 2 ? .2 : 3);
+  const first = positions.length / 3; positions.push(0, 0, 0, 300, 0, 0, 300, .1, 0), normals.push(0, 0, 1, 0, 0, 1, 0, 0, 1), indices.push(first, first + 1, first + 2);
+  const P = new Float32Array(positions), N = new Float32Array(normals), I = new Uint32Array(indices), { indices: out, pieces } = piecesOf(P, N, I, { grids: [.05, .5] });
+  const sorted = a => Array.from({ length: a.length / 3 }, (_, i) => a.slice(i * 3, i * 3 + 3).join()).sort();
+  assert.equal(pieces.count, I.length), assert.deepEqual(sorted(out.slice(0, pieces.count)), sorted(I));
+  const sum = [0, 0, 0]; let all = 0;
+  for (let i = 0; i < pieces.rows.length; i += pieces.each) {
+    const [x, y, z, r] = pieces.rows.slice(i, i + 4);
+    for (const g of [0, 1, 2]) {
+      const row = pieces.rows.slice(i + 4 + g * STEP, i + 4 + (g + 1) * STEP), end = row[STEP - 1]; sum[g] += end - row[0], g || (all += end - row[0]);
+      assert(row.every((v, k) => !k || v >= row[k - 1]), "larger parts come first");
+      for (let k = row[0]; k < end; ++k) { const v = out[k] * 3; assert(Math.hypot(P[v] - x, P[v + 1] - y, P[v + 2] - z) <= r + (g ? 1 : 1e-3), "a piece holds what it draws"); }
+    }
+  }
+  assert.equal(all, I.length), assert(sum[1] < sum[0] && sum[2] < sum[1] * .8);
+  const skin = coarserOf(P, N, I); assert(skin.pieces.whole && skin.pieces.count === I.length), assert.deepEqual([...skin.indices.slice(0, I.length)], [...I]);
+}

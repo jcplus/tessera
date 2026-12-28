@@ -10,6 +10,12 @@
 
 namespace tessera::physics {
 
+// The land that bears bodies: they sink into snow as far as it gives way.
+inline const Channel* land_of(const Context& ctx) {
+  const Channel *firm = ctx.find("terrain.firm"), *h = ctx.find("terrain.height");
+  return firm && h && firm->data.size() == h->data.size() ? firm : h;
+}
+
 using V = V3;
 inline double length(V a) { return len(a); }
 const V basis[] = {{1,0,0}, {0,1,0}, {0,0,1}};
@@ -58,6 +64,9 @@ struct Lantern {
   V at;
   double color[3] = {1,.64,.3}, bright = 6, size[2] = {.3,.3};
   double cast = 3, reach = 24;
+  V way;                    // the way a beam points, in the axes of the body
+  double beam[2] = {0,0};   // half angles of its middle and of the light about it, degrees; 0 for one that shines all round
+  double fault = 0;         // 0..1: how bad its contact is
   When when = Always;
 };
 
@@ -70,6 +79,8 @@ struct Body : Solid {
   bool upright = false;  // stands, never turns over, and goes by itself
   bool footing = false;  // something bore it from below in the last step
   double walk[2] = {0, 0}, grip = 6;  // m/s it makes for along x and z, and m/s2 it gains that with
+  bool going = false;    // gets along by itself in this tick, crawling or rolling
+  V go, turn;            // m/s and rad/s it then makes for
   Material mat = materials[1];
   V velocity, spin, inverseInertia;
   double volume = 1;
@@ -82,11 +93,13 @@ struct Body : Solid {
   double shipped = 0;  // the same with what the sea still holds there
   V pool;              // the middle of it, seen from the body
   double urge = 0;     // m/s2 along the level by which air, sail and forces push it; found anew in each step
+  double firm = 0;     // Pa: a soft one gives under its own weight, 0 keeps its shape
   double keel = 0, streamline = 0;  // m2 of fin under it; share of the end-on drag a fine bow and stern take away
   Sail sail;
   Rudder rudder;
   std::vector<Force> forces;
   std::vector<Lantern> lamps;
+
 
   bool sleeping() const { return pinned || quiet >= .5; }
   V inertiaResponse(V torque) const {
@@ -224,6 +237,13 @@ struct Rope {
   int id = 0, joint = 0;  // joint: the constraint that keeps two ends within its length, 0 for none
   End a, b;
   double length = 1, radius = .02, weight = 1;  // m, m, kg/m
+  // How it is made. lift: share of its weight that the medium bears; stiff 0..1
+  // and curl, turns to a metre: the bow it springs back to; swirl m/s: eddies it
+  // is stirred by; taper 0..1: how much thinner its free end is; laid: strands
+  // it is twisted of, 0 for a plain cord; frill: width of a ruffled band, in radii.
+  double lift = 0, stiff = 0, curl = 0, swirl = 0, taper = 0, frill = 0, age = 0;
+  double gale = 0;  // m/s of air across it at which it parts, 0 for never
+  int laid = 0;
   uint32_t color = 0;
   std::vector<V> p, v;
   Json told() const;
@@ -231,7 +251,16 @@ struct Rope {
 Rope make_rope(const Bodies& bodies, const std::vector<Rope>& others, const Json& args);
 // Moves ropes on by dt while the bodies go from `was` to `now`; false when all lie still.
 bool swing(const Context& ctx, const WaterSurface& top, const Air& air, const Bodies& was, const Bodies& now, std::vector<Rope>& ropes, double dt);
-void presentRopes(const std::vector<Rope>& ropes, Scene& scene);
+// A rope as it was last drawn, and what it was drawn from.
+struct DrawnRope {
+  std::vector<V> p;
+  double length = 0, radius = 0, taper = 0, frill = 0;
+  uint32_t color = 0;
+  int laid = 0, sides = 0, rows = 0;
+  Mesh mesh;
+};
+// Ropes that have hardly moved for the eye are taken from `drawn`, by id.
+void presentRopes(const std::vector<Rope>& ropes, std::map<int, DrawnRope>& drawn, Scene& scene);
 Json save_ropes(const std::vector<Rope>& ropes);
 std::vector<Rope> load_ropes(const Json& all);
 #ifdef TESSERA_WITH_JOLT
@@ -239,11 +268,23 @@ struct Dynamics;
 bool advance(std::shared_ptr<Dynamics>& world, Context& ctx, const WaterSurface& top, Bodies& bodies, double dt, Meetings& meetings, Splashes& splashes);
 void impulse(std::shared_ptr<Dynamics>& world, const Context& ctx, const Bodies& bodies, Body& b, V force, V arm);
 #endif
+// One that gets along by itself: takes on some of the speed and spin it makes for.
+void strive(Body& b, double dt);
 Meetings::Blow resolve(Body& a, Body& b, V n, V point, double depth);
-void collide(Body& a, Body& b, Meetings& meetings);
+// A pair's ordered SAT axes and projection radii, valid only while both box orientations stay fixed.
+struct BoxAxes {
+	struct Axis { V normal; double reach; };
+	Axis axes[15];
+	int ready = 0;
+};
+
+// `apart` remembers a separating direction for convex shapes; `box` may cache orientation data within one substep.
+void collide(Body& a, Body& b, Meetings& meetings, V* apart = nullptr, BoxAxes* box = nullptr);
 Bodies read(const Context& ctx);
-bool simulate(Context& ctx, const WaterSurface& top, Bodies& bodies, double dt, Meetings& meetings, Splashes& splashes);
-void presentBodies(const Bodies& bodies, Scene& scene);
-void presentLamps(const Bodies& bodies, double dark, Scene& scene);
+bool simulate(Context& ctx, const WaterSurface& top, Bodies& bodies, double dt, Meetings& meetings, Splashes& splashes, std::vector<BoxAxes>& box_axes);
+void presentBodies(const Context& ctx, const Bodies& bodies, Scene& scene);
+// Share of its light that a lamp with a bad contact gives at a time in seconds.
+double burning(double fault, int seed, double t);
+void presentLamps(const Bodies& bodies, double dark, double t, Scene& scene);
 
 }  // namespace tessera::physics

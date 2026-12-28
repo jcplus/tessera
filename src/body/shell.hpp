@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <map>
 
 #include "human.hpp"
@@ -13,10 +14,32 @@ namespace tessera::body {
 inline double ramp(double x, double a, double b) { return std::clamp((x - a) / (b - a), 0.0, 1.0); }
 inline double smooth(double x) { return x * x * (3 - 2 * x); }
 
+// How far a place on the head lies above the hairline.
+inline double hairline(const V3& r, double recede) {
+  const double round = std::atan2(std::fabs(r.x), r.z - .012) * 57.29578;
+  static const double at[] = {0, 28, 48, 62, 78, 96, 118, 150, 180}, line[] = {1.670, 1.671, 1.662, 1.632, 1.596, 1.590, 1.566, 1.545, 1.540};
+  double y = line[8];
+  for (int i = 1; i < 9; ++i)
+    if (round < at[i]) {
+      y = line[i - 1] + (line[i] - line[i - 1]) * (round - at[i - 1]) / (at[i] - at[i - 1]);
+      break;
+    }
+  // Going bald from the brow and the crown.
+  y += recede * .06 * (1 - ramp(round, 55, 85));
+  double f = r.y - y;
+  if (recede > 0) {
+    const V3 top{0, 1.705, -.01};
+    f = std::min(f, len(r - top) - .085 * recede);
+  }
+  return f;
+}
+
 struct Shell {
   std::vector<Point> p;
   std::vector<Tri> t;
 };
+
+void fit_scalp(Shell&, const Human&);
 
 inline Point between_points(const Point& a, const Point& b, double t) {
   const auto mix = [&](V3 x, V3 y) { return x * (1 - t) + y * t; };
@@ -195,6 +218,7 @@ struct Painter {
         if (seen[{std::min(a, b), std::max(a, b)}] != 1) continue;
         const Point &A = s.p[a], &B = s.p[b];
         const V3 a0 = where(A), b0 = where(B), a1 = to(A), b1 = to(B);
+        if (len(a1 - a0) + len(b1 - b0) < 1e-9) continue;  // both sides meet: no edge shows
         const V3 n = unit(cross(a1 - a0, b0 - a0));
         const uint32_t i = vertex(A, a0, n, c, mat), j = vertex(B, b0, n, c, mat), k2 = vertex(B, b1, n, c, mat), l = vertex(A, a1, n, c, mat);
         m.indices.insert(m.indices.end(), {i, l, k2, i, k2, j});
@@ -202,10 +226,67 @@ struct Painter {
   }
 };
 
+// Rows of places, each row closed on itself, joined to a skin and closed at
+// both ends. `hold` says what moves a place.
+template <class C, class H>
+void loft(Painter& out, const std::vector<std::vector<V3>>& rows, C colour, H hold, const Material& mat, bool first_end = true, bool last_end = true) {
+  const size_t R = rows.size(), N = rows[0].size();
+  std::vector<V3> n(R * N);
+  std::vector<Tri> tris;
+  std::vector<V3> at;
+  for (const auto& r : rows) at.insert(at.end(), r.begin(), r.end());
+  for (size_t r = 0; r + 1 < R; ++r)
+    for (size_t k = 0; k < N; ++k) {
+      const uint32_t a = uint32_t(r * N + k), b = uint32_t(r * N + (k + 1) % N), c = a + uint32_t(N), d = b + uint32_t(N);
+      tris.push_back({a, c, b}), tris.push_back({b, c, d});
+    }
+  for (const auto& [r, on] : {std::pair<size_t, bool>{0, first_end}, {R - 1, last_end}}) {
+    if (!on) continue;
+    V3 middle{};
+    for (const V3& p : rows[r]) middle = middle + p * (1.0 / double(N));
+    const uint32_t m = uint32_t(at.size());
+    at.push_back(middle), n.push_back({});
+    for (size_t k = 0; k < N; ++k) {
+      const uint32_t a = uint32_t(r * N + k), b = uint32_t(r * N + (k + 1) % N);
+      if (r) tris.push_back({a, m, b});
+      else tris.push_back({m, a, b});
+    }
+  }
+  // Outwards, whichever way the rows run.
+  double inside = 0;
+  for (const Tri& t : tris) inside += dot(at[t[0]] - at[0], cross(at[t[1]] - at[0], at[t[2]] - at[0]));
+  if (inside < 0)
+    for (Tri& t : tris) std::swap(t[1], t[2]);
+  for (const Tri& t : tris) {
+    const V3 c = cross(at[t[1]] - at[t[0]], at[t[2]] - at[t[0]]);
+    for (uint32_t i : t) n[i] = n[i] + c;
+  }
+  const uint32_t first = uint32_t(out.m.positions.size() / 3);
+  for (size_t i = 0; i < at.size(); ++i) {
+    Point p;
+    p.p = at[i];
+    hold(p);
+    out.vertex(p, at[i], unit(n[i]), colour(at[i], i / N, i % N), mat);
+  }
+  for (const Tri& t : tris) out.m.indices.insert(out.m.indices.end(), {first + t[0], first + t[1], first + t[2]});
+}
+
 // A cap that covers the hair, which stands off the head by `hair_lift` metres
 // under it and is painted from vertex `hair_from` on, and a rucksack with its straps. Nothing where the design has none.
 void add_hat(Painter& out, const Design& d, const Human& h, double hair_lift, size_t hair_from, int level);
 void add_pack(Painter& out, const Design& d, const Human& h, const Shell& all, int level);
+
+// What gives clothes a past, on a body whose close clothes are cut already.
+struct Mending {
+  double patches = 0, soiled = 0;  // 0..1
+  // How dirt lies on cloth and leather there: more of it low down, on elbows and knees.
+  Colour soil(const Point& p, Colour c) const;
+  // Pieces of other stuff sewn over a garment where it wears through, with their stitches. `cloth`: 0 what is worn above, 1 on the legs.
+  void sew(Painter& out, const Shell& garment, const std::function<V3(const Point&)>& where, Colour near, int cloth, double s, const Material& mat, int level) const;
+};
+// Boots or shoes from the part of the skin that is in them, `where` it stands
+// off the foot: cap, counter, tongue, laces through eyelets, welt, sole and heel.
+void add_shoes(Painter& out, const Human& h, const Shell& feet, const std::function<V3(const Point&)>& where, Colour leather, double shaft, const Mending& mend, int level);
 
 // Adds the teeth of someone of that age and their gums.
 void grow_teeth(Painter& out, const Human& h, double age, int level);

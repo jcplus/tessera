@@ -8,51 +8,6 @@ namespace {
 
 constexpr double kTurn = 6.283185307179586;
 
-// Rows of places, each row closed on itself, joined to a skin and closed at
-// both ends. `hold` says what moves a place.
-template <class C, class H>
-void loft(Painter& out, const std::vector<std::vector<V3>>& rows, C colour, H hold, const Material& mat, bool first_end = true, bool last_end = true) {
-  const size_t R = rows.size(), N = rows[0].size();
-  std::vector<V3> n(R * N);
-  std::vector<Tri> tris;
-  std::vector<V3> at;
-  for (const auto& r : rows) at.insert(at.end(), r.begin(), r.end());
-  for (size_t r = 0; r + 1 < R; ++r)
-    for (size_t k = 0; k < N; ++k) {
-      const uint32_t a = uint32_t(r * N + k), b = uint32_t(r * N + (k + 1) % N), c = a + uint32_t(N), d = b + uint32_t(N);
-      tris.push_back({a, c, b}), tris.push_back({b, c, d});
-    }
-  for (const auto& [r, on] : {std::pair<size_t, bool>{0, first_end}, {R - 1, last_end}}) {
-    if (!on) continue;
-    V3 middle{};
-    for (const V3& p : rows[r]) middle = middle + p * (1.0 / double(N));
-    const uint32_t m = uint32_t(at.size());
-    at.push_back(middle), n.push_back({});
-    for (size_t k = 0; k < N; ++k) {
-      const uint32_t a = uint32_t(r * N + k), b = uint32_t(r * N + (k + 1) % N);
-      if (r) tris.push_back({a, m, b});
-      else tris.push_back({m, a, b});
-    }
-  }
-  // Outwards, whichever way the rows run.
-  double inside = 0;
-  for (const Tri& t : tris) inside += dot(at[t[0]] - at[0], cross(at[t[1]] - at[0], at[t[2]] - at[0]));
-  if (inside < 0)
-    for (Tri& t : tris) std::swap(t[1], t[2]);
-  for (const Tri& t : tris) {
-    const V3 c = cross(at[t[1]] - at[t[0]], at[t[2]] - at[t[0]]);
-    for (uint32_t i : t) n[i] = n[i] + c;
-  }
-  const uint32_t first = uint32_t(out.m.positions.size() / 3);
-  for (size_t i = 0; i < at.size(); ++i) {
-    Point p;
-    p.p = at[i];
-    hold(p);
-    out.vertex(p, at[i], unit(n[i]), colour(at[i], i / N, i % N), mat);
-  }
-  for (const Tri& t : tris) out.m.indices.insert(out.m.indices.end(), {first + t[0], first + t[1], first + t[2]});
-}
-
 double corner(double v, double k) { return std::copysign(std::pow(std::fabs(v), k), v); }
 
 }  // namespace
@@ -300,6 +255,68 @@ void add_pack(Painter& out, const Design& d, const Human& h, const Shell& all, i
   const auto over = [&](const Point& p) { return p.outer + p.n * (.0085 * s * std::pow(ramp(near(p), -.001, .006), .5) + .002 * s); };
   out.add(strap, over, [&](const Point& p, const V3&) { return cloth * ((near(p) < .0045 ? .6 : 1.1) * (1 + .3 * cloud(p.rest * 40))); }, canvas, true);
   out.hem(strap, over, [&](const Point& p) { return p.outer - p.n * (.001 * s); }, cloth * .5, canvas);
+
+  if (d.get("torch") < .5 || marks.size() <= 28)
+		return;
+  const Point* seat = nullptr;
+  double far = 1e9;
+	V3 mount = marks[28];
+	mount.x = -mount.x;
+	for (const Point& p : strap.p) {
+		const V3 o = p.rest - mount;
+		if (dot(o, o) < far) {
+			far  = dot(o, o);
+			seat = &p;
+		}
+	}
+  if (!seat) return;
+	// Millimetres in the clip frame. The top follows the slope of the strap.
+	const V3 ahead = unit(V3{0,.24,1});
+	const V3 up    = unit(V3{.14,1,-.24});
+	const V3 side  = cross(up,ahead);
+	const V3 base  = over(*seat) - up*.009;
+	const Material rubber{.65f,0,0,.24f}, alloy{.35f,.52f,0,.48f}, glass{.11f,0,0,.9f};
+	const Colour black = colour_of(0x16161a), graphite = colour_of(0x313035);
+	const int steps = level == 0 ? 5 : 2;
+	// A circular section is the limiting case of the rounded rectangle.
+	const auto plate = [&](double y, double w, double h, double radius, double back, double front,
+	                       double bevel, Colour color, const Material& surface) {
+		std::vector<std::vector<V3>> rows;
+		for (const auto [z,inset] : {std::pair{back,bevel}, {back+bevel,0.}, {front-bevel,0.}, {front,bevel}}) {
+			rows.emplace_back();
+			for (int quadrant=0; quadrant<4; ++quadrant) {
+				const double cx = (quadrant==0 || quadrant==3 ? 1 : -1)*(w*.5-radius);
+				const double cy = y+(quadrant<2 ? 1 : -1)*(h*.5-radius);
+				for (int k=0; k<=steps; ++k) {
+					if (k==steps && (quadrant%2 ? h : w)==2*radius)
+						continue;
+					const double angle = (quadrant+double(k)/steps)*kTurn/4;
+					const double x = cx+(radius-inset)*std::cos(angle);
+					const double v = cy+(radius-inset)*std::sin(angle);
+					rows.back().push_back(base+(side*x+up*v+ahead*z)*.001);
+				}
+			}
+		}
+		loft(out,rows,[&](V3,size_t,size_t){ return color; },to_chest,surface);
+	};
+
+	// Spring clip, grip pad, recessed seam and front cover.
+	plate(0,17,57,4,-3,3,.8,black,rubber);
+	plate(13,18,14,3,2,10,1,graphite,alloy);
+	plate(-22,14,8,2,2,7,.6,colour_of(0xe37e31),rubber);
+	plate(0,29,79,7,6,15,1.8,black,rubber);
+	plate(0,28,78,6.5,14.5,19,1.2,graphite,alloy);
+	// Recessed round optic, push button and narrow auxiliary LED strip.
+	plate(23,20,20,10,18,23,.9,black,alloy);
+	plate(23,16,16,8,22,23.6,.45,colour_of(0x96979c),alloy);
+	plate(23,13.5,13.5,6.75,23,24.5,.55,colour_of(0xf7faf4),glass);
+	plate(6,6.5,6.5,3.25,18,21,.6,black,rubber);
+	plate(-16,5.6,33,2.8,18,20,.45,black,alloy);
+	plate(-16,3.6,31,1.8,19.7,20.6,.25,colour_of(0xa5a698),glass);
+	if (level == 0)
+		for (int j=-2; j<=2; ++j)
+			plate(-16+6*j,2.6,3.6,.55,20.5,21,.15,colour_of(0xe8df88),glass);
+
 }
 
 }  // namespace tessera::body

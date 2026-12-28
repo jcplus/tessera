@@ -51,7 +51,9 @@ std::vector<V3> evenly(std::vector<V3> p, int count, bool closes, double& length
 // The body without its hair, which cloth would catch in.
 // Without what stands off the skin.
 Design bald(Design d) {
-  for (const char* n : {"hair", "beard", "mane", "tail", "hat", "hat_ears", "pack", "sleeve_width"})
+	// Collision uses the compact closed fitting shell, never the portrait.
+	if (d.type == "biped") d.values["female_base"] = 0;
+  for (const char* n : {"hair", "beard", "mane", "tail", "hat", "hat_ears", "pack", "torch", "sleeve_width"})
     if (d.values.count(n) || d.get(n) > 0) d.values[n] = 0;
   return d;
 }
@@ -68,6 +70,11 @@ Garment read_garment(const Json& j) {
   g.color = uint32_t(j.num("color", g.color)) & 0xffffff;
   g.length = j.num("length", 1), g.width = j.num("width", 1);
   if (!(g.length >= .4 && g.length <= 1.6) || !(g.width >= .5 && g.width <= 1.6)) throw Error("a garment's length must be 0.4..1.6 and its width 0.5..1.6 of the usual");
+	g.pleated = j.flag("pleated", false);
+	if (g.pleated && g.kind != "skirt")
+		throw Error("only a skirt can be pleated");
+  g.patches = j.num("patches", 0), g.soiled = j.num("soiled", 0);
+  if (!(g.patches >= 0 && g.patches <= 1) || !(g.soiled >= 0 && g.soiled <= 1)) throw Error("patches and soiled must be 0..1");
   return g;
 }
 
@@ -81,7 +88,9 @@ std::vector<Garment> read_garments(const Json& list) {
 
 Json describe(const Garment& g) {
   Json o = Json::object();
-  o["kind"] = g.kind, o["fabric"] = g.fabric, o["color"] = double(g.color), o["length"] = g.length, o["width"] = g.width;
+  o["kind"] = g.kind, o["fabric"] = g.fabric, o["color"] = double(g.color), o["length"] = g.length, o["width"] = g.width, o["patches"] = g.patches, o["soiled"] = g.soiled;
+	if (g.pleated)
+		o["pleated"] = true;
   return o;
 }
 
@@ -143,8 +152,20 @@ void sew(const Cloth& cloth, const std::vector<Garment>& worn, MeshBuilder& to) 
         at(r, k) = between(r >= 3 ? at(r - 3, k) : b * 2 - d, b, d, r + 3 < R ? at(r + 3, k) : d * 2 - b);
       }
     const uint32_t first = uint32_t(to.m.positions.size() / 3);
-    for (const V3& q : p) {
-      to.vertex(q.x, q.y, q.z, c);
+    // Dirt: blots all over, thicker towards the hem.
+    const auto soil = [&](double r, double k, const double* from, double* out) {
+      const double t = kPi * 2 * k / C, u = r / (R - 1);
+      const V3 q{std::cos(t) * 5, std::sin(t) * 5, u * 6};
+      const double blot = eased((noise3(q * .8 + V3{3, 9, 1}) * .6 + noise3(q * 2.7) * .4 - .42) / .24), hem = eased((u - .45) / .55 + .5 * (noise3(q * 1.6) - .5));
+      const double much = clamp(w.soiled * (.12 + .45 * blot + .62 * hem) * (.75 + .5 * noise3(q * 9)), 0, .72), grey = (from[0] + from[1] + from[2]) / 3;
+      const double mud[3] = {.062, .053, .041};
+      for (int i = 0; i < 3; ++i) out[i] = (from[i] + (grey - from[i]) * .25 * w.soiled) * (1 - much) + mud[i] * much;
+    };
+    for (size_t i = 0; i < p.size(); ++i) {
+      const V3& q = p[i];
+      double tint[3] = {c[0], c[1], c[2]};
+      if (w.soiled > 0) soil(double(int(i) / C), double(int(i) % C), c, tint);
+      to.vertex(q.x, q.y, q.z, tint);
       to.m.materials.insert(to.m.materials.end(), {m.roughness, m.metal, m.sheen, m.specular});
     }
     for (int r = 0; r + 1 < R; ++r)
@@ -153,6 +174,61 @@ void sew(const Cloth& cloth, const std::vector<Garment>& worn, MeshBuilder& to) 
         if ((r + k) & 1) to.m.indices.insert(to.m.indices.end(), {a, d, b, b, d, e});
         else to.m.indices.insert(to.m.indices.end(), {a, d, e, a, e, b});
       }
+    // Patches lie on it with their stitches, in cells of the sheet.
+    const auto on = [&](double r, double k) {
+      const double y = clamp(r, 0, R - 1.001), x = g.closed ? k - C * std::floor(k / C) : clamp(k, 0, C - 1.001);
+      const int i = int(y), j = int(x) % C, j1 = g.closed ? (j + 1) % C : std::min(j + 1, C - 1);
+      const double a = y - i, b = x - std::floor(x);
+      return (at(i, j) * (1 - b) + at(i, j1) * b) * (1 - a) + (at(i + 1, j) * (1 - b) + at(i + 1, j1) * b) * a;
+    };
+    const int many = R > 12 && C > 12 ? int(std::lround(w.patches * 7)) : 0;
+    const auto dice = [](int i, int k) { const double v = std::sin((i * 11 + k) * 12.9898 + 2.7) * 43758.5453; return v - std::floor(v); };
+    static const double tones[4][3] = {{.190, .210, .160}, {.300, .210, .125}, {.150, .175, .225}, {.290, .270, .230}};
+    V3 centre{};
+    for (const V3& q : p) centre = centre + q * (1. / double(p.size()));
+    for (int i = 0; i < many; ++i) {
+      const double r0 = R * (.34 + .46 * dice(i, 1)), k0 = C * ((i + .6 * dice(i, 2)) / many), high = 2.3 + 1.9 * dice(i, 3), wide = 2.1 + 1.8 * dice(i, 4), lean = (dice(i, 5) - .5) * .7;
+      const auto spot = [&](double x, double y) { return Vec2{k0 + x * std::cos(lean) - y * std::sin(lean), r0 + x * std::sin(lean) + y * std::cos(lean)}; };
+      const auto lifted = [&](double x, double y, double by) {
+        const Vec2 q = spot(x, y);
+        const V3 o = on(q.z, q.x);
+        V3 n = unit(cross(on(q.z + .6, q.x) - on(q.z - .6, q.x), on(q.z, q.x + .6) - on(q.z, q.x - .6)));
+        if (g.closed && dot(n, V3{o.x - centre.x, 0, o.z - centre.z}) < 0) n = n * -1;
+        return o + n * by;
+      };
+      constexpr int kSide = 7;
+      const uint32_t start = uint32_t(to.m.positions.size() / 3);
+      const auto dot4 = [&](V3 q, const double* tint, float sheen) { to.vertex(q.x, q.y, q.z, tint), to.m.materials.insert(to.m.materials.end(), {.92f, 0.f, sheen, .15f}); };
+      for (int y = 0; y < kSide; ++y)
+        for (int x = 0; x < kSide; ++x) {
+          const double u = 2. * x / (kSide - 1) - 1, v = 2. * y / (kSide - 1) - 1, ragged = 1 + .05 * std::sin(7 * u + 5 * v + i);
+          const bool rim = !x || !y || x == kSide - 1 || y == kSide - 1;
+          double tint[3];
+          soil(spot(u * wide, v * high).z, spot(u * wide, v * high).x, tones[(i + 1) % 4], tint);
+          for (double& t : tint) t *= rim ? .7 : 1;
+          dot4(lifted(u * wide * ragged, v * high * ragged, rim ? .0012 : .0032), tint, .30f);
+        }
+      for (int y = 0; y + 1 < kSide; ++y)
+        for (int x = 0; x + 1 < kSide; ++x) {
+          const uint32_t a = start + uint32_t(y * kSide + x), b = a + 1, d = a + kSide, e = d + 1;
+          to.m.indices.insert(to.m.indices.end(), {a, d, e, a, e, b});
+        }
+      const double thread[3] = {.42, .38, .30}, round = 4 * (wide + high);
+      const int stitches = int(round / .62);
+      for (int k = 0; k < stitches; ++k) {
+        double t = (k + .3 * dice(k, i)) / stitches * round;
+        Vec2 e{}, go{};
+        if (t < 2 * wide) e = {t - wide, high}, go = {0, 1};
+        else if ((t -= 2 * wide) < 2 * high) e = {wide, high - t}, go = {1, 0};
+        else if ((t -= 2 * high) < 2 * wide) e = {wide - t, -high}, go = {0, -1};
+        else t -= 2 * wide, e = {-wide, t - high}, go = {-1, 0};
+        const double in = .34 + .1 * dice(k, 1), off = .22 + .12 * dice(k, 2), half = .055, askew = .16 * (dice(k, 3) - .4);
+        const uint32_t s0 = uint32_t(to.m.positions.size() / 3);
+        for (const auto& [far, lift_] : {std::pair{-in, .0044}, std::pair{0., .0052}, std::pair{off, .0020}})
+          for (const double side : {-half, half}) dot4(lifted(e.x + go.x * far + go.z * (side + askew * far), e.z + go.z * far - go.x * (side + askew * far), lift_), thread, .30f);
+        for (uint32_t q : {0u, 2u}) to.m.indices.insert(to.m.indices.end(), {s0 + q, s0 + q + 2, s0 + q + 3, s0 + q, s0 + q + 3, s0 + q + 1});
+      }
+    }
   }
   to.m.double_sided = true;
 }
@@ -410,7 +486,7 @@ void Outfit::hang(const Garment& g) {
     edge(round, false, about);
     for (int r = before; r < before + round; ++r) hold(first + r * cols, cloth_.at()[size_t(first + r * cols)]);
   } else if (g.kind == "skirt") {
-    const int rows = 16, cols = 32;
+    const int rows = 16, cols = g.pleated ? 48 : 32;
     // Its band lies on the skin.
     const auto off = [](int r) { return std::min(kSkin, .003 + .003 * r); };
     std::vector<V3> line;
@@ -450,17 +526,23 @@ void Outfit::hang(const Garment& g) {
     for (int r = 1; r < rows; ++r) {
       const double flare = r > hip ? std::max(0., W - upright[size_t(hip)]) * (r - hip) / (rows - 1 - hip) : 0;
       about.push_back(std::max(about.back(), upright[size_t(std::min(r, hip))] + flare));
+		// Eight repeats with six samples each. Ease the ridges away from
+		// the waist, fitting their depth to the available length of cloth.
+		constexpr double ridge[] = {1, .72, -.7, -1, -.72, .7};
+		const double u = std::clamp((double(r) / (rows - 1) - .16) / .25, 0., 1.);
+		const double amplitude = .045 * size_ * u * u * (3 - 2 * u);
       const auto fold = [&](double deep) {
         double sum = 0;
         for (int c = 0; c < cols; ++c) {
           const V3 p = plain[size_t(r * cols + c)];
           const double turn = 2 * kPi * c / cols, behind = std::max(0., std::cos(turn));
-          hung[size_t(r * cols + c)] = p - unit(V3{p.x, 0, p.z - spine.z}) * (deep * behind * (1 + std::cos(kFolds * turn)) / 2);
+					const double offset = g.pleated ? ridge[c % 6] : -behind * (1 + std::cos(kFolds * turn)) / 2;
+					hung[size_t(r * cols + c)] = p + unit(V3{p.x, 0, p.z - spine.z}) * (deep * offset);
         }
         for (int c = 0; c < cols; ++c) sum += len(hung[size_t(r * cols + (c + 1) % cols)] - hung[size_t(r * cols + c)]);
         return sum;
       };
-      double lo = 0, hi = .15;
+      double lo = 0, hi = g.pleated ? amplitude : .15;
       for (int k = 0; k < 20; ++k) (fold((lo + hi) / 2) < about.back() ? lo : hi) = (lo + hi) / 2;
       fold(lo);
       for (int c = 0; c < cols; ++c) {
@@ -474,7 +556,7 @@ void Outfit::hang(const Garment& g) {
       return Vec2{len(hung[size_t(r * cols + (c + 1) % cols)] - hung[size_t(r * cols + c)]), step * r};
     }, [&](int r, int c) {
       return hung[size_t(r * cols + c)];
-    }, f, true, false);
+    }, f, true, false, g.pleated ? 6 : 0);
     for (int r = 0; r < rows; ++r)
       for (int c = 0; c < cols; ++c) cloth_.near(first + r * cols + c, off(r));
     edge(cols, true, top);

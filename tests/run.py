@@ -953,10 +953,128 @@ def gpu_lamps_match_cpu():
     shots = []
     for device in ("cpu", "gpu"):
         with night_town(device) as w:
+            w.call("physics.add", position=[64, 14, 50], size=[.2, .2, .2], pinned=True, lamps=[dict(at=[0, 0, 0], way=[0, -.8, 1], beam=[12, 40], cast=60, reach=60, size=[0, 0])])
             seen = sky_shot(w, target=[64, 2, 64], distance=45, pitch=25, yaw=40, fov=50, supersample=3)[0]
             shots.append([c for row in seen for p in row for c in p])
     off = [abs(a - b) for a, b in zip(*shots)]
     assert max(shots[0]) > 200 and sum(off) / len(off) < 2 and sum(v > 24 for v in off) < .025 * len(off), (sum(off) / len(off), sum(v > 24 for v in off) / len(off))
+
+
+def lamp_yard(device="cpu", lamps=24, bare=False):
+    """Lamps over level ground among walls and things the size of cars: the world, the ground, the boxes, the lamps."""
+    w = Tessera(size=65, seed=5, device=device)
+    w.call("terrain.generate", amplitude=0)
+    fair_sky(w, cloud=1, wind_speed=0, hour=0)
+    ground, boxes, at = w.channel("terrain.height")[0][0], [], []
+    for i in range(0 if bare else 6):
+        for size, x, z in (([4, 3, .3], 12 + 8 * i, 26), ([1.8, 1.5, 4.2], 12 + 8 * i, 38)):
+            w.call("physics.add", shape="box", size=size, position=[x, ground + size[1] / 2, z], pinned=True)
+            boxes.append([(c - s / 2, c + s / 2) for c, s in zip((x, ground + size[1] / 2, z), size)])
+    for i in range(lamps):
+        at.append([8 + i % 8 * 7, ground + 3.5 + i % 3 * .8, 20 + i // 8 * 12])
+        w.call("physics.add", shape="box", size=[.2, .2, .2], position=at[-1], pinned=True, lamps=[dict(at=[0, 0, 0], cast=2, reach=14, size=[.1, .1])])
+    return w, ground, boxes, at
+
+
+def ray_meets(a, b, boxes):
+    for box in boxes:
+        near, far = 0, 1
+        for p, q, (low, high) in zip(a, b, box):
+            if abs(q - p) < 1e-12:
+                if not low < p < high:
+                    near = 2
+                continue
+            s, t = sorted(((low - p) / (q - p), (high - p) / (q - p)))
+            near, far = max(near, s), min(far, t)
+        if near < far:
+            return True
+    return False
+
+
+@test
+def lamp_shadows_lie_where_traced_rays_put_them():
+    w, ground, boxes, at = lamp_yard()
+    with w:
+        r = w.call("render.lampshades")
+        table, (_, comps, _) = w.view("render.lampshade")
+        turns, along = r["round"], r["along"]
+        assert len(r["lamps"]) == 24 and comps == 2 and len(table) == 24 * turns * along * 2
+        dice, dark, wrong = random.Random(2), 0, 0
+        for k, lamp in enumerate(r["lamps"]):
+            (lx, ly, lz), reach = lamp["at"], lamp["reach"]
+            lit = lambda x, z: not ray_meets((x, ground + .001, z), (lx, ly, lz), boxes)
+            behind = 0
+            for _ in range(2500):
+                d, a = reach * .98 * math.sqrt(dice.random()), dice.random() * 2 * math.pi
+                x, z = lx + d * math.cos(a), lz + d * math.sin(a)
+                if any(b[0][0] <= x <= b[0][1] and b[2][0] <= z <= b[2][1] for b in boxes):
+                    continue
+                cell = ((k * turns + int(a / (2 * math.pi) * turns) % turns) * along + int(d / reach * along)) * 2
+                seen, true = ground + .03 - ly >= table[cell + (2 if d > table[cell + 1] else 0)] * d, lit(x, z)
+                behind += not true
+                if seen != true:  # then the true edge must be within a tenth of a metre
+                    wrong += all(lit(x + .1 * math.cos(q * math.pi / 8), z + .1 * math.sin(q * math.pi / 8)) == true for q in range(16))
+            assert behind > 20, (k, behind)
+            dark += behind
+        assert dark > 3000 and wrong == 0, (dark, wrong)
+        # Asked again, only the lamps near what has moved have another table.
+        assert not any(l["changed"] for l in w.call("render.lampshades")["lamps"])
+        w.call("physics.add", shape="box", size=[1, 1, 1], position=[at[0][0], ground + .5, at[0][2] - 13], pinned=True)
+        again = w.call("render.lampshades")["lamps"]
+        for l in again:
+            away = math.hypot(max(abs(l["at"][0] - at[0][0]) - .5, 0), max(abs(l["at"][2] - at[0][2] + 13) - .5, 0))
+            assert l["changed"] == (away < l["reach"]), (l, away)
+        assert any(l["changed"] for l in again) and not all(l["changed"] for l in again)
+        # Where a lamp stays and what stands about it moves, the shadow goes along.
+        one = dict(at=[32, ground + 4, 50], reach=8)
+        free = w.call("render.lampshades", lamps=[one]) and max(w.view("render.lampshade")[0][::2])
+        w.call("physics.add", shape="box", size=[1, 2, 1], position=[35, ground + 1, 50], pinned=True)
+        w.call("render.lampshades", lamps=[one])
+        row = w.view("render.lampshade")[0][:along * 2:2]
+        assert row[int(3.6 / 8 * along)] > -2 / 2.6 and free < -4 / 8.1 * .9, (row[int(3.6 / 8 * along)], free)
+        for bad in (dict(lamps=[dict(at=[1, 2], reach=3)]), dict(lamps=[dict(at=[1, 2, 3], reach=0)]), dict(lamps=3), dict(most=0)):
+            try:
+                w.call("render.lampshades", **bad)
+                raise AssertionError("took %s" % bad)
+            except TesseraError:
+                pass
+
+
+@test
+def pictures_show_the_shadows_of_every_lamp():
+    pictures = []
+    for device, bare in (("cpu", True), ("cpu", False), ("gpu", False)):
+        w, ground, boxes, at = lamp_yard(device if device == "cpu" else "auto", bare=bare)
+        with w:
+            if device == "gpu" and w.call("devices")["in_use"] != "gpu":
+                continue
+            view = dict(target=[32, ground, 32], projection="orthographic", pitch=90, yaw=0, distance=60, width=325, height=325, supersample=1, occlusion=0, exposure=1, fog=0)
+            rows, _ = sky_shot(w, **view)
+            pictures.append(rows)
+            again, _ = sky_shot(w, **view)
+            assert again == rows
+    # What the boxes take of the light is what the rays say.
+    empty, rows = pictures[:2]
+    def light(x, z, stands):
+        s = 0
+        for lx, ly, lz in at:
+            d = math.dist((x, ground, z), (lx, ly, lz)) ** 2
+            if d < 196 and not ray_meets((x, ground + .001, z), (lx, ly, lz), stands):
+                s += ((ly - ground) / math.sqrt(d) + .12) / 1.12 * (1 - d * d / 196 ** 2) ** 2 / (d + .5)
+        return s
+    pairs = []
+    for j in range(60, 260, 5):
+        for i in range(40, 290, 5):
+            x, z = (i + .5) / 325 * 65 - .5, (j + .5) / 325 * 65 - .5
+            if any(b[0][0] - .3 <= x <= b[0][1] + .3 and b[2][0] - .3 <= z <= b[2][1] + .3 for b in boxes) or any(math.hypot(x - l[0], z - l[2]) < .4 for l in at):
+                continue
+            pairs.append((light(x, z, boxes) / light(x, z, []), linear([[rows[j][i]]]) / linear([[empty[j][i]]])))
+    mx, my = (sum(p[k] for p in pairs) / len(pairs) for k in (0, 1))
+    like = sum((a - mx) * (b - my) for a, b in pairs) / math.sqrt(sum((a - mx) ** 2 for a, _ in pairs) * sum((b - my) ** 2 for _, b in pairs))
+    assert min(b for _, b in pairs) < .7 and like > .97, (like, min(b for _, b in pairs))
+    if len(pictures) == 3:
+        off = [abs(a - b) for one, two in zip(*pictures[1:]) for p, q in zip(one, two) for a, b in zip(p, q)]
+        assert sum(off) / len(off) < 1.5 and sum(v > 24 for v in off) < .02 * len(off), (sum(off) / len(off), sum(v > 24 for v in off) / len(off))
 
 
 @test
@@ -1492,6 +1610,57 @@ def strands(w, rope):
 
 
 @test
+def twisted_ropes_are_round_about_their_middle_and_parts_of_water_come_alone():
+    with Tessera(size=33) as w:
+        w.call("terrain.reset")
+        w.call("weather.set", wind_speed=0, wind_dir=0)
+        w.call("physics.rope", anchor=[4, 12, 8], anchor_b=[12, 12, 8], length=8, radius=.05, laid=3)
+        w.call("physics.rope", anchor=[4, 12, 20], anchor_b=[12, 12, 20], length=8, radius=.05)
+        w.call("present", engines=["physics"], eye=[8, 12, 9])
+        at = w.view("physics.ropes", "positions")[0]
+        rows = [tuple(at[i:i + 3]) for i in range(0, len(at), 3)]
+        for z, least in ((8, .268), (20, 1)):  # three strands meet at that share of the way out
+            far = [math.hypot(p[1] - 12, p[2] - z) for p in rows if abs(p[2] - z) < 1 and abs(p[0] - 8) < 3.9]
+            assert far and max(far) < .0502 and abs(min(far) - .05 * least) < 4e-4, (z, min(far), max(far))
+        names = lambda **k: [m["name"] for m in w.call("present", engines=["hydro"], **k)["meshes"]]
+        w.call("hydro.rain", depth=.3), w.tick(.1)
+        assert "water" not in names(meshes=["water.*"]) and "water" in names()
+
+
+@test
+def ropes_that_hardly_move_for_the_eye_stay_as_drawn():
+    eye, pixel, parts = [8, 11, 20], .0016, ("physics.ropes", "physics.feelers")
+    with Tessera(size=33) as kept, Tessera(size=33) as true:
+        for w in (kept, true):
+            w.call("terrain.reset")
+            w.call("weather.set", wind_speed=2, wind_dir=0)
+            w.call("physics.rope", anchor=[4, 12, 8], anchor_b=[12, 12, 8], length=10, radius=.05, laid=3)
+            w.call("physics.rope", anchor=[20, 12, 8], length=5, radius=.02, way=[1, 0, 0], frill=8)
+            w.call("simulate", seconds=20)
+        for bad in ({"pixel": .001}, {"eye": eye, "pixel": 1}, {"eye": eye, "pixel": "x"}):
+            try:
+                kept.call("present", **bad)
+                raise AssertionError(bad)
+            except TesseraError:
+                pass
+        same, last = 0, None
+        for _ in range(60):
+            for w, more in ((kept, {"pixel": pixel}), (true, {})):
+                w.tick(1 / 60), w.call("present", engines=["physics"], eye=eye, **more)
+            a, b = ({m: list(w.view(m, "positions")[0]) for m in parts} for w in (kept, true))
+            same += a["physics.ropes"] == last
+            last = a["physics.ropes"]
+            for m in parts:
+                assert len(a[m]) == len(b[m])
+                for i in range(0, len(b[m]), 3):
+                    assert math.dist(a[m][i:i + 3], b[m][i:i + 3]) <= .5 * pixel * math.dist(b[m][i:i + 3], eye) + 1e-6
+        assert 20 < same < 60, same  # most of the time it need not be made anew
+        # Without a pixel only what lies still is kept, and one made anew is seen as it is.
+        kept.call("present", engines=["physics"], eye=eye)
+        assert list(kept.view("physics.ropes", "positions")[0]) == b["physics.ropes"]
+
+
+@test
 def ropes_hang_trail_and_hold():
     def long_(p):
         return sum(math.dist(a, b) for a, b in zip(p, p[1:]))
@@ -1548,6 +1717,320 @@ def ropes_hang_trail_and_hold():
         w.call("simulate", seconds=8)
         for x, y, z in strands(w, over):
             assert y > .015 and not (15.02 < x < 16.98 and 15.02 < z < 16.98 and y < 3.98), (x, y, z)
+
+
+@test
+def textures_repeat_without_a_seam():
+    with Tessera(size=17) as w:
+        kinds = w.call("render.texture", list=True)
+        n = 128
+        for kind in kinds:
+            told = w.call("render.texture", kind=kind, size=n)
+            rows, (count, comps, _) = w.view("render.texture")
+            assert count == n * n and comps == 8 and told["span"] == kinds[kind]["span"], (kind, count, comps)
+            v = list(rows)
+            at = lambda x, y, c: v[((y % n) * n + x % n) * 8 + c]  # noqa: E731
+            assert all(0 <= v[i * 8 + c] <= 1 for i in range(n * n) for c in (0, 1, 2, 3, 6, 7)), kind
+            # Across its sides it changes no more than elsewhere.
+            step = lambda x: sum(abs(at(x + 1, y, 3) - at(x, y, 3)) for y in range(n)) / n  # noqa: E731
+            inside = sorted(step(x) for x in range(n - 1))
+            assert step(n - 1) <= inside[-1] * 1.2 + 1e-6, (kind, step(n - 1), inside[-1])
+            # The slopes are those of the heights.
+            per = told["relief"] * n / told["span"] / 2
+            assert all(abs((at(x + 1, y, 3) - at(x - 1, y, 3)) * per - at(x, y, 4)) < 1e-5 for x in range(0, n, 7) for y in range(0, n, 5)), kind
+            w.call("render.texture", kind=kind, size=n)
+            assert list(w.view("render.texture")[0]) == v, "the same again"
+        for bad in ({"kind": "cheese"}, {"kind": "rust", "size": 8}):
+            try:
+                w.call("render.texture", **bad)
+                raise AssertionError(bad)
+            except RuntimeError:
+                pass
+
+
+@test
+def ropes_are_laid_and_feelers_float():
+    with Tessera(size=33) as w:
+        w.call("terrain.reset")
+        w.call("weather.set", wind_speed=0, wind_dir=0)
+        # Seen from near by a laid rope shows its strands: grooves between rounds that wind about it.
+        laid = w.call("physics.rope", anchor=[8, 12, 8], length=4, radius=.2, laid=3, segments=8)["id"]
+        w.call("simulate", seconds=1)
+        w.call("present", eye=[10, 10, 8])
+        name = next(m["name"] for m in w.call("present", eye=[10, 10, 8])["meshes"] if m["name"].endswith("physics.ropes"))
+        rows, (count, comps, _) = w.view(name, "positions")
+        ring = [tuple(rows[i * comps:i * comps + 3]) for i in range(count // 2 // 15 * 15, count // 2 // 15 * 15 + 45)]
+        out = []
+        for k in range(3):
+            q = ring[k * 15:k * 15 + 15]
+            mid = [sum(p[a] for p in q) / 15 for a in range(3)]
+            out.append([math.dist(p, mid) for p in q])
+        assert max(out[0]) > .19 and min(out[0]) < .16, out[0]
+        coarse = w.call("present", eye=[4000, 10, 8])["meshes"]
+        name = next(m["name"] for m in coarse if m["name"].endswith("physics.ropes"))
+        assert w.view(name, "positions")[1][0] < count, "far off it is a plain cord"
+        w.call("physics.rope", remove=laid)
+        # What floats keeps the bow it grew with; a cord of the same length hangs straight.
+        cord = w.call("physics.rope", anchor=[8, 20, 8], length=8, segments=48, radius=.02)["id"]
+        feeler = w.call("physics.rope", anchor=[20, 20, 20], length=8, segments=48, radius=.02, lift=.97, stiff=.4, curl=.2, swirl=.35, taper=.8)["id"]
+        names = [m["name"] for m in w.call("present", engines=["physics"])["meshes"]]
+        assert any(m.endswith("physics.ropes") for m in names) and any(m.endswith("physics.feelers") for m in names), names
+        w.call("simulate", seconds=20)
+        reach = lambda p: math.dist(p[0], p[-1]) / sum(math.dist(a, b) for a, b in zip(p, p[1:]))  # noqa: E731
+        was = strands(w, feeler)
+        assert reach(strands(w, cord)) > .99 and .4 < reach(was) < .97, (reach(strands(w, cord)), reach(was))
+        w.call("simulate", seconds=4)
+        assert max(math.dist(p, q) for p, q in zip(was, strands(w, feeler))) > .1, "eddies stir it"
+        state = w.call("save")
+        w.tick(.05)
+        with Tessera() as v:
+            v.call("load", data=state)
+            v.tick(.05)
+            assert max(math.dist(p, q) for p, q in zip(strands(v, feeler), strands(w, feeler))) < 1e-3
+        had = len(record(w, "physics.ropes"))
+        for bad in (dict(laid=1), dict(laid=9), dict(laid=3, frill=4), dict(lift=2), dict(taper=-1), dict(swirl=99)):
+            try:
+                w.call("physics.rope", anchor=[9, 9, 9], length=2, **bad)
+                raise AssertionError("accepted %s" % bad)
+            except TesseraError:
+                assert len(record(w, "physics.ropes")) == had
+
+
+@test
+def steps_raise_waves_in_a_puddle():
+    n = 33
+
+    def basin(w):
+        heights = [1.0 - .25 * max(0, 1 - math.hypot(x - 16, z - 16) / 9) for z in range(n) for x in range(n)]
+        w.call("terrain.reset", size=n)
+        w.call("terrain.set", heights=heights)
+        w.call("weather.set", wind_speed=0, rain=0)
+        w.call("hydro.fill", x=16, z=16, level=.93)
+
+    with Tessera(size=n) as w:
+        basin(w)
+        who = w.call("physics.add", shape="capsule", radius=.2, height=.92, upright=True, position=[13, 1.6, 16])["id"]
+        for bad in (dict(), dict(x=1), dict(x=1, z=1, size=1), dict(x=1, z=1, cell=.01), dict(x=1, z=1, size=60, cell=.05)):
+            try:
+                w.call("hydro.ripples", **bad)
+                raise AssertionError("accepted %s" % bad)
+            except TesseraError:
+                pass
+        w.call("hydro.ripples", follow=who, size=10, cell=.08)
+        w.call("simulate", seconds=15)
+
+        def field():
+            rows, (count, comps, _) = w.view("hydro.ripples")
+            assert comps == 2
+            return rows[0:count * 2:2], rows[1:count * 2:2]
+        up, deep = field()
+        assert max(abs(v) for v in up) < 2e-3, "still water lies still"
+        assert .1 < max(deep) < .25 and min(deep) == 0, "it has a rim"
+        # The rim runs through the cells of the grid, not along them.
+        side = int(math.sqrt(len(deep)))
+        widths = {sum(d > 0 for d in deep[j * side:(j + 1) * side]) for j in range(side // 3, side * 2 // 3)}
+        assert len(widths) > 12, widths
+        w.call("physics.walk", bodies=[who], velocity=[2, 0], accel=9)
+        most, drops = 0, 0
+        for _ in range(30):
+            w.tick(1 / 15)
+            up, deep = field()
+            most = max(most, max(abs(v) for v in up))
+            drops = max(drops, w.view("hydro.drops")[1][0])
+            assert all(d > 0 or u == 0 for u, d in zip(up, deep)), "no wave on dry ground"
+        assert most > .008 and drops > 3, (most, drops)
+        state = w.call("save")
+        w.tick(1 / 15)
+        with Tessera() as v:
+            v.call("load", data=state)
+            v.tick(1 / 15)
+            assert max(abs(a - b) for a, b in zip(v.view("hydro.ripples")[0], w.view("hydro.ripples")[0])) < 1e-3
+        w.call("physics.walk", bodies=[who], velocity=[0, 0], accel=9)
+        w.call("simulate", seconds=14)
+        assert max(abs(v) for v in field()[0]) < most / 8, "it dies away"
+        w.call("hydro.ripples", remove=True)
+        assert w.view("hydro.ripples") is None
+
+
+@test
+def what_falls_into_a_pool_throws_up_a_crown():
+    n = 33
+    with Tessera(size=n) as w:
+        w.call("terrain.reset", size=n)
+        w.call("terrain.set", heights=[1.0] * (n * n))
+        w.call("weather.set", wind_speed=0, rain=0)
+        w.call("channel", name="hydro.depth", values=[.5] * (n * n))
+        w.call("hydro.edge", side="all", kind="wall")
+        w.call("hydro.ripples", x=16, z=16, size=6, cell=.04)
+        w.tick(1 / 60)
+        w.call("physics.add", shape="sphere", radius=.16, position=[16, 2.2, 16])
+        side, films, drops, foam, dip, rise, light, saved = 150, [], 0, 0, 0, 0, [], None
+        for turn in range(70):
+            w.tick(1 / 60)
+            up, gleam = w.view("hydro.ripples")[0], w.view("hydro.gleam")[0]
+            up, sun, white = up[0:side * side * 2:2], gleam[0:side * side * 2:2], gleam[1:side * side * 2:2]
+            dip, rise, foam, drops = min(dip, min(up)), max(rise, max(up)), max(foam, max(white)), max(drops, w.view("hydro.drops")[1][0])
+            # Light is moved about and neither made nor lost.
+            assert abs(sum(sun) / len(sun) - 1) < .01, sum(sun) / len(sun)
+            light.append(max(sun))
+            rows, (count, comps, _) = w.view("hydro.film")
+            whole = sum(rows[k * 7 + 6] > 0 for k in range(count))
+            if whole:
+                films.append((max(rows[k * 7 + 1] for k in range(count) if rows[k * 7 + 6] > 0), whole))
+            if whole and len(films) == 8:
+                mesh = next(m for m in w.call("present", engines=["hydro"])["meshes"] if m["name"].endswith("water.film"))
+                at, faces = w.view(mesh["name"], "positions")[0], w.view(mesh["name"], "indices")[0]
+                edges = {}
+                for k in range(0, len(faces), 3):
+                    a, b, c = faces[k:k + 3]
+                    for e in ((a, b), (b, c), (c, a)):
+                        edges[e] = edges.get(e, 0) + 1
+                shared = sum((b, a) in edges for a, b in edges)
+                assert max(edges.values()) == 1 and shared > .8 * len(edges), "one sheet, not loose pieces"
+                assert len(at) and all(math.isfinite(v) for v in at)
+                saved = w.call("save")
+                w.tick(1 / 60)
+                with Tessera() as v:
+                    v.call("load", data=saved)
+                    v.tick(1 / 60)
+                    for name in ("hydro.ripples", "hydro.film", "hydro.drops"):
+                        assert w.view(name)[1][:2] == v.view(name)[1][:2], name
+                        assert max(abs(a - b) for a, b in zip(v.view(name)[0], w.view(name)[0])) < 1e-3, name
+        assert saved and films[-1][1] < max(f[1] for f in films) / 3, "it tears"
+        assert max(f[0] for f in films) > 1.62 and len(films) < 30, films
+        assert dip < -.05 and rise > .06 and foam > .5 and drops > 100, (dip, rise, foam, drops)
+        assert light[0] < 1.001 and max(light) > 2, "the waves gather light"
+        # The ring runs as fast across the grid as along it.
+        def far(dx, dz):
+            line = [up[(75 + round(dz * k)) * side + 75 + round(dx * k)] for k in range(20, 70)]
+            return 20 + max(range(50), key=lambda k: line[k])
+        reach = [far(math.cos(a * math.pi / 4), math.sin(a * math.pi / 4)) for a in range(8)]
+        assert max(reach) - min(reach) <= 6, reach
+
+
+@test
+def the_rim_of_a_thin_puddle_does_not_jump():
+    n = 48
+
+    # The live renderer draws water where the level at rest is above the fine bed.
+    def rim(level, land, x, z):
+        i, j, u, v = int(x), int(z), x - int(x), z - int(z)
+        top = known = bed = 0
+        for a, b, w in ((0, 0, (1 - u) * (1 - v)), (1, 0, u * (1 - v)), (0, 1, (1 - u) * v), (1, 1, u * v)):
+            k = (j + b) * n + i + a
+            bed += w * land[k]
+            if level[k] > -1e5:
+                top, known = top + w * level[k], known + w
+        return top / known - bed if known > .02 else -1
+
+    with Tessera(size=n) as w:
+        w.call("terrain.reset", size=n)
+        w.call("terrain.set", heights=[1 + .0015 * math.hypot(x - 24, z - 24) for z in range(n) for x in range(n)])
+        w.call("weather.set", wind_speed=0, rain=0)
+        w.call("hydro.ripples", x=24, z=24, size=6, cell=.1)
+        land, last, jumps = w.channel("terrain.height")[0], None, []
+        spots = [(3 + .37 * a, 3 + .41 * b) for a in range(110) for b in range(100)]
+        # A film of about two centimetres that wavers by a millimetre here and there.
+        dice = random.Random(3)
+        for turn in range(12):
+            w.call("channel", name="hydro.depth", values=[max(0, .034 - .0012 * math.hypot(x - 24, z - 24) + dice.uniform(-.0015, .0015)) for z in range(n) for x in range(n)])
+            w.tick(.51)
+            level = w.channel("hydro.still")[0]
+            now = [rim(level, land, x, z) for x, z in spots]
+            if last:
+                jumps.append(max(abs(a - b) for a, b in zip(now, last) if max(a, b) > -.06))
+            last = now
+        assert max(now) > .005, max(now)
+        assert max(jumps[2:]) < .02, jumps
+
+
+@test
+def hair_hangs_streams_and_stays_out_of_the_head():
+    def hair(w, eye=(8, 1.5, 12)):
+        name = next(m["name"] for m in w.call("present", engines=["people"], eye=list(eye))["meshes"] if "people.hair" in m["name"])
+        rows, (count, comps, _) = w.view(name, "positions")
+        return [tuple(rows[i * 3:i * 3 + 3]) for i in range(0, count, 7)], count, len(w.view(name, "tangents")[0]), len(w.view(name, "indices")[0]) // 3
+
+    mean = lambda p, k: sum(q[k] for q in p) / len(p)  # noqa: E731
+    counts = {}
+    for style in ("strands", "cards", "tufts"):
+        with Tessera(size=17) as w:
+            w.call("weather.set", wind_speed=0, wind_dir=0, rain=0)
+            w.call("people.looks", bodies=[dict(archetype="biped", params=dict(sex=1, age=20, hair=.8))])
+            w.call("people.spawn", x=8, z=8, count=1)
+            w.call("people.hold", person=0, clip="idle", yaw=0)
+            w.call("people.groom", person=0, style=style, length=.35, fringe=.3)
+            for _ in range(60):
+                w.tick(1 / 30)
+            calm, counts[style], tangents, faces = hair(w)
+            assert tangents == counts[style] * 3 and faces > 500
+            r = w.call("people.groom", person=0, report=True)
+            assert r["guides"] >= 100 and r["sunk"] < .004 and r["stretch"] < .12, (style, r)
+            w.call("weather.set", wind_speed=11, wind_dir=0)
+            for _ in range(30):
+                w.tick(1 / 30)
+            blown = hair(w)[0]
+            r = w.call("people.groom", person=0, report=True)
+            assert mean(blown, 0) > mean(calm, 0) + .012 and r["sunk"] < .008 and r["stretch"] < .15, (style, mean(blown, 0) - mean(calm, 0), r)
+            state = w.call("save")
+            with Tessera() as v:
+                v.call("load", data=state)
+                v.tick(1 / 30)
+                assert hair(v)[1] == counts[style]
+            w.call("weather.set", wind_speed=0)
+            for _ in range(75):
+                w.tick(1 / 30)
+            # It falls again, though some of it over the other shoulder.
+            assert mean(hair(w)[0], 1) < mean(blown, 1) - .001, (style, mean(blown, 1), mean(hair(w)[0], 1))
+            assert hair(w, (8, 1.5, 60))[1] < counts[style], "coarser from far off"
+            for bad in (dict(style="wig"), dict(length=3), dict(tie="knot"), dict(density=2), dict(part=-3), dict(person=5)):
+                try:
+                    w.call("people.groom", **{"person": 0, **bad})
+                    raise AssertionError("accepted %s" % bad)
+                except TesseraError:
+                    pass
+            w.call("people.groom", person=0, remove=True)
+            assert not any("people.hair" in m["name"] for m in w.call("present", engines=["people"])["meshes"])
+    assert counts["strands"] > 2 * counts["cards"] and counts["strands"] > 2 * counts["tufts"], counts
+
+
+@test
+def drawn_locks_are_closed_layered_and_can_be_cut():
+    exe = os.path.join(BIN, "tessera_locks_test")
+    if os.path.exists(exe):
+        p = subprocess.run([exe], capture_output=True, text=True)
+        assert p.returncode == 0, p.stdout + p.stderr
+
+
+@test
+def hair_natural_or_drawn_hangs_at_rest_and_bears_a_jerk():
+    girl = [dict(archetype="biped", params=dict(sex=1, age=20, hair=.8))]
+    for cut, name in ((dict(style="strands", length=.42), "people.hair"), (dict(style="cards", length=.42, look="drawn"), "people.hair_drawn"),
+                      (dict(style="tufts", length=.42), "people.hair_drawn"), (dict(style="strands", length=.5, tie="tail"), "people.hair")):
+        with Tessera(size=17) as w:
+            w.call("weather.set", wind_speed=0, wind_dir=0, rain=0)
+            w.call("people.looks", bodies=girl), w.call("people.spawn", x=8, z=8, count=1)
+            w.call("people.hold", person=0, clip="idle", yaw=0), w.call("people.groom", person=0, **cut)
+            for _ in range(90):
+                w.tick(1 / 30)
+            names = [m["name"] for m in w.call("present", engines=["people"], eye=[8, 1.5, 9])["meshes"] if "people.hair" in m["name"]]
+            assert names == [name], (cut, names)
+            at, run = w.view(name, "positions")[0], w.view(name, "tangents")[0]
+            # The ends hang down; they do not roll up by themselves.
+            low = sorted(range(0, len(at), 21), key=lambda i: at[i + 1])[:len(at) // 21 // 5]
+            assert sum(run[i + 1] for i in low) / len(low) < -.6, (cut, sum(run[i + 1] for i in low) / len(low))
+            for k in range(6):
+                w.call("people.hold", person=0, clip="idle", yaw=70 if k % 2 else -70)
+                for _ in range(5):
+                    w.tick(1 / 30)
+                    r = w.call("people.groom", person=0, report=True)
+                    assert r["sunk"] < .02 and r["stretch"] < .25, (cut, k, r)
+            was = w.call("save")
+            try:
+                w.call("people.groom", person=0, style="strands", look="oil")
+                raise AssertionError("accepted")
+            except TesseraError:
+                assert w.call("save") == was
 
 
 @test
@@ -2803,6 +3286,239 @@ def lots_fill_the_blocks():
         assert record(w, "settlement.lots") == [dict(lot, group=1) for lot in first] and flat["ok"]
 
 
+def furnished(kind, hour=12, device="cpu", **shape):
+    """A building with rooms at the middle of level land, its rooms and the height it stands at."""
+    w = Tessera(size=65, seed=5, device=device)
+    w.call("terrain.generate", amplitude=0)
+    w.call("weather.reset", hour=hour, day_of_year=170, time_scale=0)
+    w.call("weather.set", cloud=.1, rain=0, fog=0)
+    r = w.call("settlement.place", mode="single", type=kind, x=32, z=32, yaw=0, rooms=True, clear=True, **shape)
+    assert r["ok"], (kind, r)
+    return w, record(w, "settlement.rooms")[0], w.channel("terrain.height")[0][32 * 65 + 32]
+
+
+def covered_faces(w):
+    """Triangles of what is built that lie in one plane and over one another: (area, 1 facing alike or -1, where)."""
+    from collections import defaultdict
+    files = w.export(formats=["obj"])["files"]
+    text = base64.b64decode(next(f["base64"] for f in files if f["path"] == "scene.obj")).decode()
+    points, planes, name = [], defaultdict(list), ""
+    for line in text.splitlines():
+        q = line.split()
+        if not q:
+            continue
+        if q[0] == "v":
+            points.append(tuple(map(float, q[1:4])))
+        elif q[0] in ("o", "g"):
+            name = " ".join(q[1:])
+        elif q[0] == "f" and name.startswith("settlement."):
+            a, b, c = t = [points[int(i.split("/")[0]) - 1] for i in q[1:4]]
+            u, v = [b[i] - a[i] for i in range(3)], [c[i] - a[i] for i in range(3)]
+            n = (u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0])
+            size = math.sqrt(sum(x * x for x in n))
+            if size < 1e-6:
+                continue
+            k = max(range(3), key=lambda i: abs(n[i]))
+            way = 1 if n[k] > 0 else -1
+            m = tuple(round(x * way / size, 3) + 0. for x in n)
+            flat = [tuple(p[i] for i in range(3) if i != k) for p in t]
+            if (flat[1][0] - flat[0][0]) * (flat[2][1] - flat[0][1]) < (flat[1][1] - flat[0][1]) * (flat[2][0] - flat[0][0]):
+                flat.reverse()
+            planes[m, round(sum(m[i] * a[i] for i in range(3)) * 500)].append((flat, way, abs(n[k]) / size, tuple(round(sum(p[i] for p in t) / 3, 2) for i in range(3))))
+    out = []
+    for group in planes.values():
+        group.sort(key=lambda g: min(p[0] for p in g[0]))
+        for i, (one, way, tilt, at) in enumerate(group):
+            right = max(p[0] for p in one)
+            for other, facing, _, _ in group[i + 1:]:
+                if min(p[0] for p in other) >= right:
+                    break
+                left = one
+                for j in range(3):  # what of the one lies within the other
+                    a, b, kept = other[j], other[(j + 1) % 3], []
+                    side = [(b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) for p in left]
+                    for q, p in enumerate(left):
+                        nxt, f0, f1 = left[(q + 1) % len(left)], side[q], side[(q + 1) % len(left)]
+                        if f0 >= 0:
+                            kept.append(p)
+                        if f0 * f1 < 0:
+                            kept.append(tuple(p[i] + (nxt[i] - p[i]) * f0 / (f0 - f1) for i in (0, 1)))
+                    left = kept
+                area = abs(sum(p[0] * left[(q + 1) % len(left)][1] - left[(q + 1) % len(left)][0] * p[1] for q, p in enumerate(left))) / 2 / tilt if len(left) > 2 else 0
+                if area > 1e-3:
+                    out.append((area, way * facing, at))
+    return sorted(out, reverse=True)
+
+
+@test
+def rooms_suit_the_use_of_a_building_and_can_be_reached():
+    needed = {"house": {"living", "kitchen", "bedroom"}, "farmhouse": {"living", "kitchen", "bedroom"}, "terrace": {"living", "kitchen", "bedroom"},
+              "shop": {"shop", "store", "bedroom"}, "inn": {"taproom", "kitchen", "guestroom"}, "chapel": {"nave"}, "mill": {"millroom", "store"},
+              "barn": {"barn"}, "apartment": {"lobby", "hallway", "flat"}, "office": {"reception", "office", "meeting"}}
+    kinds = [(k, {}) for k in needed] + [("house", dict(shape="L", w=11, d=11)), ("house", dict(shape="T", w=11, d=11)), ("inn", dict(shape="U", w=15, d=13)), ("house", dict(shape="courtyard", w=16, d=16))]
+    for kind, shape in kinds:
+        w, inside, _ = furnished(kind, **shape)
+        with w:
+            site = record(w, "settlement.sites")[0]
+            rooms, spots, pieces = inside["rooms"], inside["spots"], inside["pieces"]
+            uses = {r["use"] for r in rooms}
+            assert needed[kind] <= uses if not shape else len(uses) > 2, (kind, shape, uses)
+            assert {r["floor"] for r in rooms} == set(range(site["floors"])), (kind, "every storey has rooms")
+            assert ("stair" in inside) == (site["floors"] > 1), kind
+            assert {p["room"] for p in pieces if p["what"] != "lamp"} == set(range(len(rooms))), (kind, "a bare room")
+            assert len({s["room"] for s in spots}) >= .7 * len(rooms), (kind, "rooms nobody has a use for")
+            assert sum(g["kind"] == "front" for g in inside["ways"]) == 1, kind
+            for g in inside["ways"]:  # what is seen through a window is a room of that storey
+                a = g["area"]
+                near = [r for r in rooms if r["floor"] == g["floor"] and r["area"][0] - .02 <= max(a[0], min(a[2], (r["area"][0] + r["area"][2]) / 2)) <= r["area"][2] + .02
+                        and r["area"][1] - .02 <= max(a[1], min(a[3], (r["area"][1] + r["area"][3]) / 2)) <= r["area"][3] + .02]
+                assert near, (kind, shape, "an opening onto nothing", g)
+            solid = inside["solid"]
+            for s in spots:  # whoever works turns to what is worked at
+                if s["for"] == "work":
+                    at = min((p["at"] for p in pieces if p["room"] == s["room"] and p["what"] in ("stove", "counter", "till", "altar", "millstone", "hay", "table")), default=None, key=lambda q: math.dist(q[::2], s["at"][::2]))
+                    if not at:
+                        continue  # sorting what is in store
+                    ahead = (at[0] - s["at"][0]) * math.sin(s["yaw"]) + (at[2] - s["at"][2]) * math.cos(s["yaw"])
+                    assert ahead > 0, (kind, "turned away from", at, s)
+            for s in spots:  # upright all the way, but for the seat or bed itself
+                for p, q in zip(s["path"], s["path"][1:]):
+                    steps = max(1, int(math.dist(p, q) / .1))
+                    for i in range(steps + 1):
+                        x, y, z = (p[k] + (q[k] - p[k]) * i / steps for k in range(3))
+                        assert not any(abs(x - b[0]) < b[3] - .01 and abs(z - b[2]) < b[5] - .01 and abs(y + 1.2 - b[1]) < b[4] - .01 for b in solid), (kind, shape, "through a wall", (x, y, z), s)
+
+
+@test
+def rooms_have_no_covered_faces():
+    for kind, shape in (("house", {}), ("shop", {}), ("barn", {}), ("chapel", {}), ("inn", dict(shape="U", w=15, d=13)), ("farmhouse", dict(style="nordic"))):
+        w, _, _ = furnished(kind, **shape)
+        with w:
+            inside = covered_faces(w)
+            w.call("settlement.furnish", index=0, off=True)
+            closed = {f[2] for f in covered_faces(w)}  # roofs and what stands outside are the same
+            left = [f for f in inside if f[2] not in closed]
+            assert not [f for f in left if f[1] > 0 and f[0] > .004], (kind, "two faces in one place", left[:4])
+            assert not [f for f in left if f[0] > .03], (kind, "a covered face", left[:4])
+
+
+@test
+def the_room_behind_a_window_is_the_room_inside():
+    w, inside, g = furnished("house")
+    with w:
+        def shot(**view):
+            return sky_shot(w, height=112, fov=40, **view)[0]
+        view = dict(target=[32, g + 2, 32], distance=16, pitch=8, yaw=20)
+        near = shot(**view)
+        w.call("settlement.furnish", index=0, off=True)
+        assert record(w, "settlement.sites")[0].get("rooms") is None
+        closed = shot(**view)
+        assert w.call("settlement.furnish", group=record(w, "settlement.sites")[0]["group"])["changed"] == 1
+        again = shot(**view)
+        off = [sum(abs(a - b) for p, q in zip(sum(near, []), sum(other, [])) for a, b in zip(p, q)) / (3 * 160 * 112) for other in (closed, again)]
+        assert off[0] > 3 * off[1] and off[1] < 1, ("closed, and the same rooms again", off)
+        saved = w.call("save")
+        with Tessera(size=65, seed=5) as other:
+            other.call("load", data=saved)
+            assert record(other, "settlement.rooms") == record(w, "settlement.rooms")
+        for bad in (dict(index=7), dict(type="castle")):
+            try:
+                w.call("settlement.furnish", **bad)
+                raise AssertionError(bad)
+            except TesseraError:
+                pass
+
+
+@test
+def bodies_pass_an_open_door_and_stay_on_the_floors():
+    w, inside, g = furnished("house")
+    with w:
+        door = next(d for d in inside["ways"] if d["kind"] == "front")["area"]
+        x = 32 + (door[0] + door[2]) / 2
+        for at, v in (((x, g + .6, 32 + door[3] + .3), (0, 0, -2.5)), ((x + 2.6, g + 1, 32 + door[3] + 1.2), (0, 0, -6)), ((x + .9, g + 3.9, 32 + door[1] - 1.2), (0, 0, 0))):
+            w.call("physics.add", shape="sphere", radius=.15, position=list(at), velocity=list(v))
+        w.call("simulate", seconds=3, dt=1 / 60)
+        through, wall, above = (b["position"] for b in record(w, "physics.bodies"))
+        floor = inside["rooms"][0]["y"]
+        assert through[2] < 32 + door[1] - .3 and abs(through[1] - g - floor - .15) < .03, ("on the floor inside", through)
+        assert wall[2] > 32 + door[3], ("kept out by the wall", wall)
+        assert abs(above[1] - g - next(r["y"] for r in inside["rooms"] if r["floor"] == 1) - .15) < .03, ("on the upper floor", above)
+
+
+@test
+def people_live_and_work_indoors():
+    with Tessera(size=129, seed=5) as w:
+        w.call("terrain.generate", amplitude=0)
+        w.call("weather.reset", hour=3, day_of_year=170, time_scale=0)
+        w.call("weather.set", cloud=.1, rain=0, fog=0)
+        w.call("settlement.develop", x=64, z=64, radius=45, rooms=True)
+        count = w.call("people.populate", per_home=2)["placed"]
+        sites, rooms = record(w, "settlement.sites"), {r["site"]: r for r in record(w, "settlement.rooms")}
+        ground = list(w.channel("terrain.height")[0])  # a view does not outlive the next call
+
+        def check(what):
+            """Everyone who is `what` is on a floor of a building, or on the step at its door, and has a place alone."""
+            here = [a for a in record(w, "people.agents") if a[4] == what]
+            assert len({(round(a[0], 2), round(a[1], 2), round(a[2], 2)) for a in here}) == len(here), "two in one place"
+            for x, y, z, *_ in here:
+                inside = False
+                for i, r in rooms.items():
+                    b = sites[i]
+                    c, s, dx, dz = math.cos(b["yaw"]), math.sin(b["yaw"]), x - b["x"], z - b["z"]
+                    u, v, h = c * dx - s * dz, s * dx + c * dz, y - ground[round(b["z"]) * 129 + round(b["x"])]
+                    inside |= any(math.hypot(u - (q["area"][0] + q["area"][2]) / 2, v - q["area"][3]) < 3.2 for q in r["ways"] if q["kind"] == "front")
+                    inside |= any(q["area"][0] <= u <= q["area"][2] and q["area"][1] <= v <= q["area"][3] and -.1 < h - q["y"] < 3 for q in r["rooms"])
+                assert inside, (what, x, y, z)
+            return len(here)
+        w.call("simulate", seconds=1, dt=.05)
+        assert check("indoors") == count, "asleep at home"
+        w.call("weather.set", hour=10)
+        w.call("simulate", seconds=6, dt=.05)
+        saved = w.call("save")  # while they come down the stairs
+        w.call("simulate", seconds=14, dt=.05)
+        assert w.call("people.stats")["activities"].get("walk", 0) > count / 2, "on their way"
+        w.call("simulate", seconds=96, dt=.05)
+        assert check("work") > .8 * count
+        ends = []
+        for _ in range(2):
+            w.call("load", data=saved)
+            w.call("simulate", seconds=110, dt=.05)
+            ends.append(record(w, "people.agents"))
+        assert ends[0] == ends[1] and check("work") > .8 * count, "they go on from a save"
+        w.call("weather.set", hour=23)
+        w.call("simulate", seconds=130, dt=.05)
+        assert check("indoors") > .8 * count
+        w.call("settlement.furnish", off=True)
+        w.call("simulate", seconds=1, dt=.05)
+        assert not [a for a in record(w, "people.agents") if a[4] == "indoors"], "no rooms to be in"
+
+
+@test
+def a_lamp_lights_its_room_alone():
+    shots = []
+    with Tessera(size=33, device="auto") as probe:
+        devices = ("cpu", "gpu") if probe.call("devices")["in_use"] == "gpu" else ("cpu",)
+    for device in devices:
+        w, inside, g = furnished("house", hour=21.3, device=device)
+        with w:
+            def light(**view):
+                rows, _ = sky_shot(w, fog=0, **view)
+                return [p for row in rows for p in row]
+            room = light(target=[33, g + 1.3, 33], distance=3.4, pitch=8, yaw=-60)
+            front = next(d for d in inside["ways"] if d["kind"] == "front")["area"]
+            wall = light(target=[32 + front[2] + .35, g + 2.6, 32 + front[3]], distance=1.2, pitch=2, yaw=0, fov=20)
+            bright = [sum(p[k] for p in room) / len(room) for k in range(3)]
+            dim = [sum(p[k] for p in wall) / len(wall) for k in range(3)]
+            assert bright[0] > 1.3 * bright[2], ("the lamp is warm", bright)
+            assert dim[0] < .6 * bright[0], ("light through a wall", dim, bright)
+            shots.append([c for p in room for c in p])
+            w.call("weather.set", hour=3.5)
+            late = light(target=[33, g + 1.3, 33], distance=3.4, pitch=8, yaw=-60)
+            assert sum(p[0] for p in late) < .5 * sum(p[0] for p in room), "put out at night"
+    if len(shots) > 1:
+        assert sum(abs(a - b) for a, b in zip(*shots)) / len(shots[0]) < 2.5
+
+
 @test
 def building_massing():
     n = 97
@@ -3454,7 +4170,7 @@ def bodies_follow_archetypes():
     r = Tessera("render")
     looks = Tessera(size=33).call("fauna.look")
     cat = looks["archetypes"]
-    assert set(cat) == {"biped", "quadruped", "equine", "winged", "finned"}
+    assert set(cat) == {"biped", "quadruped", "equine", "winged", "finned", "larva", "medusa", "cetacean", "roe"}
     assert {"idle", "walk", "run", "work"} <= set(cat["biped"]["clips"])
     assert {"walk", "trot", "run", "graze"} <= set(cat["quadruped"]["clips"])
     assert {"walk", "trot", "run", "gallop", "graze", "jump"} <= set(cat["equine"]["clips"])
@@ -3521,7 +4237,8 @@ def bodies_follow_archetypes():
             assert max(joints) < len(skin["joints"])
             if m["name"].startswith("person_"):  # the movements of the face as shape keys
                 keys = m["extras"]["targetNames"]
-                assert "jaw_open" in keys and len(keys) == len(m["primitives"][0]["targets"]) == len(m["weights"])
+                assert "jaw_open" in keys or set(keys) == {"lid_close_l", "lid_close_r"}
+                assert len(keys) == len(m["primitives"][0]["targets"]) == len(m["weights"])
                 for t in m["primitives"][0]["targets"]:
                     a = doc["accessors"][t["POSITION"]]
                     assert 0 < a["sparse"]["count"] < a["count"] == len(joints) // 4 and doc["bufferViews"][a["sparse"]["values"]["bufferView"]]["byteLength"] == 12 * a["sparse"]["count"]
@@ -3682,6 +4399,79 @@ def plants_show_age_season_and_detail():
         winter, _ = flora_meshes(w, "winter")
         for k in summer:
             assert winter[k] == summer[k] if "spruce" in k else 0 < winter[k] < 0.85 * summer[k], (k, winter[k], summer[k])
+
+
+@test
+def grubs_writhe_and_bells_stroke_where_they_are_put():
+    def skin(w, name):
+        at, of = w.view(name, "posed")[0], w.view(name, "indices")[0]
+        return [tuple(at[i:i + 3]) for i in range(0, len(at), 3)], [tuple(of[i:i + 3]) for i in range(0, len(of), 3)]
+
+    def volume(at, tris):
+        total = 0
+        for i, j, k in tris:
+            a, b, c = at[i], at[j], at[k]
+            total += a[0] * (b[1] * c[2] - b[2] * c[1]) + a[1] * (b[2] * c[0] - b[0] * c[2]) + a[2] * (b[0] * c[1] - b[1] * c[0])
+        return total / 6
+
+    def near(a, b, by):
+        return math.dist(a, b) < by
+
+    with Tessera(size=65) as w:
+        w.call("terrain.reset")
+        beam = w.call("physics.add", position=[32, 40, 32], size=[6, 1, 1], pinned=True)["id"]
+        load = w.call("physics.add", position=[32, 20, 32], size=[4, 10, 4], velocity=[1, 0, 0])["id"]
+        w.call("physics.rope", a=load, anchor=[32, 25, 32], b=beam, anchor_b=[32, 39.5, 32], length=14.6)
+        grub = {"preset": "giant_grub", "params": {"length": 10}}
+        hung = w.call("fauna.embody", of=load, ahead=[0, 1, 0], up=[0, 0, 1], body=grub, vigor=1, hold="head")
+        w.call("fauna.embody", position=[12, 5, 12], body=grub, vigor=0)
+        w.call("fauna.embody", position=[50, 9, 50], body="jellyfish")
+        assert hung["seconds"] > 5, "ten metres of grub move slowly"
+        shapes, bells, rims = [], [], []
+        for _ in range(12):
+            w.call("simulate", seconds=.5)
+            body = next(b for b in w.call("record", name="physics.bodies")["value"] if b["id"] == load)
+            w.call("present", engines=["fauna"])
+            # Hung by its head: that is where the rope meets it; the other is held by its middle.
+            q, places = body["rotation"], w.view("form_1", "instances")[0]
+            tip = [p + r for p, r in zip(body["position"], [5 * 2 * (q[0] * q[1] - q[2] * q[3]), 5 * (1 - 2 * (q[0] ** 2 + q[2] ** 2)), 5 * 2 * (q[1] * q[2] + q[0] * q[3])])]
+            end = skin(w, "form_1")[0]
+            end = end[len(end) // 2 - 1]  # the last point of the first of the two
+            assert near([places[0] - end[0], places[1] + end[2], places[2] + end[1]], tip, .6) and near(places[21:24], [12, 5, 12], 1e-3), (places[:3], places[21:24], end, tip)
+            at, tris = skin(w, "form_1")
+            half = len(at) // 2
+            for one in (at[:half], at[half:]):
+                assert 45 < volume(one, tris) < 120, volume(one, tris)
+            shapes.append(at[:half]), bells.append(at[half:])
+            rim = skin(w, "form_3")[0]
+            rims.append(max(math.hypot(p[0], p[2]) for p in rim))
+        # Every edge has a face to each side.
+        sides = {}
+        for a, b, c in tris:
+            for e in ((a, b), (b, c), (c, a)):
+                sides[e] = sides.get(e, 0) + 1
+        assert all(n == 1 and sides.get(e[::-1]) == 1 for e, n in sides.items())
+        stirs = [max(math.dist(p, q) for i in range(1, 12) for p, q in zip(s[i], s[0])) for s in (shapes, bells)]
+        assert .5 < stirs[0] < 5 and stirs[1] < stirs[0] * .85, stirs
+        assert max(rims) > min(rims) * 1.08, "the bell closes"
+        # A snapshot goes on as the world does.
+        twin = Tessera(size=17)
+        twin.call("load", data=w.call("save"))
+        for x in (w, twin):
+            x.call("simulate", seconds=1)
+        a, b = (x.call("record", name="fauna.forms")["value"] for x in (w, twin))
+        assert all(abs(p["phase"] - q["phase"]) < 1e-3 and near(p["position"], q["position"], 1e-2) for p, q in zip(a, b))
+        for bad in [{}, {"of": 999}, {"position": [1, 2]}, {"position": [1, 2, 3], "vigor": 2}, {"position": [1, 2, 3], "clip": "fly"}, {"position": [1, 2, 3], "up": [0, 0, 0]}, {"id": 77}]:
+            try:
+                w.call("fauna.embody", **bad)
+                raise AssertionError("accepted " + json.dumps(bad))
+            except TesseraError:
+                pass
+        # It goes with what carried it.
+        w.call("physics.remove", id=load)
+        w.call("simulate", seconds=.1)
+        assert [f["id"] for f in w.call("record", name="fauna.forms")["value"]] == [2, 3]
+        assert w.call("fauna.embody", remove=True)["removed"] == 2
 
 
 @test
@@ -5402,6 +6192,225 @@ def bursts_and_shots_are_shown():
         assert len(record(w, "effects.active")) == 1
 
 
+def grub_sack(length, girth=.42):
+    turns = [k * math.pi / 4 for k in range(8)]
+    return [[girth / 2 * length * math.cos(a) * s, girth / 2 * length * math.sin(a) * s * .94, z * length * .48] for z, s in ((-1, .4), (-.6, .9), (0, 1), (.6, .9), (1, .4)) for a in turns]
+
+
+def grub_room(w):
+    w.call("terrain.reset", size=48)
+    w.call("weather.set", wind_speed=0, rain=0)
+    for size, at in (([20, 8, 1], [24, 4, 14]), ([1, 8, 20], [14, 4, 24])):
+        w.call("physics.add", material="stone", pinned=True, size=size, position=at)
+
+
+@test
+def slime_flows_down_and_none_is_lost():
+    with Tessera(size=48, seed=3) as w:
+        grub_room(w)
+        a = w.call("physics.add", shape="convex", points=grub_sack(3), position=[12, 4, 12], pinned=True)["id"]
+        w.call("grime.slime", of=a, much=.8, drips=6, pool=0)
+        s = w.call("grime.stats")
+        start = s["lying_m3"]
+        for _ in range(12):
+            w.call("simulate", seconds=5, dt=.1)
+            s = w.call("grime.stats")
+            whole = sum(s[k + "_m3"] for k in ("on_skin", "strings", "falling", "lying", "dried", "elsewhere"))
+            assert abs(whole - s["came_m3"]) < 1e-3 * s["came_m3"] + 1e-7, s
+        assert start == 0 and s["lying_m3"] + s["dried_m3"] > 1e-5, s
+        # So it is with one that lies on a block, where strings have no way to hang.
+        w.call("physics.add", size=[4, 2, 4], position=[34, 1, 34], pinned=True)
+        b = w.call("physics.add", shape="convex", points=grub_sack(3), position=[34, 2.5, 34], pinned=True)["id"]
+        w.call("grime.slime", of=b, much=.8, drips=24, pool=0)
+        for _ in range(6):
+            w.call("simulate", seconds=5, dt=.1)
+            t = w.call("grime.stats")
+            assert t["strings_m3"] >= 0 and t["lying_m3"] < t["came_m3"], t
+            assert abs(sum(t[k + "_m3"] for k in ("on_skin", "strings", "falling", "lying", "dried", "elsewhere")) - t["came_m3"]) < 1e-3 * t["came_m3"], t
+        # The underside bears some three millimetres of it and sheds the rest.
+        film = w.view("grime.film")[0]
+        assert film[0] == a
+        belly = sum(film[3 * (24 * j + i) + 2] for j in range(6, 18) for i in range(16, 20)) / 48
+        assert .002 < belly < .005, belly
+        # Little of it stays where it is: too thin a sheet does not give.
+        w.call("grime.reset")
+        w.call("grime.slime", of=a, much=.1, drips=6, pool=0)
+        w.call("simulate", seconds=20, dt=.1)
+        s = w.call("grime.stats")
+        assert s["lying_m3"] < 1e-5, s
+
+
+@test
+def what_is_light_and_frail_goes_with_the_air():
+    def web(**more):
+        w = Tessera(size=48, seed=3)
+        w.__enter__()
+        grub_room(w)
+        w.call("grime.web", at=[14.9, 1.2, 14.9], reach=1.2, seed=4, **more)
+        w.call("simulate", seconds=3, dt=1 / 30)
+        return w
+
+    def at(w):  # the ends of every thread
+        rows, (count, comps, _) = w.view("grime.cobwebs")
+        return [rows[i * comps + k] for i in range(count) for k in range(3)]
+
+    def moved(w, was):
+        return max(abs(a - b) for a, b in zip(at(w), was))
+    w = web()
+    still = at(w)
+    w.call("simulate", seconds=1, dt=1 / 30)
+    assert moved(w, still) < 2e-3, moved(w, still)
+    # Something goes by, half a metre off, and does not touch it.
+    b = w.call("physics.add", shape="sphere", radius=.3, position=[16.6, .32, 11], velocity=[0, 0, 5])["id"]
+    most = 0
+    for _ in range(40):
+        w.call("simulate", seconds=1 / 30, dt=1 / 30)
+        most = max(most, moved(w, still))
+    assert most > .01 and w.call("grime.stats")["torn"] == 0, most
+    w.__exit__(None, None, None)
+    torn = []
+    for speed in (1, 4, 14):
+        w = web()
+        w.call("weather.set", wind_speed=speed, wind_dir=.6, rain=0)
+        w.call("simulate", seconds=4, dt=1 / 30)
+        torn.append(w.call("grime.stats")["torn"])
+        w.__exit__(None, None, None)
+    assert torn[0] == 0 and torn[2] > torn[1] and torn[2] > 5, torn
+    # The same for a rope that is made to be frail.
+    with Tessera(size=48, seed=3) as w:
+        w.call("terrain.reset", size=48)
+        w.call("weather.set", wind_speed=2, wind_dir=0, rain=0)
+        for z, gale in ((10, 0), (14, 8)):
+            w.call("physics.rope", anchor=[10, 6, z], anchor_b=[14, 6, z], length=4.5, radius=.004, **({"gale": gale} if gale else {}))
+        w.call("simulate", seconds=1, dt=1 / 30)
+        held = [r["b"] for r in w.call("record", name="physics.ropes")["value"]]
+        assert held == [0, 0], held
+        w.call("weather.set", wind_speed=20, wind_dir=1.57)
+        w.call("simulate", seconds=1, dt=1 / 30)
+        held = [r["b"] for r in w.call("record", name="physics.ropes")["value"]]
+        assert held == [0, -1], held
+
+
+@test
+def soft_things_give_under_their_weight():
+    def points(w, name):
+        rows = w.view(name, "positions")[0]
+        return [rows[i:i + 3] for i in range(0, len(rows), 3)]
+
+    def form(**more):
+        with Tessera(size=17, seed=1) as w:
+            w.call("fauna.embody", position=[8, 2, 8], body=dict(preset="giant_grub", params=dict(length=4, girth=.4, curl=0, arch=0)), clip="idle", vigor=0, **more)
+            m = [m for m in w.call("present", engines=["fauna"])["meshes"] if m["name"].startswith("form")][0]
+            p, t = points(w, m["name"]), w.view(m["name"], "indices")[0]
+            room = 0
+            for i in range(0, len(t), 3):
+                a, b, c = p[t[i]], p[t[i + 1]], p[t[i + 2]]
+                room += a[0] * (b[1] * c[2] - b[2] * c[1]) + a[1] * (b[2] * c[0] - b[0] * c[2]) + a[2] * (b[0] * c[1] - b[1] * c[0])
+            return p, abs(room / 6)
+
+    def wide(p, k):
+        return max(q[k] for q in p) - min(q[k] for q in p)
+
+    def mean(v):
+        return sum(v) / len(v)
+    stiff, room = form()
+    last = 0
+    for firm in (60e3, 12e3, 4e3):  # softer and softer
+        p, now = form(firm=firm, rest="floor", floor=.8)
+        assert abs(now / room - 1) < .12, now / room
+        assert abs(min(q[1] for q in p) + .8) < .02
+        flat = mean([q[1] < -.79 for q in p])
+        assert wide(p, 1) < wide(stiff, 1) and wide(p, 0) > wide(stiff, 0) and flat > last, (firm, flat)
+        last = flat
+    assert last > .08, last
+    # Hung up by both ends its middle hangs through.
+    hung, now = form(firm=8e3, rest="ends")
+    ends, middle = mean([q[1] for q in hung if abs(q[2]) > 1.6]), mean([q[1] for q in hung if abs(q[2]) < .3])
+    assert middle < ends - .2 and abs(now / room - 1) < .12, (middle, ends, now / room)
+    # Any body can be soft.
+    with Tessera(size=17, seed=1) as w:
+        w.call("terrain.reset", size=17)
+        high = []
+        for firm in (0, 3e4, 3e3):
+            w.call("physics.reset")
+            w.call("physics.add", shape="sphere", radius=1, position=[8, 1, 8], firm=firm)
+            w.call("present", engines=["physics"])
+            p = points(w, "physics")
+            high.append((wide(p, 1), wide(p, 0)))
+        assert high[0][0] > high[1][0] > high[2][0] and high[0][1] < high[1][1] < high[2][1], high
+
+
+@test
+def surfaces_grow_old_step_by_step():
+    with Tessera(size=17) as w:
+        def old(**a):
+            r = w.call("grime.wear", **(a if "id" in a else dict(dict(cells=64, size=3, seed=5), **a)))
+            rows, (count, comps, _) = w.view("grime.wear")
+            assert comps == 9 and count == 64 * 64
+            return r, list(rows)
+
+        def told(i):
+            return next(o for o in w.call("record", name="grime.worn")["value"] if o["id"] == i)
+        # A hundred years at once and fifty on top of fifty are the same story.
+        a, whole = old(material="wood", years=100, steps=100)
+        b, half = old(material="wood", years=50, steps=50)
+        assert half != whole
+        _, both = old(id=b["id"], years=50, steps=50)
+        assert both == whole and told(b["id"])["years"] == 100 and told(b["id"])["steps"] == 100
+        # What came first matters: dry years after wet ones are not wet ones after dry.
+        c, _ = old(material="concrete", years=60, damp=.95)
+        _, wet_dry = old(id=c["id"], years=60, damp=.05)
+        d, _ = old(material="concrete", years=60, damp=.05)
+        _, dry_wet = old(id=d["id"], years=60, damp=.95)
+        assert wet_dry != dry_wet
+        # Nothing is there at the start; years only take skin away and add rust.
+        n, fresh = old(material="steel", years=.01, damp=.8)
+        before = told(n["id"])
+        assert before["bare"] == 0 and before["rust"] < 1e-3
+        for _ in range(4):
+            old(id=n["id"], years=20, damp=.8)
+            now = told(n["id"])
+            assert now["rust"] >= before["rust"] and now["bare"] >= before["bare"], (before, now)
+            before = now
+        assert before["rust"] > .02
+        # Damp and the stuff itself tell.
+        dry, damp = (told(old(material="concrete", years=150, damp=q)[0]["id"]) for q in (.05, .9))
+        assert damp["bare"] + damp["lime"] + damp["moss"] > dry["bare"] + dry["lime"] + dry["moss"] + .01, (dry, damp)
+        # No pattern comes again within it: no shift makes it like itself.
+        _, v = old(material="concrete", years=250, damp=.8, size=6)
+        dirt = [v[i * 9 + 3] + 1 - v[i * 9] for i in range(64 * 64)]
+        mean = sum(dirt) / len(dirt)
+        spread = sum((x - mean) ** 2 for x in dirt)
+        for dx, dy in ((16, 0), (32, 0), (0, 32), (16, 16), (21, 0), (32, 32)):
+            like = sum((dirt[y * 64 + x] - mean) * (dirt[(y + dy) % 64 * 64 + (x + dx) % 64] - mean) for y in range(64) for x in range(64)) / spread
+            assert like < .6, (dx, dy, like)
+        # Drawn on a texture, and kept with the world.
+        plain, worn = [], []
+        for out, more in ((plain, {}), (worn, {"worn": True})):
+            w.call("render.texture", kind="concrete", size=64, **more)
+            out.extend(w.view("render.texture")[0])
+        assert plain != worn
+        saved = w.call("save")
+        with Tessera(size=17) as other:
+            other.call("load", data=saved)
+            assert list(other.view("grime.wear")[0]) == v
+        for bad in (dict(material="cheese"), dict(damp=2), dict(cells=7), dict(years=-1), dict(years=1, steps=0), dict(id=999)):
+            try:
+                w.call("grime.wear", **bad)
+                raise AssertionError(bad)
+            except TesseraError:
+                pass
+
+
+def snowed_in(w, hours=20):
+    w.call("terrain.reset", height=2)
+    w.call("weather.reset", day_of_year=20, hour=10, time_scale=0)
+    w.call("weather.set", temperature=-8, rain=0.8, wind_speed=1)
+    w.call("weather.advance", hours=hours)
+    w.call("weather.set", rain=0)
+    w.tick(1 / 60)
+
+
 @test
 def outputs_are_what_is_declared():
     seen, found = set(), []
@@ -5429,7 +6438,7 @@ def outputs_are_what_is_declared():
                     found.append("%s has rows of %d" % (n, w.view(n)[1][1]))
         return set(specs), d
     with Tessera(size=129, seed=4) as w:  # a village in the hills, wet and foggy after snow
-        w.call("planet.configure", latitude=45)
+        w.call("planet.configure", latitude=45), w.call("sound.listen")
         w.call("weather.set", temperature=-3, rain=.6, cloud=.8)
         w.call("terrain.generate", preset="hills")
         w.call("terrain.erode", droplets=2000)
@@ -5439,7 +6448,7 @@ def outputs_are_what_is_declared():
         w.call("stone.bedding", dip=40)
         w.call("stone.cliff", path=[[8, 90], [30, 95], [34, 120], [10, 122]])
         w.call("stone.scatter", path=[[90, 90], [120, 90], [120, 120], [90, 120]], count=20)
-        w.call("settlement.develop", density="village", style="temperate")
+        w.call("settlement.develop", density="village", style="temperate", rooms=True)
         w.call("settlement.flag", x=20, z=20)
         w.call("flora.scatter", path=[[60, 90], [90, 90], [90, 120], [60, 120]], kind="oak", density=6)
         w.call("flora.turf", circle=dict(x=75, z=60, r=9), flowers=.05)
@@ -5483,12 +6492,69 @@ def outputs_are_what_is_declared():
             w.call("physics.add", position=[x, 20, 80], size=[1, 1, 1])
         w.call("physics.constrain", type="hinge", a=2, b=3, axis=[0, 1, 0])
         w.call("physics.rope", a=2, length=4)
+        w.call("fauna.embody", of=2, body="grub")
         look(w)
     with flat_world(65, lambda x, z: 0 if 28 <= x <= 36 else 2) as w:  # a street over a stream, and a house
         w.call("channel", name="hydro.depth", values=[1.5 if 28 <= x <= 36 else 0.0 for z in range(65) for x in range(65)])
         w.call("settlement.road", **{"class": "street", "path": [[8, 32], [56, 32]]})
         w.call("settlement.place", type="house", x=12, z=12)
         look(w)
+    with Tessera(size=65, seed=5) as w:  # deep snow in a gale, thrown up, and shaken off a tree
+        snowed_in(w)
+        w.call("weather.set", wind_speed=11), w.call("weather.advance", hours=9)
+        w.call("flora.plant", points=[[32, 32]], kind="spruce", size=8)
+        w.call("effects.snow", x=20, z=20)
+        w.tick(1 / 60)
+        w.call("flora.shake", x=32, z=32)
+        for _ in range(60):
+            w.tick(1 / 60)
+            if "flora.shed" in w.call("world.state")["records"]:
+                break
+        look(w)
+    with Tessera(size=48) as w:  # a slimy grub moored in a room with a puddle
+        grub_room(w)
+        w.call("channel", name="hydro.depth", values=[.05 if x > 30 else 0.0 for z in range(48) for x in range(48)])
+        w.call("hydro.ripples", x=34, z=24, size=12, cell=.1)
+        w.call("render.texture", kind="concrete", size=64)
+        w.call("render.lampshades", lamps=[dict(at=[8, 60, 8], reach=5)])
+        who = w.call("physics.add", shape="capsule", radius=.2, height=.92, upright=True, position=[32, 1, 24])["id"]
+        grub = w.call("physics.add", shape="convex", points=grub_sack(1.4), position=[20, .35, 22], material="wood")["id"]
+        w.call("fauna.embody", of=grub, body={"preset": "giant_grub", "params": {"length": 1.4, "girth": .42}}, roam=1, slime=.6)
+        w.tick(1 / 15)
+        w.call("grime.web", of=grub, count=12, reach=4, strength=.02)
+        w.call("grime.age", years=30, x=18, z=18, radius=6, webs=4)
+        w.call("grime.slime", of=grub, drips=4)
+        w.call("fittings.set", kind="pipe", path=[[10, 5, 10], [20, 5, 10]], radius=.5)
+        w.call("grime.wear", material="wood", years=50, steps=50, cells=64, size=3, seed=5)
+        w.call("grime.window", follow=grub, size=12)
+        for k in range(400):
+            w.call("physics.walk", bodies=[who], velocity=[2 if k < 45 else 0, 0], accel=9)
+            w.tick(1 / 15)
+            now = w.call("world.state")["records"]
+            wet = w.view("hydro.drops")
+            if k == 8 or (wet and wet[1][0] and "hydro.drops" not in seen) or ("grime.snaps" in now and "fauna.moves" in now and "grime.snaps" not in seen):
+                look(w)
+            if {"grime.snaps", "fauna.moves", "hydro.drops"} <= seen:
+                break
+    # Somebody in slime, in reach of a larva that spits, between webs with fine threads.
+    with Tessera(size=48) as w:
+        grub_room(w)
+        grub = w.call("physics.add", shape="capsule", radius=.22, height=.7, position=[20, .3, 20], rotation=[math.sqrt(.5), 0, 0, math.sqrt(.5)])["id"]
+        w.call("fauna.embody", of=grub, body={"preset": "giant_grub", "params": {"length": 1.2}}, roam=.7)
+        who = w.call("physics.add", shape="capsule", radius=.2, height=.92, upright=True, position=[21.9, .7, 20])["id"]
+        w.call("grime.web", at=[15.2, 1.2, 15.2], reach=1.5, dense=4), w.call("grime.web", of=grub, count=8, reach=5, dense=4)
+        w.call("grime.window", follow=who, size=16), w.call("grime.spill", x=21.9, z=20, radius=1, depth=.008)
+        w.call("fauna.provoke", at=who)
+        late = {n for n in known if n.startswith("grime.")} | {"fauna.spits"}
+        for k in range(150):
+            up = .06 * math.sin(k)
+            w.call("grime.feet", body=who, left=[21.9, .06 + up, 20.08], right=[21.9, .06 - up, 19.92])
+            w.tick(1 / 15)
+            now = w.call("world.state")["records"]
+            if k % 20 == 19 or "fauna.spits" in now or "grime.burns" in now:
+                look(w)
+            if late <= seen:
+                break
     assert not found, "; ".join(sorted(set(found)))
     assert known <= seen, "never seen: %s" % sorted(known - seen)
 
@@ -5514,6 +6580,11 @@ def scene_riding():
 
 
 @test
+def scene_snowfield():
+    scene("snowfield")
+
+
+@test
 def scene_swell():
     scene("swell")
 
@@ -5521,6 +6592,11 @@ def scene_swell():
 @test
 def scene_village():
     scene("village")
+
+
+@test
+def scene_village_exam():
+    scene("village_exam")
 
 
 @test
@@ -5600,12 +6676,124 @@ def scene_lanterns():
 
 
 @test
+def a_torch_throws_a_beam_and_has_a_bad_contact():
+    def rows(w):
+        w.call("present", engines=["physics"])
+        flat = list(w.view("", "lamps")[0])
+        return [flat[i:i + 19] for i in range(0, len(flat), 19)]
+    with Tessera(size=33) as w:
+        # It goes with the body: turned a quarter to the left, it points along +x.
+        b = w.call("physics.add", position=[16, 9, 16], size=[.3, .3, .3], pinned=True, rotation=[0, math.sqrt(.5), 0, math.sqrt(.5)],
+                   lamps=[dict(name="torch", at=[0, 0, .2], way=[0, 0, 2], beam=[10, 60], bright=4, cast=50, reach=40, lit="always")])["id"]
+        lamp = rows(w)[0]
+        assert math.dist(lamp[14:17], [1, 0, 0]) < 1e-5 and math.dist(lamp[:3], [16.2, 9, 16]) < 1e-5, lamp
+        assert 0 < lamp[17] < lamp[18] < math.pi / 2 + 1e-6, lamp
+        assert all(max(rows(w)[0][3:6]) > 3.9 for _ in range(20) if w.tick(1 / 15) or True)
+        # With a bad contact it goes out now and then, comes back by itself, and does the same each time.
+        w.call("physics.lamp", id=b, name="torch", fault=1)
+        def minute():
+            out = []
+            for _ in range(900):
+                w.tick(1 / 15)
+                out.append(max(rows(w)[0][3:6]) / 4)
+            return out
+        had = minute()
+        dark = sum(v < .3 for v in had)
+        assert 5 < dark < 500 and max(had) > .95 and sum(v > .8 for v in had) > 350, (dark, max(had))
+        transitions = sum((a < .5) != (b < .5) for a, b in zip(had, had[1:]))
+        assert transitions >= 60, transitions
+        for wrong in (dict(way=[0, 0, 0]), dict(beam=[50, 20]), dict(beam=[10]), dict(fault=2)):
+            try:
+                w.call("physics.lamp", id=b, name="torch", **wrong)
+                raise AssertionError("taken: %s" % wrong)
+            except TesseraError:
+                pass
+
+
+@test
+def a_whale_goes_its_way_and_its_works_breathe():
+    with Tessera(size=33) as w:
+        way = [[0, 40, 0], [60, 42, 0], [60, 44, 60], [0, 41, 60]]
+        i = w.call("fauna.embody", body=dict(preset="bio_whale_calf"), way=way, speed=3, along=.1)["id"]
+        form = lambda: next(f for f in record(w, "fauna.forms") if f["id"] == i)  # noqa: E731
+        w.tick(1 / 30)
+        past, beats, gone = form()["position"], [], 0
+        for _ in range(300):
+            w.tick(1 / 15)
+            f = form()
+            step = [b - a for a, b in zip(past, f["position"])]
+            gone += math.hypot(*step)
+            assert math.hypot(*step) < .4 and sum(a * b for a, b in zip(step, f["ahead"])) > .8 * math.hypot(*step), f
+            assert abs(sum(a * b for a, b in zip(f["ahead"], f["up"]))) < 1e-6 and f["up"][1] > .7, f
+            past = f["position"]
+            beats.append(f["beat"])
+        assert abs(gone - 60) < 3, gone
+        assert all(0 <= b < 1 for b in beats) and max(beats) - min(beats) > .3 and f["breath"] > 0
+        # What is machine in it is a mesh of its own on the same joints, and only that shines.
+        w.call("present", engines=["fauna"])
+        names = {m["name"] for m in w.call("present", engines=["fauna"])["meshes"]}
+        inner = next(n for n in names if n.endswith("_works"))
+        charge, shape = w.view(inner, "charge")[:2]
+        assert shape[1] == 2 and shape[0] == w.view(inner, "positions")[1][0]
+        much, far = charge[::2], charge[1::2]
+        assert max(much) > .5 and min(much) == 0 and 0 <= min(far) and max(far) <= 1 and max(far) > .4
+        for wrong in (dict(way=way[:2]), dict(speed=-1), dict(along=3), dict(way=[[0, 0, 0]] * 4)):
+            try:
+                w.call("fauna.embody", id=i, **wrong)
+                raise AssertionError("taken: %s" % wrong)
+            except TesseraError:
+                pass
+
+
+@test
+def fittings_are_whole_and_hold_who_walks_on_them():
+    with Tessera(size=65) as w:
+        put = lambda **a: w.call("fittings.set", **a)  # noqa: E731
+        # A pipe with its ends shut is one closed skin about the place it goes through.
+        put(kind="pipe", path=[[10, 5, 10], [20, 5, 10], [20, 12, 10]], radius=.5, shut=True, bolts=0, finish="rust")
+        w.call("present", engines=["fittings"])
+        at, tri = w.view("fittings.rust", "positions")[0], w.view("fittings.rust", "indices")[0]
+        spot = lambda i: tuple(round(v, 4) for v in at[i * 3:i * 3 + 3])  # noqa: E731
+        edges, volume = {}, 0
+        for k in range(0, len(tri), 3):
+            a, b, c = (spot(i) for i in tri[k:k + 3])
+            volume += sum(a[i] * (b[(i + 1) % 3] * c[(i + 2) % 3] - b[(i + 2) % 3] * c[(i + 1) % 3]) for i in range(3)) / 6
+            for e in ((a, b), (b, c), (c, a)):
+                if e[0] != e[1]:
+                    edges[e] = edges.get(e, 0) + 1
+        loose = [e for e, n in edges.items() if edges.get((e[1], e[0]), 0) != n]
+        assert not loose, (len(loose), len(edges), loose[:6])
+        assert .9 * math.pi * .25 * 16.7 < volume < 1.25 * math.pi * .25 * 17, volume
+        w.call("fittings.remove")
+        # A level walkway and a flight of stairs give what bodies stand on.
+        deck = put(kind="walkway", path=[[30, 14, 30], [40, 14, 30]], width=2)["boxes"]
+        flight = put(kind="stairs", path=[[20, 10, 40], [24, 13, 40]], width=1.5)["boxes"]
+        assert len(deck) == 1 and len(flight) == 16, (len(deck), len(flight))
+        for b in deck + flight:
+            w.call("physics.add", **b)
+        ball = w.call("physics.add", shape="sphere", radius=.2, position=[35, 15, 30])["id"]
+        for _ in range(60):
+            w.tick(1 / 30)
+        rest = next(b for b in record(w, "physics.bodies") if b["id"] == ball)["position"]
+        assert abs(rest[1] - 14.2) < .06, rest
+        for kind in (dict(kind="ladder", path=[[5, 9, 5], [5, 15, 5]], cage=True), dict(kind="truss", path=[[5, 20, 5], [25, 22, 5]], tip=.4), dict(kind="wall", position=[32, 9, 60], width=30, height=20)):
+            assert put(**kind)["triangles"] > 100, kind
+        assert [p["kind"] for p in record(w, "fittings.parts")] == ["walkway", "stairs", "ladder", "truss", "wall"]
+        for wrong in (dict(kind="door"), dict(kind="pipe", path=[[0, 0, 0]]), dict(kind="pipe", path=[[0, 0, 0], [5, 0, 0], [0, 0, 0]]), dict(kind="truss", path=[[0, 0, 0], [1, 0, 0], [2, 0, 0]]), dict(kind="wall"), dict(kind="stairs", path=[[0, 5, 0], [5, 0, 0]]), dict(kind="pipe", path=[[0, 0, 0], [5, 0, 0]], radius=0), dict(kind="pipe", path=[[0, 0, 0], [5, 0, 0]], finish="gold")):
+            try:
+                put(**wrong)
+                raise AssertionError("taken: %s" % wrong)
+            except TesseraError:
+                pass
+
+
+@test
 def lamps_are_hung_on_bodies():
     def told(w, **which):
         w.call("present", **which)
         got = w.view("", "lamps")
         flat = list(got[0]) if got else []
-        return [flat[i:i + 14] for i in range(0, len(flat), 14)]
+        return [flat[i:i + 19] for i in range(0, len(flat), 19)]
     with night_town("cpu") as w:
         town = told(w)
         assert len(town) > 400 and all(r[13] == 0 for r in town)
@@ -5619,7 +6807,7 @@ def lamps_are_hung_on_bodies():
         assert [o["bright"] for o in lamps] == [3, 2] and lamps[0]["cast"] == 3, lamps
         mine = lambda: [r for r in told(w, engines=["physics"]) if r[13]]  # noqa: E731
         low = mine()[1]
-        assert [round(v, 4) for v in low[3:]] == [0, 1, 2, 0, 0, 0, .1, .2, 1, 9, b["id"]], low
+        assert [round(v, 4) for v in low[3:]] == [0, 1, 2, 0, 0, 0, .1, .2, 1, 9, b["id"], 0, 0, 0, 0, 0], low
         for wrong in (dict(color=[1, 2, 0]), dict(size=[1]), dict(reach=-1), dict(bright=2000), dict(lit="noon"), dict(at=[0, 0])):
             try:
                 w.call("physics.lamp", id=b["id"], name="other", **wrong)
@@ -6047,6 +7235,92 @@ def dressed(garments, wind=0, clip="idle", seconds=1.5, body="man", then=None):
 
 
 @test
+def neutral_female_and_moving_pleats():
+    def mesh(body, **face):
+        with Tessera(size=17) as w:
+            w.call("render.submit", bodies=[dict(body=body, x=8, z=8, clip="idle", time=.2, face=face)])
+            name = next(m["name"] for m in w.call("present", engines=["render"])["meshes"] if m["moves"])
+            return list(w.view(name, "posed")[0])
+
+    base = mesh("woman")
+    assert len(base) > 3 * 133879 and all(map(math.isfinite, base))
+    assert base != mesh("woman", lid_close_l=1)
+    assert len(mesh("man")) < len(base)
+    def female(**params):
+        return mesh(dict(archetype="biped", params=dict(sex=1, **params)))
+    assert len(female(female_base=0)) < len(female())
+    assert female()[:83660*3] == female(eye_size=1.4, nose_size=1.4)[:83660*3]
+    _, skirt = dressed([dict(kind="skirt", pleated=True)], body="woman", seconds=.3, wind=3)
+    assert skirt and all(math.isfinite(x) and abs(x) < 40 for row in skirt for x in row)
+
+
+@test
+def a_face_from_its_measures_a_dress_in_one_laced_shoes_and_mended_clothes():
+    girl = dict(sex=1, age=11, height=1.3, hair=.9, female_base=0)
+    paint = {"shirt": 0xff0000, "trousers": 0x00ff00, "shoes": 0x0000ff, "eyes": 0x00ffff, "skin": 0xffffff, "hair": 0x101010}
+
+    def skin(**more):
+        with Tessera(size=17) as w:
+            w.call("render.submit", bodies=[{"body": {"archetype": "biped", "params": dict(girl, **more), "colors": paint}, "x": 8, "z": 8, "clip": "idle", "time": .2}])
+            name = next(m["name"] for m in w.call("present", engines=["render"])["meshes"] if m["moves"])
+            return ride_rows(w, name, "posed"), ride_rows(w, name, "colors"), len(w.view(name, "indices")[0]) // 3
+
+    def iris(body):
+        return [p for p, c in zip(*body[:2]) if c[0] < .25 * c[1] and abs(c[1] - c[2]) < .2 * c[1] + 1e-3 and c[1] > .08]
+    # Larger eyes are the same face told by another measure: as many triangles, only the places differ.
+    plain, big = skin(), skin(eye_size=1.4)
+    tall = [max(p[1] for p in e) - min(p[1] for p in e) for e in (iris(plain), iris(big))]
+    assert tall[1] > 1.15 * tall[0] and abs(big[2] - plain[2]) < 60, (tall, plain[2], big[2])
+    for part, most in dict(nose_size=1.4, mouth_size=1.3, jaw=1.2, chin=1.4, cheeks=1).items():
+        other = skin(**{part: most})
+        assert abs(other[2] - plain[2]) < 60 and any(math.dist(p, q) > .0004 for p, q in zip(plain[0], other[0])), (part, plain[2], other[2])
+    # A dress: what is above its seam is of one stuff down to where the skirt is held.
+    def low(b):
+        mid = sum(p[0] for p in b[0]) / len(b[0])
+        return min(p[1] for p, c in zip(*b[:2]) if c[0] > .2 and c[1] < .02 and c[2] < .02 and abs(p[0] - mid) < .1)
+    assert low(skin(dress=1)) > low(plain) + .02
+    # Shoes in their parts stand on the ground and reach no farther out than a sole does.
+    simple, laced = skin(boots=.5), skin(boots=.5, laced=1)
+    assert laced[2] > simple[2] + 1000
+    for k in (0, 2):
+        a, b = (max(p[k] for p in s[0] if p[1] < .1) - min(p[k] for p in s[0] if p[1] < .1) for s in (simple, laced))
+        assert b < a + .035, (k, a, b)
+    assert abs(min(p[1] for p in laced[0]) - min(p[1] for p in simple[0])) < .012
+    # The torch on the shoulder is one more part, in front of the chest.
+    lit = skin(pack=.7, torch=1)
+    pack = skin(pack=.7)
+    assert 300 < lit[2] - pack[2] < 6000
+    mount = set(lit[0]) - set(pack[0])
+    assert mount and max(p[0] for p in mount) < 0 and min(p[2] for p in mount) > 0
+    width, height, depth = [max(axis) - min(axis) for axis in zip(*mount)]
+    assert .025 < width < .05 and .07 < height < .09 and depth < .055, (width, height, depth)
+    # Patches are sewn on; dirt takes the colour out, most of it low down.
+    assert skin(patches=1)[2] > plain[2] + 1000
+    clean, dirty = (sum(c[1] for c in b[1] if c[0] < .01 and c[2] < .01) for b in (skin(), skin(soiled=1)))
+    assert dirty < clean * .8, (clean, dirty)
+    with Tessera(size=17) as w:
+        w.call("people.spawn", x=8, z=8, count=1)
+        faces = []
+        for more in ({}, dict(patches=1, soiled=.8)):
+            w.call("people.wear", person=0, garments=[dict(kind="skirt", fabric="wool", **more)])
+            w.tick(1 / 30)
+            w.call("present", engines=["people"])
+            faces.append((len(w.view("people.cloth", "indices")[0]), sum(w.view("people.cloth", "colors")[0]) / w.view("people.cloth", "colors")[1][0]))
+        assert faces[1][0] > faces[0][0] and faces[1][1] != faces[0][1]
+        w.call("people.wear", garments=[dict(kind="skirt", pleated=True)])
+        w.tick(1 / 30)
+        w.call("present", engines=["people"])
+        assert len(w.view("people.cloth", "indices")[0]) * 2 == faces[0][0] * 3
+        assert all(math.isfinite(x) for x in w.view("people.cloth", "positions")[0])
+        for bad in (dict(patches=2), dict(soiled=-1)):
+            try:
+                w.call("people.wear", person=0, garments=[dict(kind="skirt", **bad)])
+                raise AssertionError(bad)
+            except TesseraError:
+                pass
+
+
+@test
 def caps_packs_wide_sleeves_and_boots_go_round_the_body():
     """Each stands off the skin, stays outside the head, holds the hair down and moves with its joint."""
     paint = {"hat": 0xff0000, "pack": 0x00ff00, "pack_trim": 0x0000ff, "stripe": 0xff00ff, "stripe2": 0x00ffff, "shoes": 0xffff00}
@@ -6099,7 +7373,7 @@ def caps_packs_wide_sleeves_and_boots_go_round_the_body():
 @test
 def an_open_mouth_has_a_back():
     """What stands behind the head is not seen through the mouth, and nothing in there is as light as the sky."""
-    for body in ("man", "woman", "child"):
+    for body in ("man", {"preset": "woman", "params": {"female_base": 0}}, "child"):
         for face in ({"jaw_open": 1}, {"jaw_open": 0.35}, {"corners_up": 1, "lips_apart_wide": 0.8}):
             with Tessera(size=17) as w:
                 w.call("render.submit", bodies=[{"body": body, "x": 8, "z": 8, "face": face}],
@@ -6923,6 +8197,775 @@ def bodies_are_made_and_removed_many_at_once():
         assert w.call("physics.remove", ids=ids[:3])["removed"] == 3
         assert [b["id"] for b in record(w, "physics.bodies")] == ids[3:]
         assert w.call("physics.add", position=[5, 9, 8])["id"] > ids[-1], "numbers do not come back"
+
+
+@test
+def a_small_grub_crawls_and_rolls_where_it_may():
+    with Tessera(size=48) as w:
+        w.call("terrain.reset", size=48)
+        w.call("weather.set", wind_speed=0, rain=0)
+        length, seen, far, moved = 1.4, set(), 0, 0
+        body = w.call("physics.add", shape="convex", points=grub_sack(length), position=[24, .35, 24], material="wood")["id"]
+        form = w.call("fauna.embody", of=body, body={"preset": "giant_grub", "params": {"length": length, "girth": .42}}, roam=1, range=2, slime=.6)["id"]
+        for _ in range(900):
+            w.tick(1 / 15)
+            now = record(w, "fauna.forms")[0]
+            seen.add(now["clip"])
+            far = max(far, math.hypot(now["position"][0] - 24, now["position"][2] - 24))
+            if now["clip"] in ("crawl", "roll"):
+                rows = record(w, "fauna.moves")
+                assert rows and rows[0][0] == body and len(rows[0]) == 7, rows
+                moved += 1
+            assert .1 < now["position"][1] < .9, now["position"]
+        assert {"crawl", "roll"} <= seen and moved < 900, (seen, moved)
+        assert .5 < far < 4.5, far
+        rows, (count, comps, _) = w.view("fauna.joints")
+        assert comps == 12 and count >= 3 and set(rows[::12]) == {float(body)}, (comps, count, rows[:13])
+        # The coat of slime is a thing of its skin that a host may shade.
+        name = next(m["name"] for m in w.call("present", engines=["fauna"])["meshes"])
+        film = w.view(name, "film")[0]
+        assert min(film) >= 0 and max(film) <= 1 and .1 < sum(film) / len(film) < .9, (min(film), max(film), sum(film) / len(film))
+        for bad in (dict(slime=2), dict(roam=-1), dict(range=-5), dict(down=[0, 0])):
+            try:
+                w.call("fauna.embody", id=form, **bad)
+                raise AssertionError(bad)
+            except TesseraError:
+                pass
+
+
+@test
+def webs_moor_a_body_and_part_when_it_goes():
+    with Tessera(size=48) as w:
+        grub_room(w)
+        body = w.call("physics.add", shape="convex", points=grub_sack(4), position=[20, .9, 19], material="wood")["id"]
+        for _ in range(45):
+            w.tick(1 / 15)
+        made = w.call("grime.web", of=body, count=14, reach=6, strength=.2)
+        cob = w.call("grime.web", at=[15.2, 3, 15.2], reach=2, count=12)
+        torn = {q["id"]: q["torn"] for q in record(w, "grime.webs")}  # some hang loose from the first
+        ropes = lambda: [w.view("grime.threads")[0][i:i + 9] for i in range(0, len(w.view("grime.threads")[0]), 9)]  # noqa: E731
+        for _ in range(45):
+            w.tick(1 / 15)
+        webs = {q["id"]: q for q in record(w, "grime.webs")}
+        assert webs[made["id"]]["of"] == body and webs[made["id"]]["torn"] == torn[made["id"]], (torn, webs)
+        assert webs[cob["id"]]["lines"] > 10 and webs[cob["id"]]["torn"] == 0
+        before = ropes()
+        push = 1.5 * 9.81 * next(b["mass"] for b in record(w, "physics.bodies") if b["id"] == body)
+        # Its rows keep their places, so that a host may go from one state to the next.
+        snaps = 0
+        for k in range(60):
+            w.call("physics.force", id=body, force=[push, 0, 0])
+            w.tick(1 / 15)
+            if "grime.snaps" in [r if isinstance(r, str) else r["name"] for r in w.call("record")["records"]]:
+                events = record(w, "grime.snaps")
+                assert all(e["web"] == made["id"] and len(e["at"]) == 3 for e in events), events
+                snaps += len(events)
+        after = ropes()
+        webs = {q["id"]: q for q in record(w, "grime.webs")}
+        assert snaps > 3 and webs[made["id"]]["torn"] >= torn[made["id"]] + snaps, (snaps, webs)
+        assert len(after) == len(before)
+        assert webs[cob["id"]]["torn"] == 0
+        for row in after:
+            assert all(math.isfinite(v) for v in row) and row[1] > -.05 and row[5] > -.05, row
+        # What is gone takes its webs' hold with it; a web can be taken down.
+        assert w.call("grime.remove", web=cob["id"])["removed"] == 1
+        for bad in (dict(), dict(of=999), dict(at=[1, 2]), dict(of=body, count=-1), dict(of=body, strength=-1), dict(of=body, reach=0)):
+            was = w.call("grime.stats")
+            try:
+                w.call("grime.web", **bad)
+                raise AssertionError(bad)
+            except TesseraError:
+                assert w.call("grime.stats") == was
+
+
+@test
+def slime_drips_lies_and_is_smeared_about():
+    with Tessera(size=48) as w:
+        grub_room(w)
+        hung = w.call("physics.add", shape="convex", points=grub_sack(6), position=[24, 4, 26], pinned=True)["id"]
+        w.tick(1 / 15)
+        w.call("grime.slime", of=hung, drips=12, pool=0)
+        w.call("grime.window", x=24, z=26, size=30)
+        assert w.call("grime.stats")["lying_m3"] == 0
+        for _ in range(600):
+            w.tick(1 / 15)
+        lies = w.call("grime.stats")["lying_m3"]
+        assert lies > 1e-4, "strings and drops leave slime on the ground"
+
+        def marks():
+            rows = w.view("grime.marks")[0]
+            x0, z0, cell, n, _ = w.view("grime.window")[0]
+            return rows, x0, z0, cell, int(n)
+
+        rows, x0, z0, cell, n = marks()
+        wet = [(x0 + (i % n + .5) * cell, z0 + (i // n + .5) * cell) for i in range(n * n) if rows[2 * i] > .0007]
+        assert wet and all(abs(x - 24) < 3.5 and abs(z - 26) < 5 for x, z in wet), "it lies under what drips"
+        # A dry body that is dragged through it carries it along, and wipes the dust off.
+        w.call("grime.spill", x=20, z=32, radius=1.2, depth=.01)
+        body = w.call("physics.add", size=[.8, .5, .8], position=[20, .25, 32], material="wood")["id"]
+        push = 1.2 * 9.81 * next(b["mass"] for b in record(w, "physics.bodies") if b["id"] == body)
+        w.call("grime.age", years=30, x=24, z=32, radius=6, webs=0)
+        for _ in range(45):
+            w.call("physics.force", id=body, force=[push, 0, 0])
+            w.tick(1 / 15)
+        rows, x0, z0, cell, n = marks()
+        at = lambda x, z: 2 * (int((z - z0) / cell) * n + int((x - x0) / cell))  # noqa: E731
+        trail = [k * .1 + 22.2 for k in range(12)]
+        assert max(rows[at(x, 32)] for x in trail) > .0003, "smeared past the rim of the pool"
+        assert min(rows[at(x, 32) + 1] for x in trail) > .3 and rows[at(23, 35) + 1] == 0
+        assert w.view("grime.window")[0][4] > .3
+        for op, bad in (("slime", dict(of=999)), ("slime", dict(of=hung, much=2)), ("slime", dict(of=hung, drips=-1)), ("spill", dict(x=1)), ("age", dict(years=-1)), ("window", dict(size=1e6))):
+            was = w.call("grime.stats")
+            try:
+                w.call("grime." + op, **bad)
+                raise AssertionError((op, bad))
+            except TesseraError:
+                assert w.call("grime.stats") == was
+
+
+@test
+def old_rooms_get_cobwebs_and_grime_is_saved_whole():
+    with Tessera(size=48) as w, Tessera(size=48) as other:
+        grub_room(w)
+        w.tick(1 / 15)
+        made = w.call("grime.age", years=40, x=18, z=18, radius=6, webs=8, reach=1.5, height=4)
+        webs = record(w, "grime.webs")
+        assert made["webs"] == len(webs) and len(webs) >= 4, made
+        rows = w.view("grime.cobwebs")[0]
+        ends = [rows[i + k:i + k + 3] for i in range(0, len(rows), 9) for k in (0, 4)]
+        assert all(math.hypot(x - 18, z - 18) < 10 and -.05 < y < 8 for x, y, z in ends)
+        # They hang where walls meet: each has ends on a wall.
+        assert sum(min(abs(x - 14.5), abs(z - 14.5)) < .03 for x, _, z in ends) > len(webs), sorted(min(abs(x - 14.5), abs(z - 14.5)) for x, _, z in ends)[:9]
+        body = w.call("physics.add", shape="convex", points=grub_sack(3), position=[18, .7, 18], material="wood")["id"]
+        w.tick(1 / 15)
+        w.call("grime.web", of=body, count=10, reach=4), w.call("grime.slime", of=body, drips=5), w.call("grime.window", follow=body, size=20)
+        for _ in range(20):
+            w.tick(1 / 15)
+        other.call("load", data=w.call("save"))
+        for _ in range(20):
+            w.tick(1 / 15), other.tick(1 / 15)
+        one, two = w.call("grime.stats"), other.call("grime.stats")
+        assert all(abs(one[k] - two[k]) < 1e-5 for k in one), (one, two)
+        for name in ("grime.threads", "grime.strings"):
+            a, b = w.view(name)[0], other.view(name)[0]
+            assert len(a) == len(b) and max(abs(p - q) for p, q in zip(a, b)) < 1e-4, name
+        w.call("grime.reset")
+        assert w.call("grime.stats")["webs"] == 0
+
+
+@test
+def silk_is_dense_and_is_carried_off_by_who_goes_through():
+    with Tessera(size=48) as w:
+        grub_room(w)
+        w.call("physics.add", material="stone", pinned=True, size=[2, 8, 1], position=[18, 4, 18])
+        girl = w.call("physics.add", shape="capsule", radius=.2, height=.92, upright=True, position=[18, .7, 21])["id"]
+        thin = w.call("grime.web", at=[15.8, 1, 16.4], reach=2.6, seed=14)
+        thick = [w.call("grime.web", at=[15.8, y, 16.4], reach=2.6, seed=4 + int(y * 10), dense=5) for y in (.6, 1, 1.4)]
+        assert thick[1]["fine"] > 3 * thin["fine"], (thin, thick)
+        for bad in (dict(dense=-1), dict(dense=1e9)):
+            was = w.call("grime.stats")
+            try:
+                w.call("grime.web", at=[15.8, 1, 16.4], **bad)
+                raise AssertionError(bad)
+            except TesseraError:
+                assert w.call("grime.stats") == was
+        w.call("simulate", seconds=3, dt=1 / 15)
+        rows = lambda: list(w.view("grime.cobwebs")[0])  # noqa: E731
+
+        def walk(way, seconds):
+            most, a = 0, rows()
+            for _ in range(int(seconds * 15)):
+                w.call("physics.walk", bodies=[girl], velocity=way, accel=30)
+                w.tick(1 / 15)
+                b = rows()
+                most = max([most] + [math.dist(a[k:k + 3], b[k:k + 3]) for k in range(0, len(b), 9) if a[k + 3] > 0 < b[k + 3]])
+                a = b
+            return most
+        # The air she draws along moves them before she touches any.
+        torn = w.call("grime.stats")["torn"]
+        assert walk([-1.5, 0], 1.45) > .02
+        walk([0, -1.4], 3.2), walk([1.4, 0], 2.5)
+        at = next(b["position"] for b in record(w, "physics.bodies") if b["id"] == girl)
+        r = rows()
+        on = sum(1 for k in range(0, len(r), 9) if r[k + 3] > 0 and math.hypot(r[k] - at[0], r[k + 2] - at[2]) < .35)
+        assert w.call("grime.stats")["torn"] > torn + 5 and on >= 3, (torn, w.call("grime.stats")["torn"], on)
+
+
+@test
+def slime_holds_the_feet_and_comes_up_in_strings():
+    with Tessera(size=48) as w:
+        w.call("terrain.reset", size=48), w.call("weather.set", wind_speed=0, rain=0)
+        girl = w.call("physics.add", shape="capsule", radius=.2, height=.92, upright=True, position=[16, .7, 40])["id"]
+        w.call("grime.window", follow=girl, size=40), w.call("grime.spill", x=24, z=40, radius=4, depth=.006)
+        dry, wet, pulls = 0, [], 0
+        for i in range(90):
+            w.call("physics.walk", bodies=[girl], velocity=[4, 0], accel=30)
+            b = next(b for b in record(w, "physics.bodies") if b["id"] == girl)
+            x, _, z = b["position"]
+            up = .05 * math.sin(i)
+            w.call("grime.feet", body=girl, left=[x, .06 + up, z + .08], right=[x, .06 - up, z - .08])
+            w.tick(1 / 15)
+            speed = math.hypot(b["velocity"][0], b["velocity"][2])
+            if x < 19:
+                dry = max(dry, speed)
+            elif x > 21:
+                wet.append(speed)
+                rows = w.view("grime.pulls")
+                pulls = max(pulls, len(rows[0]) // rows[1][1] if rows else 0)
+        assert dry > 3.5 and wet and max(wet) < 1.6 and min(wet) > .2, (dry, wet)
+        assert pulls >= 4, pulls
+
+
+@test
+def acid_eats_the_ground_and_none_is_lost():
+    with Tessera(size=48) as w, Tessera(size=48) as other:
+        w.call("terrain.reset", size=48), w.call("weather.set", wind_speed=0, rain=0)
+        w.call("grime.window", x=24, z=24, size=20), w.call("grime.acid", at=[24, .5, 24], volume=.0035)
+        depth, bubbles, fumes = [], 0, 0
+        for i in range(240):
+            w.tick(1 / 15)
+            s = w.call("grime.stats")
+            assert abs(s["acid_came_m3"] - s["acid_flying_m3"] - s["acid_lying_m3"] - s["acid_used_m3"] - s["acid_elsewhere_m3"]) < 1e-6, s
+            bubbles, fumes = max(bubbles, s["bubbles"]), max(fumes, s["fumes"])
+            if i % 60 == 59:
+                depth.append(max(w.view("grime.acid")[0][1::2]))
+            if i == 60:
+                other.call("load", data=w.call("save"))
+            if i > 60:
+                other.tick(1 / 15)
+        assert abs(s["acid_came_m3"] - .0035) < 1e-6 and s["eaten_m3"] > 1e-4, s
+        assert depth == sorted(depth) and .02 < depth[-1] < .4, depth
+        assert bubbles > 10 and fumes > 3, (bubbles, fumes)
+        assert abs(other.call("grime.stats")["eaten_m3"] - s["eaten_m3"]) < 1e-6
+        for bad in (dict(), dict(at=[1, 2]), dict(at=[24, 1, 24], volume=-1), dict(at=[24, 1, 24], volume=99)):
+            was = w.call("grime.stats")
+            try:
+                w.call("grime.acid", **bad)
+                raise AssertionError(bad)
+            except TesseraError:
+                assert w.call("grime.stats") == was
+
+
+@test
+def acid_does_not_stay_on_a_steep_wall():
+    with Tessera(size=48) as w:
+        w.call("terrain.reset", size=48), w.call("weather.set", wind_speed=0, rain=0)
+        w.call("terrain.set", heights=[20.0 if x >= 24 else 0.0 for _ in range(48) for x in range(48)])
+        w.call("grime.window", x=22, z=24, size=20), w.call("grime.acid", at=[21, 4, 24], velocity=[9, 0, 0], volume=.004)
+        for _ in range(45):
+            w.tick(1 / 15)
+        rows = w.view("grime.bubbles")
+        assert rows and rows[0] and max(rows[0][1::5]) < 1, max(rows[0][1::5]) if rows else None
+
+
+@test
+def scene_spitting():
+    scene("spitting")
+
+
+@test
+def she_rolls_out_of_the_way_once():
+    with Tessera(size=33) as w:
+        w.call("weather.set", wind_speed=0, rain=0)
+        w.call("people.spawn", x=16, z=16, count=1)
+
+        def tall():
+            made = w.call("present", engines=["people"])["meshes"]
+            v = w.view(next(m["name"] for m in made if m["moves"] and m["name"].startswith("person_")), "posed")[0]
+            return min(v[1::3]), max(v[1::3]), list(v)
+        w.call("people.hold", person=0, clip="idle", yaw=0), w.tick(1 / 60)
+        ground, top, _ = tall()
+        for clip, least in (("roll_left", .5), ("roll_right", .5), ("roll_ahead", .5), ("backstep", .97)):
+            w.call("people.hold", person=0, clip=clip, yaw=0, once=True)
+            low = under = 1e9
+            for _ in range(48):
+                w.tick(1 / 60)
+                a, b, _ = tall()
+                low, under = min(low, b - ground), min(under, a - ground)
+            assert low < least * (top - ground) + .05 and under > -.12, (clip, low, under, top - ground)
+            # It stays at the end of it, on its feet.
+            one = tall()
+            for _ in range(20):
+                w.tick(1 / 60)
+            two = tall()
+            assert max(abs(p - q) for p, q in zip(one[2], two[2])) < .02 and two[1] - ground > .85 * (top - ground), (clip, two[1] - ground)
+        refused(lambda: w.call("people.hold", person=0, clip="somersault"))
+
+
+@test
+def footsteps_say_where_and_on_what_people_tread():
+    with Tessera(size=65, seed=5) as w:
+        w.call("terrain.reset", height=2)
+        w.call("people.spawn", x=32, z=32, count=1)
+        steps, seen, off = [], None, []
+        for _ in range(1500):
+            w.tick(1 / 60)
+            rows = record(w, "people.steps") or []
+            for r in rows:
+                steps.append(r)
+                assert abs(r[4] - 2) < 1e-6 and r[10] == "earth" and .2 < r[8] < .35 and r[1] == 0, r
+            if rows and rows[-1][7] > .6:
+                seen = [rows[-1], 0]
+            elif seen:
+                seen[1] += 1
+                if seen[1] == 12 and not rows:  # that sole lies flat now: the skin says where
+                    made = w.call("present", engines=["people"])["meshes"]
+                    name = next(m["name"] for m in made if m["moves"] and m["name"].startswith("person_"))
+                    at, who = w.view(name, "posed")[0], w.view(name, "instances")[0]
+                    c, s = math.cos(who[3]), math.sin(who[3])
+                    low = [(who[0] + c * at[i] + s * at[i + 2], who[2] - s * at[i] + c * at[i + 2]) for i in range(0, len(at), 3) if at[i + 1] < .012]
+                    r = seen[0]
+                    near = [p for p in low if math.hypot(p[0] - r[3], p[1] - r[5]) < .3]
+                    if near and abs(who[3] - r[6]) < .02:
+                        mid = [(min(p[k] for p in near) + max(p[k] for p in near)) / 2 for k in (0, 1)]
+                        off.append(math.hypot(mid[0] - r[3], mid[1] - r[5]))
+            if len(off) >= 8:
+                break
+        assert len(off) >= 4 and sorted(off)[len(off) // 2] < .05, off
+        assert [r[0] for r in steps] == list(range(1, len(steps) + 1)), "numbered one after another"
+        going = [r for r in steps if r[7] > .6]
+        assert all(a[2] != b[2] for a, b in zip(going, going[1:]) if b[0] == a[0] + 1), "left and right take turns"
+        stand = [r for r in steps if r[7] == 0]
+        assert len(stand) % 2 == 0, stand
+
+
+@test
+def footprints_in_snow_fill_melt_and_are_kept():
+    def heights(w):
+        w.call("present", engines=["terrain"])
+        at = w.view("terrain.tracks", "positions")
+        return (at[0][1::3], w.view("terrain.tracks", "indices")[0]) if at else ([], [])
+
+    with Tessera(size=65, seed=5) as w:
+        w.call("terrain.reset", height=2), w.call("weather.reset", day_of_year=20, time_scale=0)
+        press = lambda x, side="left", **a: w.call("terrain.press", x=x, z=30.5, yaw=90, side=side, **a)  # noqa: E731
+        assert press(30.5)["depth"] == 0 and heights(w)[0] == [], "no snow, no print"
+        w.call("weather.set", temperature=-8, rain=.3, wind_speed=1), w.call("weather.advance", hours=6), w.call("weather.set", rain=0)
+        snow = w.channel("weather.snow")[0][30 * 65 + 30]
+        assert snow > .05, snow
+        deep = press(30.5)["depth"]
+        assert .4 * snow < deep < .56 * snow, (deep, snow)
+        press(31.2, "right")
+        y, idx = heights(w)
+        assert abs(min(y) - (2 - deep)) < .002, (min(y), deep)
+        assert 2.005 < max(y) < 2 + .23 * deep + 1e-4, "snow pushed out lies about it"
+        # One ground: both meshes together cover the map once, with no gap or fold seen from above,
+        # also where cells divided more and less finely meet.
+        for x in range(33, 60):
+            press(x + .3, "right" if x % 2 else "left")
+        w.call("present", engines=["terrain"], eye=[30, 4, 30])
+        area = 0
+        sides = {}
+        for name in ("terrain", "terrain.tracks"):
+            p, k = w.view(name, "positions")[0], w.view(name, "indices")[0]
+            for t in range(0, len(k), 3):
+                a, b, c = (k[t + i] * 3 for i in range(3))
+                one = ((p[b + 2] - p[a + 2]) * (p[c] - p[a]) - (p[b] - p[a]) * (p[c + 2] - p[a + 2])) / 2
+                assert one > -1e-6, (name, one)
+                area += one
+                at = [(p[k[t + i] * 3], p[k[t + i] * 3 + 2]) for i in range(3)]
+                for i in range(3):
+                    sides[at[i], at[(i + 1) % 3]] = sides.get((at[i], at[(i + 1) % 3]), 0) + 1
+        assert abs(area - 64 * 64) < .02, area
+        inner = lambda a, b: not any(a[i] == b[i] in (0, 64) for i in (0, 1))  # noqa: E731
+        lone = [e for e in sides if inner(*e) and (e[1], e[0]) not in sides]
+        assert not lone and max(sides.values()) == 1, (len(lone), lone[:3])
+        refused(lambda: press(30.5, "middle")), refused(lambda: press(-4))
+        kept, before = w.call("save"), list(heights(w)[0])
+        w.tick(1 / 60)
+        assert w.call("terrain.stats")["prints"] == 29
+        # New snow fills them up; what melts takes them away.
+        w.call("weather.set", rain=.1), w.call("weather.advance", hours=4), w.tick(1 / 60)
+        filled, fell = heights(w)[0], w.channel("weather.snow")[0][30 * 65 + 30] - snow
+        assert fell > .003 and abs(min(filled) - min(y) - .8 * fell) < .002, (min(y), min(filled), fell)
+        w.call("weather.set", rain=0, temperature=9), w.call("weather.advance", hours=96), w.tick(1 / 60)
+        assert w.call("terrain.stats")["prints"] == 0 and heights(w)[0] == []
+        with Tessera(size=65, seed=5) as other:
+            other.call("load", data=kept)
+            assert other.call("terrain.stats")["prints"] == 29 and list(heights(other)[0]) == list(before)
+
+
+def told(w, name):
+    try:
+        return record(w, name)
+    except TesseraError:
+        return None
+
+
+@test
+def flakes_fill_the_air_about_the_eye_and_wind_sweeps_the_snow():
+    with Tessera(size=65, seed=5) as w:
+        w.call("terrain.reset", height=2)
+        w.call("weather.reset", day_of_year=20, hour=12, time_scale=1)
+        w.call("weather.set", temperature=-8, rain=1, wind_speed=0)
+        w.tick(1 / 30)
+
+        def flakes():
+            w.call("present", engines=["weather"], eye=[32, 6, 32])
+            v, shape = w.view("snowflake", "instances")[:2]
+            return [v[i:i + 3] for i in range(0, len(v), shape[1])]
+        all_ = flakes()
+        away = [math.dist(p, (32, 6, 32)) for p in all_]
+        assert len(all_) > 2000 and max(away) < 14 and all(p[1] >= 2 for p in all_), (len(all_), max(away))
+        # Denser close by: an eighth of the room holds more than an eighth of them.
+        assert sum(d < 3.5 for d in away) > 1.6 * len(away) * (3.5 / 13.5) ** 3
+        w.call("weather.set", rain=0)
+        w.call("present", engines=["weather"], eye=[32, 6, 32])
+        assert not w.view("snowflake", "instances"), "none falls from a clear sky"
+        w.call("weather.set", rain=0.8)
+        w.call("weather.advance", hours=12)
+
+        def blown(speed, temperature):
+            w.call("weather.set", rain=0, wind_speed=speed, wind_dir=0, temperature=temperature)
+            w.tick(1 / 30)
+            w.call("present", engines=["weather"], eye=[32, 4, 32])
+            v = w.view("weather.spindrift", "instances")
+            return [] if not v else [v[0][i:i + 3] for i in range(0, len(v[0]), v[1][1])]
+        assert not blown(2, -8) and not blown(14, 3), "a breeze lifts none, nor does a gale lift wet snow"
+        grains = blown(14, -8)
+        assert len(grains) > 300 and max(p[1] for p in grains) < 2.6, "it stays close to the ground"
+        for op in ({"ice": 1}, {"ice": 0}):
+            assert w.call("weather.set", **op)["ice"] == op["ice"]
+
+
+@test
+def snow_flies_up_and_its_dust_sinks():
+    with Tessera(size=65, seed=5) as w:
+        snowed_in(w)
+        assert not told(w, "effects.snow")
+        w.call("effects.snow", x=32, z=32)
+        most = 0
+        for k in range(60):
+            w.tick(1 / 60)
+            most = max(most, told(w, "effects.snow")["dust"])
+        half = told(w, "effects.snow")
+        assert most > 0.02 and half["flying"] > 500, (most, half)
+        saved = w.call("save")
+        for _ in range(30):
+            w.tick(1 / 60)
+        after = told(w, "effects.snow")
+        w.call("load", data=saved)
+        for _ in range(30):
+            w.tick(1 / 60)
+        again = told(w, "effects.snow")
+        assert abs(again["flying"] - after["flying"]) < 4 and abs(again["dust"] - after["dust"]) < 1e-3 * after["dust"], (again, after)
+        for _ in range(660):
+            w.tick(1 / 60)
+        assert told(w, "effects.snow")["dust"] == 0, "the air clears; clods stay lying"
+        # A body thrown through snow throws it up by itself; one on bare ground does not.
+        for bare in (False, True):
+            w.call("effects.reset")
+            if bare:
+                w.call("weather.reset", day_of_year=200, hour=12, time_scale=0)
+            b = w.call("physics.add", shape="sphere", radius=0.3, position=[20, 3, 40], mass=60)["id"]
+            w.call("physics.impulse", id=b, impulse=[300, 0, 0])
+            for _ in range(40):
+                w.tick(1 / 60)
+            assert bool(told(w, "effects.snow")) != bare
+            w.call("physics.remove", id=b)
+        for bad in ({"size": 0}, {"power": 9}, {"amount": -1}):
+            refused(lambda: w.call("effects.snow", **bad))
+
+
+@test
+def snow_loads_boughs_and_slides_off():
+    with Tessera(size=65, seed=5) as w:
+        w.call("effects.reset")
+        snowed_in(w)
+        w.call("flora.plant", points=[[32, 32]], kind="spruce", size=8)
+        w.call("flora.plant", points=[[44, 32]], kind="oak", size=8)
+
+        def drawn():
+            w.call("present", engines=["flora"], eye=[32, 4, 40])
+            text = exported_text(w, "instances.json", formats=["instances"])
+            return text.count(".laden.snow")
+        assert drawn(), "a spruce carries snow of its own"
+        assert w.call("flora.shake", x=32, z=32)["count"] == 1
+        assert w.call("flora.shake", x=32, z=32)["count"] == 0, "it can only fall once"
+        assert w.call("flora.shake", x=44, z=32)["count"] == 0
+        rows, seen = [], 0
+        for _ in range(120):
+            w.tick(1 / 60)
+            rows += told(w, "flora.shed") or []
+            seen = max(seen, (told(w, "effects.snow") or {}).get("flying", 0))
+        assert len(rows) >= 16 and [r[0] for r in rows] == list(range(1, len(rows) + 1)), len(rows)
+        assert rows[0][2] > rows[-1][2] + 2, "the top lets go first"
+        assert seen > 200
+        # What runs into the stem does the same once it is loaded again.
+        w.call("weather.set", rain=1)
+        w.call("weather.set", time_scale=3600)
+        for _ in range(120):
+            w.tick(1 / 6)
+        w.call("weather.set", rain=0, time_scale=0)
+        b = w.call("physics.add", shape="sphere", radius=0.4, position=[29, 4, 32], mass=80)["id"]
+        w.call("physics.impulse", id=b, impulse=[900, 0, 0])
+        hit = []
+        for _ in range(120):
+            w.tick(1 / 60)
+            hit += told(w, "flora.shed") or []
+        assert hit, "a body that strikes the stem shakes it"
+        refused(lambda: w.call("flora.shake", reach=0))
+
+
+@test
+def ribs_cut_steep_faces_and_leave_gentle_ground():
+    n, land = 129, {}
+    for ribs in (0, 1):
+        with Tessera(size=n, seed=5) as w:
+            w.call("terrain.generate", preset="mountains", ribs=ribs, paint=False)
+            land[ribs] = list(w.channel("terrain.height")[0])
+            refused(lambda: w.call("terrain.generate", preset="hills", ribs=2)), refused(lambda: w.call("terrain.generate", ribs=.5))
+    steep, gentle = [], []
+    for z in range(4, n - 4):
+        for x in range(4, n - 4):
+            k, h = z * n + x, land[0]
+            slope = math.hypot(h[k + 3] - h[k - 3], h[k + 3 * n] - h[k - 3 * n]) / 6
+            bend = lambda f: abs(f[k - 1] + f[k + 1] + f[k - n] + f[k + n] - 4 * f[k])  # noqa: E731
+            (steep if slope > .7 else gentle if slope < .1 else []).append(bend(land[1]) - bend(h))
+    assert len(steep) > 300 and len(gentle) > 100, (len(steep), len(gentle))
+    assert sum(steep) / len(steep) > .1 and sum(gentle) / len(gentle) < .25 * sum(steep) / len(steep), (sum(steep) / len(steep), sum(gentle) / len(gentle))
+
+
+@test
+def bodies_plough_snow_and_the_wind_drifts_it():
+    def snowed(w, hours=20):
+        w.call("terrain.reset", height=2), w.call("weather.reset", day_of_year=20, time_scale=0)
+        w.call("weather.set", temperature=-8, rain=.8, wind_speed=1), w.call("weather.advance", hours=hours)
+        w.call("weather.set", rain=0), w.tick(1 / 60)
+
+    def surface(w, eye=(31, 4, 32)):
+        w.call("present", engines=["terrain"], eye=list(eye))
+        p = w.view("terrain.tracks", "positions")
+        return {(round(p[0][i], 4), round(p[0][i + 2], 4)): p[0][i + 1] for i in range(0, len(p[0]), 3)} if p else {}
+
+    with Tessera(size=65, seed=5) as w:
+        snowed(w)
+        deep = w.channel("weather.snow")[0][30 * 65 + 30]
+        bears = w.channel("terrain.firm")[0][30 * 65 + 30]
+        assert .3 < deep and 1.7 < bears < 1.95, (deep, bears)
+        ball = w.call("physics.add", shape="sphere", radius=.3, position=[28, 2.3, 30.5], mass=60)["id"]
+        for _ in range(60):
+            w.tick(1 / 60)
+        w.call("physics.impulse", id=ball, impulse=[240, 0, 0])
+        for _ in range(12):
+            w.tick(1 / 60)
+        early = surface(w)
+        for _ in range(230):
+            w.tick(1 / 60)
+        x, y, z = w.view("physics.poses")[0][1:4]
+        assert abs(y - .3 - bears) < .03 and x > 30, "it rests where the snow bears it: %s" % [x, y, z]
+        late = surface(w)
+        mid = [late[k] for k in late if abs(k[0] - 29.5) < .3 and abs(k[1] - 30.5) < .05]
+        bank = [late[k] for k in late if abs(k[0] - 29.5) < .3 and .2 < abs(k[1] - 30.5) < .7]
+        assert max(mid) < 2 - .6 * (2 - bears) and max(bank) > 2.02, (min(mid), max(bank), bears)
+        # What is too steep slides: no bank of loose snow stays upright.
+        across = sorted((k[1], late[k]) for k in late if abs(k[0] - 29.5) < 1e-6)
+        assert max(abs(b[1] - a[1]) / (b[0] - a[0]) for a, b in zip(across, across[1:])) < 3.2
+        assert early and w.call("terrain.stats")["ploughed"] > 1
+        with Tessera(size=65, seed=5) as v:
+            v.call("load", data=w.call("save"))
+            again = surface(v)
+            assert again.keys() == late.keys() and max(abs(again[k] - late[k]) for k in late) < 1e-5
+        # Snow that blows fills it and makes drifts, which feet stand on.
+        w.call("physics.remove", id=ball)
+        w.call("weather.set", wind_speed=11, wind_dir=0), w.call("weather.advance", hours=1), w.tick(1 / 60)
+        part = surface(w)
+        w.call("weather.advance", hours=9), w.tick(1 / 60)
+        stats = w.call("terrain.stats")
+        assert min(part.values()) > min(late.values()) and stats["ploughed"] == 0 and stats["drifted"] > .8, stats
+        drifts = surface(w)
+        assert max(drifts.values()) - min(drifts.values()) > .15
+        # Steeper in the lee than on the side the wind comes from.
+        falls = [drifts[k] - drifts[k[0] - .5, k[1]] for k in drifts if (k[0] - .5, k[1]) in drifts and 20 < k[0] < 42 and 21 < k[1] < 43]
+        lean = sum(v ** 3 for v in falls) / len(falls) / (sum(v * v for v in falls) / len(falls)) ** 1.5
+        assert lean < -.25, lean
+        w.call("people.spawn", x=32, z=32, count=1)
+        for _ in range(120):
+            w.tick(1 / 30)
+        one = record(w, "people.agents")[0]
+        near = surface(w, (one[0], 4, one[2]))
+        top = min(near.items(), key=lambda e: math.hypot(e[0][0] - one[0], e[0][1] - one[2]))[1]
+        assert .1 < top - one[1] < .4, (top, one[:3])
+        w.call("weather.set", temperature=12, wind_speed=1), w.call("weather.advance", hours=400), w.tick(1 / 60)
+        assert w.channel("weather.snow")[0][2000] == 0 and not surface(w)
+        refused(lambda: record(w, "terrain.drifts"))
+        assert w.call("terrain.stats")["drifted"] == 0
+
+
+@test
+def people_leave_a_trail_in_snow_and_stand_in_it():
+    with Tessera(size=65, seed=5) as w:
+        w.call("terrain.reset", height=2), w.call("weather.reset", day_of_year=20, time_scale=0)
+        w.call("weather.set", temperature=-8, rain=.3, wind_speed=1), w.call("weather.advance", hours=6), w.call("weather.set", rain=0)
+        w.call("people.spawn", x=32, z=32, count=2)
+        steps = []
+        for _ in range(900):
+            w.tick(1 / 30)
+            steps += record(w, "people.steps") or []
+        assert len(steps) > 20 and all(r[10] == "snow" for r in steps), len(steps)
+        w.tick(0)
+        assert w.call("terrain.stats")["prints"] == len(steps)
+        assert all(1.7 < a[1] < 1.98 for a in record(w, "people.agents")), "feet are down in it"
+        for r in steps[-6:]:
+            w.call("present", engines=["terrain"], eye=[r[3], 4, r[5]])
+            p = w.view("terrain.tracks", "positions")[0]
+            under = [p[i + 1] for i in range(0, len(p), 3) if math.hypot(p[i] - r[3], p[i + 2] - r[5]) < .05]
+            assert under and abs(min(under) - r[4]) < .02, (r, under[:3])
+
+
+@test
+def ground_underfoot_is_told_apart():
+    with Tessera(size=65, seed=5) as w:
+        w.call("terrain.reset", height=2)
+        w.call("terrain.region", tool="sand", circle={"x": 32, "z": 32, "r": 28})
+        w.call("people.spawn", x=32, z=32, count=3)
+        seen = set()
+        for _ in range(600):
+            w.tick(1 / 30)
+            seen |= {r[10] for r in record(w, "people.steps") or []}
+        assert "sand" in seen and seen <= {"sand", "earth"}, seen
+
+
+def heard(w, ticks, each=None, dt=1 / 60):
+    """The samples of so many ticks, left and right."""
+    left, right = [], []
+    for _ in range(ticks):
+        w.tick(dt)
+        block = w.view("sound.block")[0]
+        left += block[0::2]
+        right += block[1::2]
+        if each:
+            each()
+    return left, right
+
+
+def level_of(s):
+    return 10 * math.log10(max(1e-20, sum(v * v for v in s) / max(1, len(s))))
+
+
+def brightness(s, rate):
+    """Middle frequency of what is heard, from how fast it turns."""
+    slope = sum((b - a) ** 2 for a, b in zip(s, s[1:]))
+    return math.sqrt(slope / max(1e-20, sum(v * v for v in s))) * rate / (2 * math.pi)
+
+
+def wav(r):
+    data = base64.b64decode(r["wav_base64"])
+    assert data[:4] == b"RIFF" and data[8:16] == b"WAVEfmt " and struct.unpack("<I", data[4:8])[0] == len(data) - 8
+    return [v / 32767 for v in struct.unpack("<%dh" % ((len(data) - 44) // 2), data[44:])][0::2]
+
+
+@test
+def sounds_are_as_loud_as_said_and_tell_materials_apart():
+    with Tessera(size=33) as w:
+        sample = lambda **a: w.call("sound.sample", encode="base64", **a)  # noqa: E731
+        def loudest(s, rate=48000):  # as an ear takes it in: little of what is low
+            low, slow, sums = math.exp(-2 * math.pi * 180 / rate), 0, [0]
+            for v in s:
+                slow = v + (slow - v) * low
+                sums.append(sums[-1] + (v - slow) ** 2)
+            span = int(.035 * rate)
+            return 10 * math.log10(max(b - a for a, b in zip(sums, sums[span:])) / span)
+
+        # The same cause is as loud whichever of its variants comes, and none is the same as another.
+        for cause in ({"kind": "step", "b": "snow", "speed": 1.4}, {"kind": "hit", "a": "metal", "b": "stone", "mass": .5, "speed": 1}, {"kind": "door_shut", "a": "wood"}):
+            made = [wav(sample(seed=k, level=60, **cause)) for k in range(1, 6)]
+            levels = [loudest(s) for s in made]
+            assert max(levels) - min(levels) < 1 and abs(levels[0] + 20) < 1, (cause, levels)
+            assert made[0] != made[1]
+        # Louder with speed and weight.
+        assert sample(kind="step", speed=3)["level"] > sample(kind="step", speed=1)["level"] + 4
+        assert abs(sample(kind="hit", mass=10)["level"] - sample(kind="hit", mass=1)["level"] - 10) < .1
+        # Grounds: brightness and length set each pair apart.
+        kind = {}
+        for ground in ("snow", "paved", "rock", "wood", "grass", "sand", "water", "earth"):
+            s = [wav(sample(kind="step", b=ground, speed=1.4, level=60, seed=k)) for k in (1, 2, 3)]
+            def long(v):
+                total, run = sum(x * x for x in v), 0
+                for i, x in enumerate(v):
+                    run += x * x
+                    if run > .9 * total:
+                        return i / 48000
+            kind[ground] = (math.log2(sum(brightness(v, 48000) for v in s) / 3), math.log2(sum(long(v) for v in s) / 3))
+        for a, b in itertools.combinations(kind, 2):
+            assert math.dist(kind[a], kind[b]) > .25, (a, b, kind)
+        deep = [brightness(wav(sample(kind="hit", a="metal", b="metal", mass=m)), 48000) for m in (.05, 2, 200)]
+        assert deep[0] > 1.5 * deep[1] > 2 * deep[2], deep
+        refused(lambda: sample(kind="moo"), lambda: sample(kind="hit", a="cheese"), lambda: sample(kind="hit", mass=-1), lambda: w.call("sound.play", kind="knock"),
+                lambda: w.call("sound.take"), lambda: w.call("sound.listen", at=[1, 2]), lambda: w.call("sound.listen", rate=10))
+
+
+@test
+def sound_follows_what_happens_and_is_silent_without():
+    with Tessera(size=65, seed=5) as w:
+        w.call("terrain.reset", height=0)
+        w.tick(1 / 60)
+        assert w.view("sound.block") is None, "nothing is made before somebody listens"
+        w.call("sound.listen", at=[32, 1.6, 32], yaw=0, rate=24000, keep=5)
+        left, right = heard(w, 60)
+        assert len(left) == 24000 and not any(left) and not any(right), "nothing happens"
+        # A box dropped 20 m off to the left (+x, facing +z) is heard as it strikes, 58 ms on, more on the left.
+        w.call("physics.add", shape="box", size=[.3, .3, .3], material="wood", position=[52, 1.2, 32])
+        struck = []
+        left, right = heard(w, 60, lambda: struck.extend(w.call("record", name="physics.bodies")["value"][0]["velocity"][1:2]))
+        assert min(struck) < -4 and abs(struck[-1]) < .1, "it lands"
+        first = next(i for i, v in enumerate(left) if abs(v) > 1e-4) / 24000
+        fall = math.sqrt(2 * (1.2 - .15) / 9.81)
+        assert abs(first - fall - 20 / 341) < .03, (first, fall)
+        assert level_of(left) > level_of(right) + 6, (level_of(left), level_of(right))
+        kept = w.call("sound.take", encode="base64")
+        assert abs(kept["seconds"] - 2) < 1e-6 and kept["peak"] > 0 and w.call("sound.take", encode="base64")["seconds"] == 0
+        # The nearer the louder, six dB for half the way.
+        far = w.call("sound.play", kind="knock", at=[42, 1.6, 32])["level"]
+        near = w.call("sound.play", kind="knock", at=[37, 1.6, 32])["level"]
+        assert abs(near - far - 20 * math.log10(2)) < .1
+        heard(w, 60)
+        assert w.call("sound.state")["sounds"] == {}
+        w.call("sound.listen", off=True), w.tick(1 / 60)
+        assert w.view("sound.block") is None
+
+
+@test
+def footsteps_splashes_rain_wind_fire_and_thunder_are_heard():
+    with Tessera(size=65, seed=5) as w:
+        w.call("terrain.reset", height=2), w.call("people.spawn", x=32, z=32, count=1)
+        w.call("sound.listen", at=[32, 3.6, 32], rate=16000)
+        steps = loud = 0
+        for _ in range(900):
+            w.tick(1 / 60)
+            begun = w.call("sound.state")["begun"]
+            steps += len(record(w, "people.steps") or [])
+            loud = max(loud, max(map(abs, w.view("sound.block")[0])))
+        assert steps > 10 and begun == steps and .005 < loud < .9, (steps, begun, loud)
+    with Tessera(size=65, seed=5) as w:
+        w.call("terrain.reset", height=2), w.call("weather.reset", time_scale=1)
+        w.call("sound.listen", at=[32, 3.6, 32], rate=16000)
+        got = {}  # the clock runs, as thunder goes by it
+        for name, set_ in (("breeze", {"wind_speed": 3, "rain": 0}), ("gale", {"wind_speed": 15, "rain": 0}), ("drizzle", {"wind_speed": 0, "rain": .05}), ("downpour", {"wind_speed": 0, "rain": 1})):
+            w.call("weather.set", temperature=18, lightning=0, rain_kind="steady", **set_)
+            heard(w, 30)
+            got[name] = heard(w, 60)[0]
+        said = {k: round(level_of(v), 1) for k, v in got.items()}
+        assert said["gale"] > said["breeze"] + 12 and said["downpour"] > said["drizzle"] + 6, said
+        assert brightness(got["downpour"], 16000) > 3 * brightness(got["gale"], 16000)
+        # Thunder comes when the weather says it does.
+        w.call("weather.set", rain=0, wind_speed=0, cloud=1)
+        heard(w, 30)
+        w.call("weather.strike", x=60, z=60, after=.2)
+        say = min(w.call("weather.strikes", seconds=10, at=[32, 3.6, 32])["strikes"], key=lambda s: s["in"])
+        left = heard(w, int(60 * (say["thunder_in"] + 2)))[0]
+        first = next(i for i, v in enumerate(left) if abs(v) > .02) / 16000
+        assert abs(first - say["thunder_in"]) < .08, (first, say)
+        assert max(map(abs, left)) > .3
+        # Fires crackle, and die with the fire.
+        heard(w, 600)
+        w.call("fire.light", kind="campfire", x=35, z=32)
+        assert level_of(heard(w, 120)[0]) > -60 and "fire" in w.call("sound.state")["levels"]
+        saved = w.call("save")
+        a = w.call("sound.state")
+        w.call("load", data=saved)
+        b = w.call("sound.state")
+        assert all(a[k] == b[k] for k in ("on", "at", "yaw", "rate", "full", "keep", "begun")), (a, b)
 
 
 @test

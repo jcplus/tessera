@@ -170,20 +170,22 @@ void skin(Out& out, const Limb& l, const Shade& shade, double H, double detail, 
   }
 }
 
+}  // namespace
+
 // A chain of four joints up the plant, weighted by height, with looping sway
-// clips for calm air, a breeze and a gale. `at_height` is the height each
+// clips for calm air, a breeze and a gale. It is as tall as `hi`, or as its
+// highest vertex if that is higher. `at_height` is the height each
 // vertex moves with: hanging foliage follows the twig that holds it.
-void rig(Mesh& m, const Growth& g, const std::vector<float>& at_height) {
+void rig(Mesh& m, double flex, const std::vector<float>& at_height, double hi) {
   const size_t verts = m.positions.size() / 3;
-  if (g.flex <= 0 || !verts) return;
-  double hi = 0;
+  if (flex <= 0 || !verts) return;
   for (size_t v = 0; v < verts; ++v) hi = std::max(hi, double(m.positions[v * 3 + 1]));
   if (hi <= 0) return;
   constexpr int kJ = 4;
   const double at[kJ] = {0, .25, .55, .8}, share[kJ] = {.1, .25, .3, .35};
   const char* names[kJ] = {"base", "stem", "crown", "top"};
   auto skin = std::make_shared<Skin>();
-  skin->give = float(g.flex);
+  skin->give = float(flex);
   for (int j = 0; j < kJ; ++j) {
     Joint jt;
     jt.name = names[j], jt.parent = j - 1;
@@ -204,7 +206,7 @@ void rig(Mesh& m, const Growth& g, const std::vector<float>& at_height) {
     Clip c;
     c.name = air.name, c.frames = 24;
     c.duration = float((.9 + .45 * std::sqrt(hi)) / air.pace);
-    const double a = air.bend * g.flex;
+    const double a = air.bend * flex;
     for (int f = 0; f < c.frames; ++f) {
       double ph = kTau * f / c.frames;
       for (int j = 0; j < kJ; ++j) {
@@ -220,9 +222,6 @@ void rig(Mesh& m, const Growth& g, const std::vector<float>& at_height) {
   }
   m.skin = skin;
 }
-
-
-}  // namespace
 
 Mesh assemble(const Design& d, const Growth& g, uint32_t seed, const std::string& name, Form form) {
   Mesh m;
@@ -315,7 +314,7 @@ Mesh assemble(const Design& d, const Growth& g, uint32_t seed, const std::string
       out.face(M[i], R[i + 1], M[i + 1], r.region, tone, g.sway_floor);
     }
   }
-  rig(m, g, out.sway);
+  rig(m, g.flex, out.sway, 0);
   return m;
 }
 

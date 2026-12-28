@@ -70,10 +70,8 @@ def under_way(degrees):
         return max(agree(swings[lag:], slopes[:len(slopes) - lag]) for lag in range(0, 21, 2)), wet / len(swings)
 
 
-def told():
-    """Ships set low on a rough sea: moments at which the drawn sea stands more than a decimetre over a deck, and how
-    many of them are not told."""
-    over = missed = 0
+def wash_trials():
+    """Rough seas and three low ships, with the poses used when the sea was worked out."""
     with open_sea(97, 14) as w:
         w.call("weather.set", wind_speed=14, wind_dir=math.pi / 2)
         w.call("hydro.swell", height=3.4, period=7, direction=math.pi / 2)
@@ -82,17 +80,24 @@ def told():
             for i in range(3):
                 launch(w, position=[20 + 28 * i, -.9, 28 + 20 * i + 2 * turn], rotation=[0, math.sin(turn * .5), 0, math.cos(turn * .5)])
             for _ in range(24):
-                before = {b["id"]: b for b in record(w, "physics.bodies")}  # the sea is worked out about where they were
+                before = record(w, "physics.bodies")
                 w.tick(.05)
-                wet = aboard(w)
-                for b in before.values():
-                    at = [[p + q for p, q in zip(b["position"], turned(b["rotation"], [s * WIDTH / 2 * .9 * wide, HEIGHT / 2, z * LENGTH * .98]))]
-                          for z, wide, _ in RIBS[:4] for s in (-1, 0, 1)]
-                    sea = [p[1] for p in w.call("world.sample", points=[[p[0], p[2]] for p in at])["points"]]
-                    if max(y - p[1] for y, p in zip(sea, at) if y is not None) > .1:
-                        over += 1
-                        missed += b["id"] not in wet
+                yield w, before, aboard(w)
             w.call("physics.reset")
+
+
+def told():
+    """Ships set low on a rough sea: moments at which water stands more than a decimetre over a deck, and how
+    many of them are not told."""
+    over = missed = 0
+    for w, before, wet in wash_trials():
+        for b in before:
+            at = [[p + q for p, q in zip(b["position"], turned(b["rotation"], [s * WIDTH / 2 * .9 * wide, HEIGHT / 2, z * LENGTH * .98]))]
+                  for z, wide, _ in RIBS[:4] for s in (-1, 0, 1)]
+            sea = [p[1] for p in w.call("world.sample", points=[[p[0], p[2]] for p in at])["points"]]
+            if max(y - p[1] for y, p in zip(sea, at) if y is not None) > .1:
+                over += 1
+                missed += b["id"] not in wet
     return over, missed
 
 

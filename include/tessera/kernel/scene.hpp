@@ -76,6 +76,10 @@ struct Mesh {
   // Material of each vertex, four values as in Material, or none: then
   // `material` holds for the whole mesh.
   std::vector<float> materials;
+  // Light that runs through a body, two values a vertex, or none: how strongly
+  // the place gives it off, and how far it is from where it is made, 0..1.
+  std::vector<float> charge;
+  std::vector<float> tangents;  // xyz, the way fibres run, for hair; else none
   Material material;
   std::vector<uint32_t> indices;
   // For a mesh whose vertices come and go from one time to the next: which are
@@ -119,7 +123,16 @@ struct Lamp {
   float face[3] = {0, 0, 0};  // outward normal of a pane, level; 0 for a lamp that shines all round
   float half_w = .1f, half_h = .1f;
   float cast = 0, reach = 0;  // reach: metres at which its light has died away; 0 for none
+  // A beam, for one that does not shine all round: the way it points, half the
+  // angle at which the bright middle has halved and half the angle of the weak
+  // light about it, radians; spill 0 for none.
+  float way[3] = {0, 0, 0}, hot = 0, spill = 0;
+  // A room that holds the light of one that shines all round: its middle, half
+  // its sizes, and the cosine and sine of the way it is turned; no size, none.
+  float within[8] = {0, 0, 0, 0, 0, 0, 1, 0};
   int body = 0;               // the one in physics.bodies that carries it, 0 for none
+  bool still = false;         // whether that one stays where it is
+  float mount[6] = {0, 0, 0, 0, 0, 0};  // least and greatest corner of that one
   std::string from;           // the engine it came from
 };
 
@@ -148,6 +161,9 @@ struct Scene {
   // Where it is looked at from, if known, for what is drawn finer near by.
   bool has_eye = false;
   double eye[3] = {0, 0, 0};
+  // Radians that a pixel of the picture spans, 0 if not known: what has moved
+  // by less than half of one since it was last made may stay as it was.
+  double pixel = 0;
   bool from_engine(const std::string& id) const;
   bool wants(const std::string& name) const;
   std::string from;  // the engine at work

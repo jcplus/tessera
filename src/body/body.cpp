@@ -14,6 +14,10 @@ const Kind& kind(const std::string& type) {
   if (type == "equine") return equine_kind();
   if (type == "winged") return winged_kind();
   if (type == "finned") return finned_kind();
+  if (type == "larva") return larva_kind();
+  if (type == "medusa") return medusa_kind();
+  if (type == "cetacean") return cetacean_kind();
+  if (type == "roe") return roe_kind();
   catalogue().archetype(type);  // throws with the list
   return biped_kind();
 }
@@ -22,7 +26,7 @@ const Catalogue& catalogue() {
   static const Catalogue c = [] {
     Catalogue k;
     k.family = "body";
-    for (const Kind* x : {&biped_kind(), &equine_kind(), &quadruped_kind(), &winged_kind(), &finned_kind()}) k.types.push_back(x->spec);
+    for (const Kind* x : {&biped_kind(), &equine_kind(), &quadruped_kind(), &winged_kind(), &finned_kind(), &larva_kind(), &medusa_kind(), &cetacean_kind(), &roe_kind()}) k.types.push_back(x->spec);
     k.follow = {{"face", "base"}, {"legs", "base"}, {"fins", "base"}, {"sleeves", "shirt"}};
     k.patterns = {"none", "stripes", "spots", "patches"};
     k.presets = {
@@ -64,6 +68,15 @@ const Catalogue& catalogue() {
       {"fish", "finned", {}, {}, "spots"},
       {"sea_fish", "finned", {{"length", .42}, {"depth", .2}, {"width", .11}, {"tail", .26}},
        {{"base", 0x3d6f8f}, {"belly", 0xdfe6ea}, {"accent", 0x1d3a50}}, "stripes"},
+      {"grub", "larva", {}, {}, "none"},
+      {"giant_grub", "larva", {{"length", 26}, {"girth", .4}, {"folds", 13}, {"crease", .85}, {"wrinkle", .85}, {"curl", .55}}, {}, "none"},
+      {"jellyfish", "medusa", {}, {}, "none"},
+      {"giant_jellyfish", "medusa", {{"width", 70}, {"height", .26}, {"ribs", 32}}, {}, "none"},
+      {"bio_jellyfish", "medusa", {{"width", 120}, {"height", .27}, {"ribs", 32}, {"rim", .035}, {"core", .13}, {"works", 1}}, {{"base", 0xa9b8b0}, {"accent", 0xdfe4d8}}, "none"},
+      {"bio_whale", "cetacean", {}, {}, "none"},
+      {"bio_whale_young", "cetacean", {{"length", 34}, {"girth", .215}, {"calf", .5}, {"fins", .27}, {"number", 7}}, {}, "none"},
+      {"bio_whale_calf", "cetacean", {{"length", 12}, {"girth", .235}, {"calf", 1}, {"fins", .24}, {"number", 12}}, {{"base", 0x59636f}}, "none"},
+      {"silk_egg", "roe", {}, {}, "none"},
       {"carp", "finned", {{"length", .5}, {"depth", .32}, {"width", .15}, {"tail", .22}, {"fins", .14}},
        {{"base", 0xb08a3c}, {"belly", 0xe3d3a6}, {"accent", 0x7d5f24}}, "none"},
 };
@@ -144,6 +157,25 @@ Mesh build(const Design& d, const std::string& name, int level) {
   m.skin = skin;
   m.double_sided = false;
   return m;
+}
+
+std::shared_ptr<const Mesh> works(const Design& d, int level) {
+  const Kind& k = kind(d.type);
+  if (!k.works) return nullptr;
+  static std::mutex lock;
+  static std::map<std::string, std::shared_ptr<const Mesh>> made;
+  const std::string key = d.key() + "/" + std::to_string(level);
+  std::lock_guard<std::mutex> g(lock);
+  if (const auto it = made.find(key); it != made.end()) return it->second;
+  std::shared_ptr<const Mesh> out;
+  if (Mesh m = k.works(d, level); !m.indices.empty()) {
+    // It moves as the skin over it does.
+    auto skin = std::make_shared<Skin>(*m.skin);
+    skin->clips = cached(d, 2)->skin->clips;
+    m.skin = skin, m.double_sided = false;
+    out = std::make_shared<const Mesh>(std::move(m));
+  }
+  return made.emplace(key, out).first->second;
 }
 
 std::shared_ptr<const Mesh> cached(const Design& d, int level) {

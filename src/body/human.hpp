@@ -29,6 +29,9 @@ struct Figure {
   double head_tall = 0;                   // chin to crown, metres
   V3 hands{1, 1, 1};                      // size against the rest of the body
   double eyes = 1;
+  // The features of the face against those of the sex and age: size of eyes,
+  // nose and mouth, breadth of the jaw, length of the chin; metres of cheek.
+  double nose = 1, mouth = 1, jaw = 1, chin = 1, cheek = 0;
   double young = 0;                       // 1 the face of a small child, below 0 a heavier jaw and nose
   std::array<double, 6> face{};           // face modes, in standard deviations
   double bow = 0;                         // forward bend of the upper back, radians
@@ -59,6 +62,7 @@ constexpr uint16_t kStill = 0xffff;
 using Tri = std::array<uint32_t, 3>;
 
 struct Human {
+	double headDrop = 0;  // metres removed between the shoulder and head pivots
   Rig rig;  // bones in the standing pose, with helpers that share out twists
   std::array<std::vector<Point>, 3> points;
   std::array<std::vector<Tri>, 3> tris;

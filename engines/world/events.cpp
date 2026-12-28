@@ -56,7 +56,7 @@ void Events::look(const Context& ctx, double time, double dt, bool tell) {
   const auto& people = ctx.record("people.agents").items();
   std::vector<char> home(people.size());
   for (size_t i = 0; i < people.size(); ++i) {
-    home[i] = people[i].size() > 5 && people[i][4].string() == "home";
+    home[i] = people[i].size() > 5 && (people[i][4].string() == "home" || people[i][4].string() == "indoors");
     if (!tell || home_.size() != people.size() || home[i] == home_[i]) continue;
     Json more = Json::object();
     more["id"] = int(i), more["way"] = home[i] ? "in" : "out", more["site"] = people[i][5];

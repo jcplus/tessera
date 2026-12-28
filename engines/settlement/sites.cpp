@@ -186,6 +186,7 @@ Json to_json(const Site& b) {
   o["floors"] = b.floors, o["group"] = b.group;
   if (b.shape != "rect") o["shape"] = b.shape;
   if (b.shape == "L" && b.mirror) o["mirror"] = b.mirror;
+  if (b.rooms) o["rooms"] = 1;
   if (is_fort(b.type)) o["theme"] = b.theme;
   else o["style"] = b.style;
   if (b.has_door) o["door"] = Json::list(std::vector<double>{b.door.x, b.door.z});
@@ -200,6 +201,7 @@ Site site_from(const Json& o) {
   if (!valid_shape(b.shape)) b.shape = "rect";
   b.x = o.num("x", 0), b.z = o.num("z", 0), b.yaw = o.num("yaw", 0), b.w = o.num("w", 4), b.d = o.num("d", 4);
   b.floors = o.integer("floors", 1), b.theme = o.integer("theme", 0), b.group = o.integer("group", 1), b.mirror = o.integer("mirror", 0);
+  b.rooms = o.integer("rooms", 0) > 0;
   if (o.has("door")) b.has_door = true, b.door = {o.get("door")[0].number(), o.get("door")[1].number()};
   if (o.has("facade")) b.facade = o.get("facade");
   return b;

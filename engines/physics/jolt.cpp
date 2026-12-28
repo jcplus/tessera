@@ -184,7 +184,7 @@ double angular_step(const Bodies& bodies, double limit) {
 }
 
 BodyCreationSettings ground(const Context& ctx) {
-  auto* h = ctx.find("terrain.height");
+  auto* h = land_of(ctx);
   if (!h || std::all_of(h->data.begin(),h->data.end(),[&](float x) { return x == h->data.front(); })) {
     auto plane = new PlaneShape(Plane(Vec3::sAxisY(),0),nullptr,100000);
     return BodyCreationSettings(plane,Vec3(0,float(ctx.height(0,0)),0),Quat::sIdentity(),EMotionType::Static,0);
@@ -265,7 +265,7 @@ struct Dynamics {
 #endif
     sites      = record(ctx,"settlement.sites").dump();
     stones     = record(ctx,"stone.instances").dump();
-    if (auto h = ctx.find("terrain.height")) terrain = h->data;
+    if (auto h = land_of(ctx)) terrain = h->data;
     if (auto fc = ctx.find("stone.face")) face = fc->data;
     const Bodies rocks = standing(boulders(ctx));
     uint32_t capacity = uint32_t(bodies.size()+walls.size()+rocks.size()+1+kNear);
@@ -302,7 +302,7 @@ struct Dynamics {
 #ifdef TESSERA_MESH_COLLISION
     if (meshesReady != record(ctx,"settlement.colliders").has("meshes")) return true;
 #endif
-    auto h = ctx.find("terrain.height"), fc = ctx.find("stone.face");
+    auto h = land_of(ctx), fc = ctx.find("stone.face");
     return (h ? h->data != terrain : !terrain.empty()) || (fc ? fc->data != face : !face.empty()) || sites != record(ctx,"settlement.sites").dump() || stones != record(ctx,"stone.instances").dump();
   }
 
@@ -351,6 +351,9 @@ struct Dynamics {
     auto& api = system.GetBodyInterface();
     double g  = record(ctx,"planet.state").num("gravity",9.81);
     system.SetGravity(Vec3(0,float(-g),0));
+    // What gets along by itself holds the ground by its own steps.
+    for (const Body& b : bodies)
+      if (!b.pinned) api.SetFriction(ids.at(b.id),b.going ? 0.f : float(b.mat.friction));
     const Air air    = air_of(ctx);
     double remaining = dt, base = dt/std::ceil(dt*120);
     for (int i = 0; remaining > 1e-12; ++i) {
@@ -364,8 +367,9 @@ struct Dynamics {
         Body wet  = b;
         const bool pushed = push(ctx,top,air,wet,g,dt);
         b.sail.boom = wet.sail.boom;
-        if (!pushed) continue;
-        if (!api.IsActive(id) && !stirs(wet,wet.velocity,dt) && length(wet.velocity-V{0,g*dt,0}) < .01) continue;
+        if (b.going) strive(wet,dt);
+        else if (!pushed) continue;
+        if (!b.going && !api.IsActive(id) && !stirs(wet,wet.velocity,dt) && length(wet.velocity-V{0,g*dt,0}) < .01) continue;
         api.SetLinearAndAngularVelocity(id,vec(wet.velocity),vec(wet.spin));
         if (b.afloat > 0 && stirs(wet,wet.velocity-b.velocity,dt)) api.ResetSleepTimer(id);
       }

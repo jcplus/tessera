@@ -7,7 +7,7 @@
 
 namespace tessera {
 
-constexpr int kLampRow = 14;
+constexpr int kLampRow = 19;
 
 uint64_t mark_of(const void* data, size_t bytes) {
   const auto* p = static_cast<const unsigned char*>(data);
@@ -19,15 +19,28 @@ uint64_t mark_of(const void* data, size_t bytes) {
   return key;
 }
 
+// Whether two lists of as many 32-bit values are the same to the last bit; stops soon after the first that differs.
+static bool alike(const void* a, const void* b, size_t count) {
+  const auto *p = static_cast<const unsigned char*>(a), *q = static_cast<const unsigned char*>(b);
+  constexpr size_t kBlock = 256;
+  uint32_t x[kBlock], y[kBlock];
+  for (size_t i = 0; i < count; i += kBlock) {
+    const size_t n = std::min(kBlock, count - i);
+    std::memcpy(x, p + i * 4, n * 4), std::memcpy(y, q + i * 4, n * 4);
+    uint32_t differs = 0;
+    for (size_t k = 0; k < n; ++k) differs |= x[k] ^ y[k];
+    if (differs) return false;
+  }
+  return true;
+}
+
 void Stage::put(List& to, int comps, std::vector<float>&& values) {
-  const uint64_t mark = mark_of(values.data(), values.size() * 4);
-  if (!to.version || mark != to.mark || values.size() != to.floats.size()) to.version = ++changes_;
-  to.comps = comps, to.mark = mark, to.floats = std::move(values);
+  if (!to.version || values.size() != to.floats.size() || !alike(values.data(), to.floats.data(), values.size())) to.version = ++changes_;
+  to.comps = comps, to.floats = std::move(values);
 }
 void Stage::put(List& to, std::vector<uint32_t>&& values) {
-  const uint64_t mark = mark_of(values.data(), values.size() * 4);
-  if (!to.version || mark != to.mark || values.size() != to.whole.size()) to.version = ++changes_;
-  to.comps = 1, to.mark = mark, to.whole = std::move(values);
+  if (!to.version || values.size() != to.whole.size() || !alike(values.data(), to.whole.data(), values.size())) to.version = ++changes_;
+  to.comps = 1, to.whole = std::move(values);
 }
 
 void Stage::take(Scene&& scene) {
@@ -64,7 +77,7 @@ void Stage::take(Scene&& scene) {
         }
       list("mix", int(kinds), mix);
     } else p.lists.erase("instances");
-    list("colors", 3, m.colors), list("film", 1, m.film), list("materials", 4, m.materials);
+    list("colors", 3, m.colors), list("film", 1, m.film), list("materials", 4, m.materials), list("tangents", 3, m.tangents), list("charge", 2, m.charge);
     auto whole = [&](const char* part, std::vector<uint32_t>& values) {
       if (values.empty()) p.lists.erase(part);
       else put(p.lists[part], std::move(values));
@@ -79,12 +92,12 @@ void Stage::take(Scene&& scene) {
     }
     p.mesh = std::move(m);
   }
-  if (scene.names.empty()) {
+  if (scene.names.empty() || scene.wants("lamps")) {
     std::erase_if(lit_, [&](const auto& e) { return scene.from_engine(e.first); });
     for (const Lamp& l : scene.lamps) {
       if (!scene.from_engine(l.from)) continue;
       auto& rows = lit_[l.from];
-      rows.insert(rows.end(), {l.at[0], l.at[1], l.at[2], l.color[0], l.color[1], l.color[2], l.face[0], l.face[1], l.face[2], l.half_w, l.half_h, l.cast, l.reach, float(l.body)});
+      rows.insert(rows.end(), {l.at[0], l.at[1], l.at[2], l.color[0], l.color[1], l.color[2], l.face[0], l.face[1], l.face[2], l.half_w, l.half_h, l.cast, l.reach, float(l.body), l.way[0], l.way[1], l.way[2], l.hot, l.spill});
     }
     std::vector<float> all;
     for (const auto& [id, rows] : lit_) all.insert(all.end(), rows.begin(), rows.end());

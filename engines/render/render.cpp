@@ -14,8 +14,10 @@
 #include "around.hpp"
 #include "clouds.hpp"
 #include "dive.hpp"
+#include "lampshade.hpp"
 #include "sheen.hpp"
 #include "smoke.hpp"
+#include "textures.hpp"
 #include "tessera/kernel/shading.hpp"
 #include "tessera/body/body.hpp"
 #include "tessera/craft/craft.hpp"
@@ -260,10 +262,12 @@ class Render : public Engine {
     d["name"] = "render";
     d["version"] = kVersion;
     d["summary"] = "Shared renderer: draws render packets from all engines to PNG, CPU or GPU.";
-    d["reads"] = Json::list(std::vector<std::string>{"render packets from every presenting engine", "planet.state", "terrain.height", "hydro.depth", "hydro.surface", "hydro.foam", "weather.state", "weather.mist"});
+    d["reads"] = Json::list(std::vector<std::string>{"render packets from every presenting engine", "planet.state", "terrain.height", "hydro.depth", "hydro.surface", "hydro.foam", "weather.state", "weather.mist", "grime.worn", "grime.wear"});
     declare(d, R"J({
       "render.exposure":{"kind":"object","for":"internal","holds":{"stops":"gain the eye has adapted to","target":"gain asked for by the meter",
-        "metered":"mean of the picture, stops"},"when":"render.image with exposure auto"}})J");
+        "metered":"mean of the picture, stops"},"when":"render.image with exposure auto"},
+      "render.lampshade":{"kind":"table","for":"host","holds":["for each of 128 distances, evenly to the reach of the lamp: metres its light has to rise for each metre along the ground to pass over what stands nearer, -1e6 for nothing","metres from the lamp at which that becomes what the next distance has, 1e6 for not before it"],"when":"render.lampshades"},
+      "render.texture":{"kind":"table","for":"host","holds":["red, linear 0..1","green","blue","height, 0..1","slope along u","slope along v","roughness, 0..1","metal, 0..1"],"when":"render.texture, the last one asked for"}})J");
     d["presents"] = false;
     d["gpu"] = "Metal or Vulkan compute raster, four samples to a pixel";
     Json& o = d["ops"];
@@ -274,6 +278,10 @@ class Render : public Engine {
       "supersample":"cpu antialiasing factor 1..4, default 2","path":"write a PNG here",
       "encode":"base64 to return the PNG inline","fog":"exp2 density per metre, default 0.55/(1.2 x size), the same from any camera distance, scaled by weather","shadows":"samples per side of each cascade of the sun's shadow, 256..8192, 0 for none, default 2048","cascades":"cascades of the sun's shadow, nearest first, 1..4, default 4; the last holds all in view","exposure":"stops of gain, -16..16, default 0; or \"auto\" to meter the picture","compensation":"auto: stops added to the metered gain, -16..16, default 0","limits":"auto: [least, most] stops of gain, default [-2, 1.5], so that night stays darker than day","low":"auto: share of the darkest pixels left out of the meter, default 0.1","high":"auto: share of pixels up to the brightest counted, default 0.9","seconds":"auto: since the last picture; the eye adapts from render.exposure towards the meter, 0 at once, default 0","brighter":"auto: rate per second at which the eye adapts to more light, default 3","darker":"auto: rate per second at which it adapts to less, default 1","occlusion":"0..1 darkening where the sky is hidden, default 0.75","cloud_scale":"pixels to a ray through the clouds, each way, 1..8, default 2","reuse_clouds":"reuse previous frame's cloud rays in consecutive views, default false","ignore_weather":"use the fixed daylight instead of weather.state, default false"})"));
     o["submit"] = op_spec("Add meshes or posed bodies for standalone use (no other engines needed).", Json::parse(R"J({"meshes":"[{name, positions[], colors[], indices[], material: {roughness, metal, sheen, specular} 0..1 each, default a plain matte surface}]","bodies":"[{body: preset name or {preset|archetype, params, colors, pattern}, x, y, z, yaw, pitch (nose up), roll (right side down) (degrees), clip, time (seconds), face: {movement: 0..1}, bipeds only, names under `face` in people.looks}]","plants":"[{plant: preset name or {preset|archetype, params, colors}, variant, x, y, z, yaw, pitch, roll (degrees), clip: calm|breeze|gale (sway, not for succulents), time (seconds)}]","crafts":"[{craft: preset name or {preset|archetype, params, colors}, x, y, z, yaw, pitch, roll (degrees), scale}]; the answer lists under `crafts` the size of each and its mounts in the world: {name: nozzle|wingtip|launch|wheel, at, way, radius}"})J"));
+    o["texture"] = op_spec("Work out a surface that repeats without a seam, from how the stuff is made, into the table render.texture: poured concrete, a floor, painted steel, wood, what is under the skin of each, matted silk, knitted wool. As new; with worn the years that grime.wear has worked out lie over it. The live renderer draws with these; render.image does not yet.",
+                           Json::parse(R"({"kind":"concrete | floor | aggregate | steel | rust | wood | raw_wood | silk | knit","worn":"bool: with the wear of the surface that grime.wear last laid out, over its whole square","size":"points to a side, 16..2048, default 512","seed":"default 1","list":"true to tell the kinds with their size in metres instead"})"));
+    o["lampshades"] = op_spec("Work out what stands in the light of lamps that stay where they are, into the table render.lampshade, for a renderer of the host: 1024 directions from +x to +z of each lamp in turn. A point at a distance d along the ground from a lamp at height y is in shadow below y + d times the first value there, or the next one if d is past the second. What people, animals, aircraft and passing effects hide is left out, and what hangs clear of the ground. render.image works them out by itself. Asked again after something has moved, only the lamps near it are worked out anew: changed tells for each lamp whether its table is another than the last time.",
+                              Json::parse(R"J({"lamps":"[{at: [x,y,z], reach: metres, 0.2..200}], default those of the scene that no body carries","most":"lamps at most, 1..256, default 32"})J"));
     o["crafts"] = op_spec("The crafts that submit takes, fighter, flying_wing and missile: params with ranges, colour regions.", Json());
     o["clear"] = op_spec("Drop submitted meshes.", Json());
     return d;
@@ -387,8 +395,77 @@ class Render : public Engine {
       return r;
     }
     if (op == "crafts") return craft::describe_archetypes();
+    if (op == "texture") {
+      if (a.flag("list", false)) return render::describe_textures();
+      const std::string kind = a.text("kind", "");
+      const int size = a.integer("size", 512);
+      const uint32_t seed = uint32_t(a.num("seed", 1));
+      render::Texture t;
+      if (a.flag("worn", false)) {
+        const Json* on = nullptr;
+        for (const Json& j : std::as_const(ctx).record("grime.worn").items())
+          if (j.flag("shown", false)) on = &j;
+        const auto wear = ctx.tables.find("grime.wear");
+        const int cells = on ? on->integer("cells", 0) : 0;
+        if (!on || wear == ctx.tables.end() || wear->second.data.size() != size_t(cells) * size_t(cells) * 9) throw Error("nothing is worn; ask grime.wear first");
+        t = render::worn_texture(kind, size, seed, wear->second.data, cells, on->num("size", 1));
+      } else t = render::texture(kind, size, seed);
+      Json r = Json::object();
+      r["size"] = t.size, r["span"] = t.span, r["relief"] = t.relief;
+      Table& to = ctx.tables["render.texture"];
+      to.comps = render::kTexel, to.data = std::move(t.data);
+      return r;
+    }
     if (op == "image") return image(ctx, a);
+    if (op == "lampshades") return lampshades(ctx, a);
     throw Error("render has no op '" + op + "'");
+  }
+
+  static std::function<double(double, double)> ground_of(const Context& ctx) {
+    return [&ctx](double x, double z) { return double(ctx.height(x, z)); };
+  }
+
+  // The tables for a host that draws for itself.
+  Json lampshades(Context& ctx, const Json& a) {
+    ctx.ensure_size();
+    Scene scene;
+    if (ctx.gather) ctx.gather(scene);
+    if (scene.meshes.empty()) present(ctx, scene);
+    std::vector<Lamp> lamps;
+    if (a.has("lamps")) {
+      if (!a.get("lamps").is_array()) throw Error("lamps must be a list");
+      for (const Json& o : a.get("lamps").items()) {
+        Lamp l;
+        const Json& at = o.get("at");
+        if (!at.is_array() || at.size() != 3) throw Error("a lamp needs at: [x, y, z]");
+        for (size_t i = 0; i < 3; ++i) l.at[i] = float(at[i].number());
+        l.cast = 1, l.reach = float(o.num("reach", 0));
+        if (!(std::isfinite(l.at[0]) && std::isfinite(l.at[1]) && std::isfinite(l.at[2]) && l.reach > .2f && l.reach <= 200)) throw Error("reach must be in (0.2, 200] metres and at finite");
+        lamps.push_back(l);
+      }
+    } else
+      for (const Lamp& l : scene.lamps)
+        if (render::Lampshades::suits(l)) lamps.push_back(l);
+    const size_t most = size_t(a.integer("most", render::Lampshades::kMost));
+    if (most < 1 || most > 256) throw Error("most must be 1..256");
+    if (a.has("lamps") && lamps.size() > most) throw Error("more lamps than most");
+    if (lamps.size() > most) lamps.resize(most);
+    const auto tables = told_shades_.of(scene, lamps, ground_of(ctx));
+    Table& to = ctx.tables["render.lampshade"];
+    // The same table in the same place as the last time is one the host has.
+    const bool follows = told_.size() == tables.size();
+    to.comps = 2, to.data.clear();
+    Json list = Json::array();
+    for (size_t i = 0; i < lamps.size(); ++i) {
+      to.data.insert(to.data.end(), tables[i]->begin(), tables[i]->end());
+      Json o = Json::object();
+      o["at"] = Json::list<double>({lamps[i].at[0], lamps[i].at[1], lamps[i].at[2]}), o["reach"] = lamps[i].reach, o["changed"] = !follows || told_[i] != tables[i];
+      list.push(std::move(o));
+    }
+    told_ = tables;
+    Json r = Json::object();
+    r["round"] = render::Lampshades::kRound, r["along"] = render::Lampshades::kAlong, r["lamps"] = std::move(list);
+    return r;
   }
 
   void present(Context&, Scene& scene) override {
@@ -403,6 +480,8 @@ class Render : public Engine {
   Scene extra_;
   Clouds clouds_;
   Smoke smoke_;
+  render::Lampshades shades_, told_shades_;  // for pictures, and for a host that draws for itself
+  std::vector<render::Lampshades::Table> told_;  // what the host was last given, lamp by lamp
   ShowerField showers_;
 
   struct Frame {
@@ -652,6 +731,7 @@ class Render : public Engine {
       const std::vector<float>& N = use_pose ? pn.second : m.normals;
       const bool has_n = N.size() == P.size(), has_c = m.colors.size() == m.positions.size();
       const bool has_f = m.film.size() * 3 == m.positions.size(), has_m = m.materials.size() * 3 == m.positions.size() * 4;
+      const bool has_e = m.charge.size() * 3 == m.positions.size() * 2;
       const float own[4] = {m.material.roughness, m.material.metal, m.material.sheen, m.material.specular};
       wet |= has_f;
       Slot slot;
@@ -663,6 +743,11 @@ class Render : public Engine {
         float nx = has_n ? N[idx * 3] : 0, ny = has_n ? N[idx * 3 + 1] : 1, nz = has_n ? N[idx * 3 + 2] : 0;
         float r = has_c ? m.colors[idx * 3] : .7f, g = has_c ? m.colors[idx * 3 + 1] : .7f, b = has_c ? m.colors[idx * 3 + 2] : .7f;
         if (m.glows) nx = ny = nz = 0;  // not lit, see shade()
+        if (has_e && m.charge[size_t(idx) * 2] > 0) {
+          // Light that runs through a body, at its mean over a breath.
+          const float much = m.charge[size_t(idx) * 2] * 1.6f;
+          nx = ny = nz = 0, r *= much, g *= much, b *= much;
+        }
         const float* mat = has_m ? &m.materials[size_t(idx) * 4] : own;
         slot.bounds.lo[0] = std::min(slot.bounds.lo[0], x), slot.bounds.hi[0] = std::max(slot.bounds.hi[0], x);
         slot.bounds.lo[1] = std::min(slot.bounds.lo[1], y), slot.bounds.hi[1] = std::max(slot.bounds.hi[1], y);
@@ -1105,6 +1190,7 @@ class Render : public Engine {
     double open = 1;  // how much of it shows through overcast and fog
     double pole[3] = {0, 1, 0}, spring[3] = {1, 0, 0};  // how the stars have turned
     bool stars = false;
+    double ice = 0, drift = 0;  // crystals of ice in the air, 0..1; how far the high streaks have moved
   };
   // The sky: air lit by the sun and, at night, by the moon, with their discs;
   // towards the ground it passes into the fog.
@@ -1138,11 +1224,13 @@ class Render : public Engine {
       }
       double star[3] = {0, 0, 0};
       if (pixel > 0 && starry_ > 0 && d[1] > 0) stars(d, pixel, starry_ * (1 - full) * std::exp(-.22 / (up + .04)), star);
+      double ring[3] = {0, 0, 0};
+      if (o_.ice > 0 && o_.open > 0 && light_.day > 0 && d[1] > 0) crystals(d, s, ring);
       float far[3];
       L_.air(s, far);
       for (int i = 0; i < 3; ++i) {
         const double dark = .5 * L_.sky[i] * (1 - light_.day);
-        double v = 1 - std::exp(-(c[i] * light_.glow + pale[i] * moon_glow_ * (.55 + .3 * i) + beam_[i] * sun * 40 * light_.glow));
+        double v = 1 - std::exp(-(c[i] * light_.glow + pale[i] * moon_glow_ * (.55 + .3 * i) + beam_[i] * (sun * 40 + ring[i]) * light_.glow));
         v += dark + lit * .9 * (1 - .06 * i) + star[i];
         const double cover = L_.fog[i] + (L_.sky[i] / 1.1 - L_.fog[i]) * eased(up * 2.5);
         v = cover + (v - cover) * o_.open;
@@ -1151,6 +1239,30 @@ class Render : public Engine {
     }
 
    private:
+    // Six-sided crystals of ice bend light by at least 22 degrees: a ring with
+    // a rusty inner edge, a bright spot to either side of the sun and a pillar
+    // over it; and streaks of the same ice high up, combed by the wind.
+    void crystals(const double d[3], double along, double out[3]) const {
+      const double apart = std::acos(clamp(along, -1, 1)) * 180 / M_PI, high = std::asin(clamp(d[1], -1, 1)) * 180 / M_PI, sun = std::asin(clamp(o_.sun[1], -1, 1)) * 180 / M_PI;
+      const double flat = std::max(1e-6, std::hypot(d[0], d[2]) * std::hypot(o_.sun[0], o_.sun[2]));
+      const double around = std::acos(clamp((d[0] * o_.sun[0] + d[2] * o_.sun[2]) / flat, -1, 1)) * 180 / M_PI, height = high - sun;
+      const double side = std::atan2(height, d[0] * o_.sun[2] - d[2] * o_.sun[0] < 0 ? -around : around), patchy = .74 + .22 * std::sin(side * 2.3 + 1) + .16 * std::sin(side * 5.1);
+      const double starts[3] = {21.6, 21.85, 22.15}, spots[3] = {21.5, 22.1, 22.9}, fades[3] = {.8, .62, .55}, wide = 1 / std::max(.4, std::sqrt(std::max(0., 1 - o_.sun[1] * o_.sun[1])));
+      double ring[3], mean = 0;
+      for (int i = 0; i < 3; ++i) {
+        const double past = apart - starts[i];
+        ring[i] = eased((past + .35) / .65) * std::exp(-.85 * std::max(0., past)), mean += .34 * ring[i];
+      }
+      const double pillar = std::exp(-around * around / .36) * std::exp(-.3 * std::fabs(height)) * eased((height + 1.5) / 2.5);
+      const double x = d[0] / (d[1] + .1), z = d[2] / (d[1] + .1), p = .86 * x - .51 * z + o_.drift, q = .51 * x + .86 * z, bend = layers(p * .55 + 3, q * .55 + 3, 3);
+      const double streaks = eased((layers(p * .42 + bend * .8, q * 1.9 + bend * 1.3, 5) + .34 * layers(p * 1.6 + bend * 2, q * 9, 4) - .02) / .6) * eased((d[1] - .02) / .14);
+      const double toward = std::max(0., along);
+      for (int i = 0; i < 3; ++i) {
+        const double beyond = around - spots[i] * wide;
+        const double dogs = eased((beyond + .45) / .8) * std::exp(-fades[i] * std::max(0., beyond)) * std::exp(-height * height / .9);
+        out[i] = o_.ice * ((mean + (ring[i] - mean) * .62) * .5 * patchy + .5 * dogs + .1 * pillar + .018 * std::exp(-.035 * apart) + .6 * streaks * (.03 + .085 * toward * toward * toward + .5 * std::pow(toward, 60)));
+      }
+    }
     // Stars, at most one to a cell of a cube about the eye. Their light is
     // what it is: the finer the picture, the brighter its few pixels.
     void stars(const double d[3], double pixel, double seen, double out[3]) const {
@@ -1341,25 +1453,36 @@ class Render : public Engine {
   }
 
   // The lamps that light the land, listed by the cells they reach.
-  static void fill_lamps(Around& a, const std::vector<Lamp>& lamps, int n) {
+  static void fill_lamps(Around& a, const std::vector<Lamp>& lamps, const std::vector<render::Lampshades::Table>& shades, int n) {
     constexpr double kCell = 8;
     const int wide = int((n - 1) / kCell) + 1;
     std::vector<std::vector<std::pair<float, float>>> cells;  // strength, and where the lamp begins
     const size_t start = a.q.size();
     size_t next = start + size_t(wide) * wide * Around::kLamps;
-    for (const Lamp& l : lamps) {
+    std::vector<std::pair<size_t, size_t>> shaded;  // which lamp, and where it is told where its table begins
+    for (size_t lamp = 0; lamp < lamps.size(); ++lamp) {
+      const Lamp& l = lamps[lamp];
       if (l.cast <= 0 || l.reach <= 0) continue;
       if (cells.empty()) cells.resize(size_t(wide) * wide), a.q.resize(next, 0.f);
-      a.q.insert(a.q.end(), {l.at[0], l.at[1], l.at[2], l.reach, l.color[0] * l.cast, l.color[1] * l.cast, l.color[2] * l.cast, l.face[0], l.face[1], l.face[2]});
+      a.q.insert(a.q.end(), {l.at[0], l.at[1], l.at[2], l.reach, l.color[0] * l.cast, l.color[1] * l.cast, l.color[2] * l.cast, l.face[0], l.face[1], l.face[2], l.way[0], l.way[1], l.way[2], l.hot, l.spill});
+      a.q.insert(a.q.end(), l.within, l.within + 8);
+      if (shades[lamp]) shaded.push_back({lamp, a.q.size()});
+      a.q.push_back(0);
       auto cell = [&](double v) { return std::clamp(int(std::floor(v / kCell)), 0, wide - 1); };
       for (int z = cell(l.at[2] - l.reach); z <= cell(l.at[2] + l.reach); ++z)
         for (int x = cell(l.at[0] - l.reach); x <= cell(l.at[0] + l.reach); ++x) {
           const double dx = std::max(0.0, std::fabs(l.at[0] - (x + .5) * kCell) - kCell / 2), dz = std::max(0.0, std::fabs(l.at[2] - (z + .5) * kCell) - kCell / 2);
           if (dx * dx + dz * dz < l.reach * l.reach) cells[size_t(z) * wide + size_t(x)].push_back({float(l.cast * l.color[0] / (dx * dx + dz * dz + 1)), float(next)});
         }
-      next += 10;
+      next += 24;
     }
     if (cells.empty()) return;
+    std::map<const void*, size_t> laid;  // lamps in one place share a table
+    for (const auto& [lamp, at] : shaded) {
+      auto [it, added] = laid.emplace(shades[lamp].get(), a.q.size());
+      if (added) a.q.insert(a.q.end(), shades[lamp]->begin(), shades[lamp]->end());
+      a.q[at] = float(it->second);
+    }
     for (size_t i = 0; i < cells.size(); ++i) {
       std::stable_sort(cells[i].begin(), cells[i].end(), [](const auto& x, const auto& y) { return x.first > y.first; });
       for (size_t k = 0; k < std::min<size_t>(cells[i].size(), Around::kLamps); ++k) a.q[start + i * Around::kLamps + k] = cells[i][k].second;
@@ -1666,7 +1789,8 @@ class Render : public Engine {
           for (size_t i = 0; i < 3; ++i) out[i] = v[i].number();
       };
       aim("sun", over.sun), aim("moon", over.moon);
-      over.moon_light = ws->second.num("moon_light", 0);
+      over.moon_light = ws->second.num("moon_light", 0), over.ice = ws->second.num("ice", 0);
+      over.drift = ws->second.get("gusts").num("gone", 0) * 1e-5;
       if (const Json& stars = ws->second.get("stars"); stars.get("pole").size() == 3 && stars.get("spring").size() == 3) {
         over.stars = true;
         for (size_t i = 0; i < 3; ++i) over.pole[i] = stars.get("pole")[i].number(), over.spring[i] = stars.get("spring")[i].number();
@@ -1724,7 +1848,17 @@ class Render : public Engine {
     const Firmament firmament(over, L);
     if (tris.wet && !ortho_view) fill_sky(fr.around, firmament, eye, cloudy), fill_waves(fr.around, weather, 2 * tall / fr.h);
     if (!ortho_view) fill_mist(ctx, fr.around, L, weather);
-    fill_lamps(fr.around, scene.lamps, n);
+    // Tables of what stands in their light for the lamps that reach nearest to
+    // the eye and what it looks at.
+    std::vector<Lamp> near = scene.lamps;
+    std::vector<std::pair<double, size_t>> order;
+    for (size_t i = 0; i < near.size(); ++i) {
+      const Lamp& l = near[i];
+      if (render::Lampshades::suits(l)) order.push_back({std::min(std::hypot(l.at[0] - eye[0], l.at[1] - eye[1], l.at[2] - eye[2]), std::hypot(l.at[0] - target[0], l.at[1] - target[1], l.at[2] - target[2])) - l.reach, i});
+    }
+    std::sort(order.begin(), order.end());
+    for (size_t i = shadow_size ? size_t(render::Lampshades::kMost) : 0; i < order.size(); ++i) near[order[i].second].cast = 0;
+    fill_lamps(fr.around, scene.lamps, shades_.of(scene, near, ground_of(ctx)), n);
     for (size_t k = 12; k < tris.vertices.size(); k += kVertex)
       if (tris.vertices[k] > 0) {  // some sheen
         fr.around.q[13] = float(fr.around.q.size());

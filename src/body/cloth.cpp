@@ -1,4 +1,5 @@
 #include "tessera/body/cloth.hpp"
+#include "tessera/kernel/json.hpp"
 
 #include <algorithm>
 #include <array>
@@ -134,7 +135,34 @@ const Fabric* fabric(const std::string& id) {
   return nullptr;
 }
 
-int Cloth::lay(int rows, int cols, const Flat& flat, const Place& place, const Fabric& f, bool closed, bool arms) {
+int Cloth::lay(int rows, int cols, const Flat& flat, const Place& place, const Fabric& f, bool closed, bool arms, int period) {
+	return assemble(rows, cols, flat, place, f, closed, arms, period, nullptr);
+}
+
+int Cloth::lay_mesh(const std::vector<V3>& xyz, const std::vector<uint32_t>& faces, const Fabric& f) {
+	if (faces.empty() || faces.size()%3 || !(f.mass > 0 && f.give_weft > 0 && f.give_warp > 0))
+		throw Error("invalid panel");
+	std::vector<bool> used(xyz.size());
+	for (auto i : faces) {
+		if (i >= xyz.size())
+			throw Error("panel index out of bounds");
+		used[i] = true;
+	}
+	if (std::find(used.begin(), used.end(), false) != used.end())
+		throw Error("unused panel point");
+	for (size_t i = 0; i < faces.size(); i += 3) {
+		V3 a = xyz[faces[i]], b = xyz[faces[i+1]], c = xyz[faces[i+2]];
+		double area = len(cross(b-a, c-a));
+		if (!std::isfinite(area) || area < 1e-12)
+			throw Error("degenerate panel");
+	}
+	return assemble(1, int(xyz.size()), {}, [&](int, int i) { return xyz[i]; }, f, false, true, 0, &faces);
+}
+
+int Cloth::assemble(int rows, int cols, const Flat& flat, const Place& place, const Fabric& f,
+	bool closed, bool arms, int period, const std::vector<uint32_t>* faces) {
+	if (period && (!closed || period < 2 || cols % period || cols / period < 3))
+		throw Error("pleats need a closed band with at least three repeats");
   int first = int(x_.size());
   double warp = stiffness(f.give_warp), weft = stiffness(f.give_weft);
   for (int r = 0; r < rows; ++r)
@@ -156,10 +184,16 @@ int Cloth::lay(int rows, int cols, const Flat& flat, const Place& place, const F
     std::array<Vec2, 3> p;
     for (int k = 0; k < 3; ++k) {
       t.v[k] = first + rs[k] * cols + cs[k] % cols;
+		if (faces)
+			continue;
       const int left = std::min({c0, c1, c2});
       p[size_t(k)] = flat(rs[k], closed ? left : cs[k]);
       if (closed) p[size_t(k)].x *= cs[k] - left - .5;
     }
+	if (faces) {
+		V3 a = x_[t.v[0]], u = x_[t.v[1]]-a, v = x_[t.v[2]]-a;
+		p = {Vec2{}, Vec2{len(u),0}, Vec2{dot(u,v)/len(u),len(cross(u,v))/len(u)}};
+	}
     double ax = p[1].x - p[0].x, az = p[1].z - p[0].z, bx = p[2].x - p[0].x, bz = p[2].z - p[0].z;
     double det = ax * bz - bx * az;
     t.area = std::abs(det) / 2;
@@ -201,18 +235,47 @@ int Cloth::lay(int rows, int cols, const Flat& flat, const Place& place, const F
       h.w[0] = -(1 - s0) / h0 - (1 - s1) / h1, h.w[1] = -s0 / h0 - s1 / h1;
       double k0 = f.bend_warp * along * along + f.bend_weft * (1 - along) * (1 - along);
       h.k = k0 * 3 * std::sqrt(l2) / (h0 + h1), h.creak = kCreak * 3 * std::sqrt(l2) / (h0 + h1);
+		// Only wool has a calibrated fold response; other fabrics keep pure bending.
+		h.cut = h.rest = f.id == "wool" ? std::hypot((s0 - s1) * std::sqrt(l2), h0 + h1) : 0;
       hinge_.push_back(h);
       open.erase(it);
     }
     tri_.push_back(t);
   };
+	if (faces) {
+		neighbors_.resize(x_.size());
+		for (size_t i = 0; i < faces->size(); i += 3) {
+			const auto* v = faces->data()+i;
+			add(0, int(v[0]), 0, int(v[1]), 0, int(v[2]));
+			for (int k = 0; k < 3; ++k) {
+				int a = first+int(v[k]), b = first+int(v[(k+1)%3]);
+				neighbors_[a].push_back(b);
+				neighbors_[b].push_back(a);
+				limits_.push_back({a,b,len(x_[a]-x_[b])*1.08+.00025});
+			}
+		}
+		ready_ = false;
+		return first;
+	}
   for (int r = 0; r + 1 < rows; ++r)
     for (int c = 0; c + (closed ? 0 : 1) < cols; ++c)
       if ((r + c) & 1)
         add(r, c, r + 1, c, r, c + 1), add(r, c + 1, r + 1, c, r + 1, c + 1);
       else
         add(r, c, r + 1, c, r + 1, c + 1), add(r, c, r + 1, c + 1, r, c + 1);
-  Sheet s{first, rows, cols, std::max(2, (rows - 1) / 2 + 1), std::max(2, (cols - 1) / 2 + 1), closed, base, int(tri_.size()), 0, {}};
+  Sheet s{first, rows, cols, std::max(2, (rows - 1) / 2 + 1), std::max(2, (cols - 1) / 2 + 1), closed, base, int(tri_.size()), 0, period, {}, {}};
+	if (period) {
+		for (int r = 0; r < rows; ++r) {
+			for (int c = 0; c < cols; ++c) {
+				const Vec2 cut_at = flat(r,c);
+				const double warp = r ? std::abs(cut_at.z - flat(r-1,c).z) : 0;
+				for (double length : {warp, cut_at.x}) {
+					const double limit = length * 1.06 + .0004;
+					s.limits.push_back(limit * limit);
+				}
+			}
+		}
+	}
   if (closed) s.over = std::max(4, cols / 2);
   s.wide = s.over + (closed ? 2 : 1);
   sheet_.push_back(s);
@@ -229,6 +292,10 @@ void Cloth::hold(int point) {
 // Whether two points are so close on the cut piece that its bending keeps
 // them apart.
 bool Cloth::beside(int a, int b) const {
+	if (size_t(a) < neighbors_.size() && !neighbors_[a].empty()) {
+		const auto& near = neighbors_[a];
+		return std::find(near.begin(), near.end(), b) != near.end();
+	}
   for (const Sheet& s : sheet_) {
     int i = a - s.first, j = b - s.first, n = s.rows * s.cols;
     if (i < 0 || i >= n) continue;
@@ -483,6 +550,15 @@ void Cloth::place(const std::function<V3(V3)>& to) {
   go({0, 0, 0});
 }
 
+void Cloth::entrain(const V3* flow, double rate, double limit) {
+	if (!flow || !(rate >= 0 && rate <= 1 && limit > 0))
+		throw Error("invalid carrier velocity");
+	for (size_t i = 0; i < v_.size(); ++i) {
+		V3 relative = v_[i]-flow[i];
+		v_[i] = flow[i]+relative*std::min(1-rate,limit/std::max(1e-12,len(relative)));
+	}
+}
+
 void Cloth::go(V3 v) {
   for (V3& u : v_) u = v;
 }
@@ -540,7 +616,7 @@ void Cloth::seek(const Shell& shell, double reach, double dt) {
   // too near for one sheet to slip through another.
   double fast = 0;
   for (size_t i = 0; i < n; ++i) fast = std::max(fast, len(v_[i] - mean_));
-  double apart = std::min(edge_, kApart), close = apart + std::min(fast * dt, apart * .5);
+  double apart = sweep_gap > 0 ? std::min(edge_,3*sweep_gap) : std::min(edge_, kApart), close = apart + std::min(fast * dt, apart * .5);
   Cells own(int(n), close, [&](int i, V3& a, V3& b) {
     a = b = x_[size_t(i)];
     return true;
@@ -603,9 +679,59 @@ void Cloth::seek(const Shell& shell, double reach, double dt) {
   }
 }
 
+// Carry the average motion of each folded band into its two neighbours.
+// Work in displacements so a translation cannot flatten a return fold.
+void Cloth::carry_folds(const Sheet& s, const std::vector<V3>& old) {
+	const int folds = s.cols / s.period;
+	std::vector<V3> mean(folds), guide(folds);
+	for (int row = 0; row < s.rows; ++row) {
+		const int start = s.first + row*s.cols;
+		std::fill(mean.begin(), mean.end(), V3{});
+		for (int c = 0; c < s.cols; ++c) {
+			const int i = start+c, j = c/s.period;
+			mean[j] = mean[j] + (x_[i]-old[i])*(1./s.period);
+		}
+		for (int j = 0; j < folds; ++j)
+			guide[j] = mean[j]*.8 + (mean[(j+1)%folds]+mean[(j+folds-1)%folds])*.1;
+		for (int c = 0; c < s.cols; ++c) {
+			const int i = start+c, j = c/s.period;
+			if (held_[i] >= 0) continue;
+			const double t = double(c%s.period)/s.period;
+			const V3 d = guide[j]*(1-t)+guide[(j+1)%folds]*t;
+			x_[i] = x_[i]*.8+(old[i]+d)*.2;
+		}
+	}
+	// Unilateral guards: do not push a compressed pleat open or move a pin.
+	const auto guard = [&](int i, int j, double limit) {
+		const V3 delta = x_[j]-x_[i];
+		const double l2 = dot(delta,delta);
+		if (l2 <= limit*1.0008) return;
+		const double a = held_[i] < 0 ? 1/mass_[i] : 0;
+		const double b = held_[j] < 0 ? 1/mass_[j] : 0;
+		if (a+b == 0) return;
+		const V3 fix = delta*((1-std::sqrt(limit/l2))/(a+b));
+		x_[i] = x_[i]+fix*a;
+		x_[j] = x_[j]-fix*b;
+	};
+	for (int k = 0; k < s.rows*s.cols; ++k) {
+		const int i = s.first+k;
+		if (k >= s.cols) guard(i,i-s.cols,s.limits[2*k]);
+		guard(i,i+1-((k+1)%s.cols == 0 ? s.cols : 0),s.limits[2*k+1]);
+	}
+}
+
 void Cloth::step(double dt, const std::vector<V3>& held, const Shell& shell, const std::function<V3(V3)>& air) {
+	sweep_contacts = 0;
   if (!ready_) finish();
   size_t n = x_.size();
+	// A deep fold takes a temporary set. Recover the flat cut when released.
+	const double memory = -std::expm1(-1.2 * dt);
+	for (Hinge& fold : hinge_) {
+		if (!fold.cut) continue;
+		const double gap = len(x_[size_t(fold.v[2])] - x_[size_t(fold.v[3])]);
+		const double target = gap < .86 * fold.cut ? std::max(.45 * fold.cut, 1.04 * gap) : fold.cut;
+		fold.rest += memory * (target - fold.rest);
+	}
   const double h = dt / parts, ih = 1 / h, ih2 = ih * ih;
   const V3 g{0, -9.81, 0};
   std::vector<V3> from(holds_.size()), old(n), aim(n);
@@ -648,7 +774,10 @@ void Cloth::step(double dt, const std::vector<V3>& held, const Shell& shell, con
       aim[i] = x_[i] + v_[i] * h + g * (h * h);
       x_[i] = x_[i] + v_[i] * h;
     }
-    for (const Sheet& s : sheet_) swing(s, ih, aim, old, at);
+		for (const Sheet& s : sheet_) {
+			swing(s, ih, aim, old, at);
+			if (s.period) carry_folds(s, old);
+		}
     // The threads of each piece and the bend at each side, kept up to date as
     // the points move.
     thread_.resize(tri_.size() * 2), bend_.resize(hinge_.size());
@@ -697,6 +826,18 @@ void Cloth::step(double dt, const std::vector<V3>& held, const Shell& shell, con
           double w = t.w[ref.corner], c = t.creak * ih;
           r = r - (b * (t.k + c) - bent_[size_t(ref.at)] * c) * w;
           H.add((t.k + c) * w * w);
+			// Resist compression only; the threads already limit extension.
+			if (ref.corner >= 2 && t.rest > 0) {
+				const V3 delta = p - x_[size_t(t.v[5 - ref.corner])];
+				const double d2 = dot(delta, delta);
+				if (d2 < t.rest * t.rest && d2 > 1e-12) {
+					const double distance = std::sqrt(d2);
+					const V3 axis = delta * (1 / distance);
+					const double stiffness = t.k * t.w[2] * t.w[3];
+					r = r + axis * (stiffness * (t.rest - distance));
+					H.add(axis, stiffness);
+				}
+			}
         }
         for (int e = touch_from_[i]; e < touch_from_[i + 1]; ++e) {
           const Touch& t = touch_[size_t(touch_of_[size_t(e)])];
@@ -739,10 +880,38 @@ void Cloth::step(double dt, const std::vector<V3>& held, const Shell& shell, con
           bend_[size_t(ref.at)] = bend_[size_t(ref.at)] + d * hinge_[size_t(ref.at)].w[ref.corner];
         }
       }
+		if (sweep_gap > 0) {
+			// Limit extension before tracing the corrected trajectories.
+			for (int pass = 0; pass < 6; ++pass) {
+				for (auto [a,b,limit] : limits_) {
+					V3 d = x_[a]-x_[b];
+					double r = dot(d,d);
+					if (r <= limit*limit)
+						continue;
+					double wa = held_[a] < 0 ? 1 : 0, wb = held_[b] < 0 ? 1 : 0;
+					if (wa+wb == 0)
+						continue;
+					d = d*((1-limit/std::sqrt(r))/(wa+wb));
+					x_[a] = x_[a]-d*wa;
+					x_[b] = x_[b]+d*wb;
+				}
+				for (const auto& t : touch_) {
+					if (t.body < 0)
+						continue;
+					V3& q = x_[t.point];
+					double depth = t.keep-dot(q-(t.was+(t.on-t.was)*at),t.n);
+					if (depth > 0)
+						q = q+t.n*std::min(.001,depth);
+				}
+			}
+			sweep(old, shell, part);
+		}
     for (size_t i = 0; i < n; ++i) {
       v_[i] = (x_[i] - old[i]) * ih;
     }
   }
 }
+
+#include "cloth_sweep.inc"
 
 }  // namespace tessera::body

@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>毛发台</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #8f969c; overflow: hidden; font: 13px/1.6 system-ui, "PingFang SC", sans-serif; color: #f4f5f4; }
+  canvas { display: block; width: 100vw; height: 100vh; cursor: grab; }
+  #hud { position: fixed; left: 16px; top: 12px; opacity: .75; pointer-events: none; text-shadow: 0 1px 3px #0009; font-variant-numeric: tabular-nums; }
+  form { position: fixed; left: 16px; bottom: 14px; display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin: 0; text-shadow: 0 1px 3px #0009; }
+  select, button { font: inherit; padding: 3px 8px; color: #1e2326; background: #e9ebea; border: 1px solid #0004; border-radius: 4px; }
+  label { display: flex; gap: 6px; align-items: center; }
+  input[type=range] { width: 110px; accent-color: #dfe3e2; }
+</style>
+<canvas id="view"></canvas>
+<div id="hud">加载中</div>
+<form onsubmit="return false">
+  <label>发型 <select id="cut"></select></label>
+  <label>光 <input id="light" type="range" min="-180" max="180" value="-50"></label>
+  <label>风 <input id="wind" type="range" min="0" max="12" step="0.5" value="0"></label>
+  <label>转头 <input id="turn" type="range" min="-90" max="90" value="0"></label>
+  <label><input id="shake" type="checkbox"> 来回急转</label>
+  <span>拖动转视角 · 滚轮远近</span>
+</form>
+<script type="module" src="main.mjs"></script>
+</html>

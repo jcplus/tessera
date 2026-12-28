@@ -25,6 +25,7 @@ Rotation turned(double yaw, double pitch, double roll);
 struct HullFace {
   uint16_t a, b, c;
   V3 n;  // outward unit normal in local space
+  double lo = 0, hi = 0;  // how far the hull reaches along it, behind and ahead of its middle
 };
 
 // A box, sphere, upright capsule or convex hull about p, turned by q.
@@ -45,9 +46,19 @@ struct Solid {
 // Closed convex hull of points with outward faces, its vertices about the
 // centre of mass; returns the volume, 0 for flat or empty sets.
 double build_hull(const std::vector<V3>& pts, std::vector<V3>& verts, std::vector<HullFace>& faces, V3& center, V3& half);
+// The same, remembered: good until the next call.
+struct Hull {
+  std::vector<V3> of, verts;
+  std::vector<HullFace> faces;
+  V3 center, half;
+  double volume = 0;
+};
+const Hull& hull_of(const std::vector<V3>& pts);
 // Distance to where a ray enters, 0 from inside, infinite when it misses.
 // `direction` is a unit vector; `normal` gets the surface there.
 double ray(const Solid& s, V3 origin, V3 direction, V3* normal = nullptr);
+// Moves a point that is within r of a solid, or in it, out by the shortest way; true when it had to.
+bool leave(const Solid& s, V3& p, double r);
 // Upright lines through a solid, made ready for many of them.
 class Columns {
  public:
@@ -82,9 +93,14 @@ struct Obstacle {
   int id = -1;         // index in settlement.sites or stone.instances, -1 for bare rock
 };
 std::vector<Obstacle> buildings(const Context& ctx);
+// The same, but hollow only where one of the given stretches of land
+// [x0, z0, x1, z1] comes near; every other building is as if it were closed.
+std::vector<Obstacle> buildings(const Context& ctx, const std::vector<std::array<double, 4>>& about);
 std::vector<Obstacle> boulders(const Context& ctx);
-// Index in settlement.sites of the building whose walls enclose a point, or -1.
-int indoors(const std::vector<Obstacle>& walls, double x, double z);
+// The wings of every building as solid boxes with their roofs, rooms or not.
+std::vector<Obstacle> footprints(const Context& ctx);
+// Index in settlement.sites of the building whose footprint holds a point, or -1.
+int indoors(const std::vector<Obstacle>& footprints, double x, double z);
 
 // Who is out and about: people as upright capsules, lying ones level, animals
 // as boxes about the trunk.

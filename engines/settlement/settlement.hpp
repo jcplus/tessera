@@ -10,12 +10,13 @@
 // places), lots.cpp (land between the roads), place.cpp (single roads and
 // buildings, castles), roads.cpp (routes), roadbed.cpp (cut and fill under
 // roads), bridges.cpp (river crossings), flags.cpp (flags and banners), pavement.cpp (road surfaces),
-// lights.cpp (windows and street lamps at night), sites.cpp (records,
+// rooms.cpp (rooms, furniture and the ways between them), inside.cpp (their
+// geometry), lights.cpp (windows and street lamps at night), sites.cpp (records,
 // footprints, massing, facade plan), buildings.cpp (geometry), ground.cpp
 // (ground checks and levelling).
 // Reads terrain.height, hydro.depth, flora.instances, stone.instances,
 // planet.state, and for display weather.wet and weather.state. Writes
-// settlement.sites, settlement.roads, settlement.lots, settlement.bridges,
+// settlement.sites, settlement.rooms, settlement.roads, settlement.lots, settlement.bridges,
 // settlement.edge (metres inside a road), settlement.spill (what roads shed
 // on the ground), settlement.roof (height of roofs over the ground),
 // terrain.height (level road beds and building platforms), flora.instances
@@ -126,6 +127,7 @@ struct Site {
   std::string type, style, shape = "rect";
   double x = 0, z = 0, yaw = 0, w = 4, d = 4;
   int floors = 1, theme = 0, group = 1, mirror = 0;
+  bool rooms = false;  // fitted out inside, to be looked and walked into
   bool has_door = false;
   Vec2 door;
   Json facade;
@@ -177,7 +179,7 @@ struct Kit {
   Material mat{.88f, 0, .04f, .2f};
   void tag(size_t from) {
     size_t n = b.m.positions.size() / 3;
-    b.m.materials.reserve(n * 4);
+    if (b.m.materials.capacity() < n * 4) b.m.materials.reserve(std::max(n * 4, b.m.materials.capacity() * 2));
     for (size_t i = from; i < n; ++i)
       b.m.materials.insert(b.m.materials.end(), {mat.roughness, mat.metal, mat.sheen, mat.specular});
   }
@@ -347,7 +349,9 @@ constexpr double kPanelInset = 0;
 #endif
 
 // buildings.cpp
-Mesh building(const Site& b, SolidParts* solid = nullptr, double roof_snow = 0);
+uint32_t barn_wall(const Style& s);
+// `inside`: with the rooms of interior_of, their openings unglazed.
+Mesh building(const Site& b, SolidParts* solid = nullptr, double roof_snow = 0, bool inside = false);
 Mesh fortification(const Site& b, SolidParts* solid = nullptr);
 // The glass of a building, in its own axes: the middle of each pane, the way
 // it faces, half its size, and its floor. `shop`: a shop window or a lobby.
@@ -362,7 +366,10 @@ std::vector<Pane> panes(const Site& b, bool doors = false);  // `doors`: with th
 bool flue(const Site& b, P3& mouth);
 
 // lights.cpp
-// Lit windows and street lamps at the time of weather.state.
+// How near a building has to be for its rooms to be drawn, metres.
+constexpr double kInside = 60;
+bool seen_inside(const Site& b, const Scene& scene);
+// Lit windows, rooms and street lamps at the time of weather.state.
 void present_lights(const Context& ctx, const std::vector<Road>& roads, const std::vector<Site>& sites, Scene& scene);
 
 // ground.cpp
@@ -411,6 +418,7 @@ class Settlement : public Engine {
   static double door_reach(const Site& b, const std::vector<Road>& roads, size_t* which = nullptr);
   Json develop(Context& ctx, const Json& a, std::vector<Site>& sites, std::vector<Road>& roads, int group);
   Json add_road(Context& ctx, const Json& a, std::vector<Site>& sites, std::vector<Road>& roads, int group);
+  static Json furnish(Context& ctx, const Json& a, std::vector<Site>& sites, const std::vector<Road>& roads);
   Json place(Context& ctx, const Json& a, std::vector<Site>& sites, std::vector<Road>& roads, int group);
   static void castle(Vec2 at, double yaw, double extent, int floors, int theme, uint32_t seed, bool fortify, int group, std::vector<Site>& out, std::vector<Road>& lanes);
   Json stats(Context& ctx);

@@ -68,7 +68,7 @@ bool ages(const Design& d) {
   return false;
 }
 
-Mesh build(const Design& d, uint32_t variant, const std::string& name, Form form) {
+Growth grow(const Design& d, uint32_t variant) {
   Rng r(variant * 7919u + 17);
   Growth g;
   if (d.type == "broadleaf") g = broadleaf(d, r);
@@ -77,8 +77,10 @@ Mesh build(const Design& d, uint32_t variant, const std::string& name, Form form
   else if (d.type == "shrub") g = shrub(d, r);
   else if (d.type == "herb") g = herb(d, r);
   else g = succulent(d, r);
-  return assemble(d, g, variant, name, form);
+  return g;
 }
+
+Mesh build(const Design& d, uint32_t variant, const std::string& name, Form form) { return assemble(d, grow(d, variant), variant, name, form); }
 
 std::shared_ptr<const Mesh> cached(const Design& d, uint32_t variant, Form form) {
   static std::mutex lock;

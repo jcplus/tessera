@@ -180,6 +180,38 @@ static inline float lamp_clear(constant float* m, device const float* depth, flo
   return open;
 }
 
+// Share of its light that a beam sends off at the cosine c from its middle: a
+// bright middle and a weak even light about it that ends at `spill`.
+static inline float sends(float c, float hot, float spill) {
+  if (spill <= 0) return 1;
+  float a = acos(clamp(c, -1.f, 1.f)), e = clamp((spill - a) / (spill * .12f), 0.f, 1.f);
+  return .95f * exp2(-a * a / (hot * hot)) + .05f * e * e * (3 - 2 * e);
+}
+
+// Whether the light of a lamp at `lp` gets to a point, from the table of what
+// stands about it, between the two nearest of its directions.
+static inline float table_clear(device const float* q, int at, float3 p, float3 n, float3 lp, float reach) {
+  float x = p.x - lp.x, z = p.z - lp.z, away = sqrt(x * x + z * z);
+  // Off the surface, and off one that stands by as much as two directions lie apart.
+  float off = .03f + .0065f * away, y = p.y + n.y * .03f - lp.y;
+  x = x + n.x * off, z = z + n.z * off, away = sqrt(x * x + z * z);
+  int along = int(away / reach * 128);
+  if (along >= 128) return 1;
+  float turn = atan2(z, x) * 162.9746617f + 1023.5f, way = floor(turn), soft = .02f + .004f * away;
+  int a = int(way) % 1024, b = (a + 1) % 1024;
+  int ka = at + (a * 128 + along) * 2, kb = at + (b * 128 + along) * 2;
+  if (along < 127 && away > q[ka + 1] + .01f) ka = ka + 2;
+  if (along < 127 && away > q[kb + 1] + .01f) kb = kb + 2;
+  float over_a = y - q[ka] * away, over_b = y - q[kb] * away;
+  return mix(smoothstep(-soft, 0.f, over_a), smoothstep(-soft, 0.f, over_b), turn - way);
+}
+
+// Whether a point lies in the room that holds the light of a lamp.
+static inline bool in_room(device const float* r, float3 p) {
+  float x = p.x - r[0], y = p.y - r[1], z = p.z - r[2];
+  return abs(r[6] * x - r[7] * z) <= r[3] && abs(y) <= r[4] && abs(r[7] * x + r[6] * z) <= r[5];
+}
+
 // Light of the lamps about a point on what lies there, occluded by walls in the overhead map.
 static inline float3 lamplight(device const float* q, constant float* m, device const float* depth, float3 p, float3 n) {
   float3 sum = float3(0, 0, 0);
@@ -200,8 +232,12 @@ static inline float3 lamplight(device const float* q, constant float* m, device 
     float3 face = float3(q[k + 7], q[k + 8], q[k + 9]);
     float gets = max((dot(n, to) / far + .12f) / 1.12f, 0.f);
     if (dot(face, face) > .5f) gets = gets * max(-dot(face, to) / far, 0.f);
+    if (q[k + 14] > 0) gets = gets * sends(-(q[k + 10] * to.x + q[k + 11] * to.y + q[k + 12] * to.z) / far, q[k + 13], q[k + 14]);
     if (gets <= 0) continue;
-    float vis = d > 1.5f ? lamp_clear(m, depth, p0, lp) : 1.f;
+    float vis = 1;
+    if (q[k + 18] > 0 && !in_room(q + k + 15, p)) continue;
+    if (q[k + 23] > 0) vis = table_clear(q, int(q[k + 23]), p, n, lp, q[k + 3]);
+    else if (q[k + 18] <= 0 && d > 1.5f) vis = lamp_clear(m, depth, p0, lp);
     sum = sum + float3(q[k + 4], q[k + 5], q[k + 6]) * (gets * vis * fade * fade / (d + .5f));
   }
   return sum;
@@ -273,8 +309,12 @@ static inline float4 shine(device const float* q, constant float* m, device cons
         float3 h = normalize(ldir + view);
         float c = clamp(dot(w, h), 0.f, 1.f), a = .006f + 2 * rough, e = 1 - c * c + a * c * c;
         float spec = amount * (.02f + .98f * pow(1 - clamp(dot(view, h), 0.f, 1.f), 5.f)) * min(6.f, a / (4 * e * e * max(max(lup, dot(w, view)), .1f)));
+        if (q[k + 14] > 0) spec = spec * sends(-(q[k + 10] * to.x + q[k + 11] * to.y + q[k + 12] * to.z) / far, q[k + 13], q[k + 14]);
         if (spec < .002f) continue;
-        float vis = d > 1.5f ? lamp_clear(m, depth, p0, lp) : 1.f;
+        if (q[k + 18] > 0 && !in_room(q + k + 15, p)) continue;
+        float vis = 1;
+        if (q[k + 23] > 0) vis = table_clear(q, int(q[k + 23]), p, n, lp, q[k + 3]);
+        else if (q[k + 18] <= 0 && d > 1.5f) vis = lamp_clear(m, depth, p0, lp);
         light = light + float3(q[k + 4], q[k + 5], q[k + 6]) * (spec * vis * fade * fade / (d + .5f));
       }
     }

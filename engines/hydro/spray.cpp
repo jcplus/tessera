@@ -44,6 +44,21 @@ const char* const kStages[] = {"p2g", "grid", "g2p"};
 using Stage = void (*)(const float*, float*, int*, float*, float*, int*, int*, int);
 const Stage kOnCpu[] = {laws::p2g, laws::grid, laws::g2p};
 
+// Most nodes of a block hold no water and held none before: those are passed over in a row.
+void nodes_of(const float* p, float* s, int* g, float* v, float* e, int* o, int* b, int from, int to) {
+  const int nx = int(p[0]), ny = int(p[1]), nz = int(p[2]), bx = (nx + 7) / 8, by = (ny + 7) / 8;
+  for (int at = from; at < to;) {
+    const int block = b[at / 512], l = at % 512, end = std::min(to, at + 8 - l % 8);
+    const int x = block % bx * 8 + l % 8, y = block / bx % by * 8 + l / 8 % 8, z = block / (bx * by) * 8 + l / 64;
+    if (y < ny && z < nz)
+      for (int k = 0; k < end - at && x + k < nx; ++k) {
+        const int id = ((z * ny + y) * nx + x + k) * 4;
+        if (g[id] > 0 || v[id + 3] != 0) laws::grid(p, s, g, v, e, o, b, at + k);
+      }
+    at = end;
+  }
+}
+
 const std::string& metal() {
   static const std::string source = [] {
     std::string s = R"(
@@ -210,7 +225,8 @@ void Spray::steps(int many) {
     for (int i = 0; i < many; ++i)
       for (int k = 0; k < 3; ++k) {
         const size_t all = k == 1 ? nodes : alive, from = all * size_t(me) / size_t(team), to = all * size_t(me + 1) / size_t(team);
-        for (size_t id = from; id < to; ++id) kOnCpu[k](p, s, g, v, e, o, b, int(id));
+        if (k == 1) nodes_of(p, s, g, v, e, o, b, int(from), int(to));
+        else for (size_t id = from; id < to; ++id) kOnCpu[k](p, s, g, v, e, o, b, int(id));
 #ifndef __EMSCRIPTEN__
         if (team > 1) meet.arrive_and_wait();
 #endif

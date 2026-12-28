@@ -124,6 +124,7 @@ Growth conifer(const Design& d, Rng& r) {
       V3 p = axis(y), dir;
       limb.p.push_back(p), limb.r.push_back(std::min(tr * .3, H * .0012 + rr * .022));
       const V3 root = p;
+      const size_t first = g.blades.size();
       for (int k = 1; k <= m; ++k) {
         double u = double(k) / m, a = el - .3 * droop * u + curl * u * u;
         dir = polar(az + (r() - .5) * .12, a);
@@ -149,6 +150,7 @@ Growth conifer(const Design& d, Rng& r) {
         }
         spray(dir + up * .12, length / m * 1.5 + H * .008, wide, k == m ? 1.12 : 1);
       }
+      g.boughs.push_back({g.limbs.size(), first, g.blades.size()});
       g.limbs.push_back(limb);
     }
   }

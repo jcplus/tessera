@@ -17,6 +17,15 @@ struct Going {
 };
 Going going_of(const Design& d, double speed);
 
+// The soles of a biped: how long and wide, how far each is from the middle
+// and where the middle of one comes down ahead of the body in a clip that goes
+// (0 for others: where it stands). The left one comes down as the clip
+// begins, the right one half a loop later.
+struct Soles {
+  double length = 0, width = 0, apart = 0, ahead = 0;
+};
+Soles soles_of(const Design& d, const std::string& clip);
+
 // A pose from numbers about the body. `ask`:
 //   angles  {degree of freedom: degrees} as the joint table names them; they
 //           are kept. Angles of the back count towards the part they are in.

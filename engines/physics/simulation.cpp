@@ -1,6 +1,7 @@
 #include "physics.hpp"
 #include <numeric>
 #include <ranges>
+#include <unordered_map>
 
 namespace tessera::physics {
 
@@ -204,52 +205,84 @@ static void integrate(const Context& ctx, const WaterSurface& top, const Air& ai
     b.velocity.x += x*share, b.velocity.z += z*share;
   }
   b.footing = false;
+  if (b.going) strive(b,dt);
   push(ctx,top,air,b,gravity,dt);
   b.spin = b.spin*std::exp(-.25*dt);
   b.p    = b.p+b.velocity*dt;
   b.q.advance(b.spin,dt);
 }
 
+// Terrain does not change during a physics tick. Keep only geometry named by integer
+// grid coordinates, never a contact or a height interpolated at a moving point.
+class GroundGrid {
+	static constexpr uint32_t slots = 256;
+	struct Face { int key = -1; V normal; };
+	const float* const heights;
+	const int n;
+	std::array<Face, slots> faces;
+
+public:
+	explicit GroundGrid(const Context& ctx) : heights([&] {
+		const Channel* h = land_of(ctx);
+		return h ? h->data.data() : nullptr;
+	}()), n(ctx.n) {}
+
+	double height(double x, double z) const {
+		return heights ? surface(heights,n,x,z) : 0;
+	}
+
+	bool clears(V lo, V hi, double margin) {
+		if (!heights) return false;
+		const auto cell = [&](double v) { return std::clamp(int(std::floor(v)),0,n-1); };
+		const int x0 = cell(lo.x), x1 = std::min(n-1,cell(hi.x)+1);
+		const int z0 = cell(lo.z), z1 = std::min(n-1,cell(hi.z)+1);
+		float top = -1e30f;
+		for (int z = z0; z <= z1; ++z)
+			for (int x = x0; x <= x1; ++x) top = std::max(top,heights[z*n+x]);
+		return lo.y > top+margin;
+	}
+
+	V normal(double x, double z) {
+		if (!heights) return {-0.0,1,-0.0};
+		const double cx = clamp(x,0,n-1.00001), cz = clamp(z,0,n-1.00001);
+		const int i = int(cx), j = int(cz);
+		const bool far = cx-i+cz-j > 1;
+		const int cell = j*n+i, key = 2*cell+int(far);
+		Face& face = faces[(uint32_t(key)*0x9e3779b1u) >> 24];
+		if (face.key != key) {
+			const float* c = heights+cell;
+			const double gx = far ? c[n+1]-c[n] : c[1]-c[0];
+			const double gz = far ? c[n+1]-c[1] : c[n]-c[0];
+			const V up{-gx,1,-gz};
+			face = {key, up*(1/length(up))};
+		}
+		return face.normal;
+	}
+};
+
 // Where a body stands on the land: its corners, and the ground that rises
 // between them. Those that reach about as deep as the deepest bear it
 // together, at their middle, so that it comes to lie along a slope.
-static bool ground(const Context& ctx, Body& b, Meetings& meetings) {
+static bool ground(GroundGrid& land, Body& b, Meetings& meetings) {
   constexpr double even = .03;  // m
-  const Channel* h = ctx.find("terrain.height");
-  const auto height = [h,n = ctx.n](double x, double z) { return h ? surface(h->data.data(),n,x,z) : 0; };
-  const V lo = b.least(), hi = b.most();
-  if (h) {  // well clear of all that lies below it
-    const auto cell = [&](double v) { return std::clamp(int(std::floor(v)),0,ctx.n-1); };
-    const int x0 = cell(lo.x), x1 = std::min(ctx.n-1,cell(hi.x)+1), z1 = std::min(ctx.n-1,cell(hi.z)+1);
-    float top = -1e30f;
-    for (int z = cell(lo.z); z <= z1; ++z)
-      for (int x = x0; x <= x1; ++x) top = std::max(top,h->data[size_t(z)*size_t(ctx.n)+size_t(x)]);
-    if (lo.y > top+even) return false;
+  V lo, hi;
+  if (b.shape == Shape::Convex) {
+    lo = b.least(), hi = b.most();
+  } else {
+    // Boxes, spheres and capsules have equal reach along opposite axes.
+    const V reach{b.extent(basis[0]), b.extent(basis[1]), b.extent(basis[2])};
+    lo = b.p-reach, hi = b.p+reach;
   }
+  if (land.clears(lo,hi,even)) return false;
   struct Spot { V p, n; double depth; };
   static thread_local std::vector<Spot> spots;
   spots.clear();
   double deepest = -even;
-  // Of the face of the mesh under the point, so that a drop next to it does not tilt it.
-  const auto normal = [&](double x, double z) {
-    const double cx = clamp(x,0,ctx.n-1.00001), cz = clamp(z,0,ctx.n-1.00001);
-    const int i = int(cx), j = int(cz);
-    const bool far = cx-i+cz-j > 1;
-    double gx = 0, gz = 0;
-    if (h) {
-      const float* c = h->data.data()+size_t(j)*size_t(ctx.n)+size_t(i);
-      const int n = ctx.n;
-      gx = far ? c[n+1]-c[n] : c[1]-c[0];
-      gz = far ? c[n+1]-c[1] : c[n]-c[0];
-    }
-    const V n{-gx,1,-gz};
-    return n*(1/length(n));
-  };
   // The face is looked up only for points near enough to the ground to count.
-  const auto stand = [&](V p, const V* given = nullptr) {
-    const double over = height(p.x,p.z)-p.y;
+  const auto stand = [&](V p, double height, const V* given = nullptr) {
+    const double over = height-p.y;
     if (over < -.5 || (over >= 0 && over <= deepest-even)) return;
-    const V n = given ? *given : normal(p.x,p.z);
+    const V n = given ? *given : land.normal(p.x,p.z);
     const double depth = over*n.y;
     if (depth <= deepest-even) return;
     deepest = std::max(deepest,depth), spots.push_back({p,n,depth});
@@ -257,21 +290,23 @@ static bool ground(const Context& ctx, Body& b, Meetings& meetings) {
   if (b.shape == Shape::Sphere || b.shape == Shape::Capsule) {
     const V axis = b.shape == Shape::Capsule ? b.q.rotate({0,b.half.y,0}) : V{};
     for (int side = -1; side <= (b.shape == Shape::Capsule ? 1 : -1); side += 2) {
-      const V end = b.p+axis*side, n = normal(end.x,end.z);
-      stand(end-n*b.half.x,&n);
+      const V end = b.p+axis*side, n = land.normal(end.x,end.z);
+      const V p = end-n*b.half.x;
+      stand(p,land.height(p.x,p.z),&n);
     }
   } else {
     const auto corner = [&](V local) {
-      stand(b.p+b.q.rotate(local));
+      const V p = b.p+b.q.rotate(local);
+      stand(p,land.height(p.x,p.z));
     };
     if (b.shape == Shape::Convex) for (const V& v : b.hull) corner(v);
     else for (int i = 0; i < 8; ++i) corner({i&1 ? b.half.x : -b.half.x,i&2 ? b.half.y : -b.half.y,i&4 ? b.half.z : -b.half.z});
     const int nx = std::clamp(int(hi.x-lo.x),1,8), nz = std::clamp(int(hi.z-lo.z),1,8);
     if (nx > 1 && nz > 1) for (const Columns through(b); int j : std::views::iota(1,nz))
       for (int i = 1; i < nx; ++i) {
-        const double x = lo.x+(hi.x-lo.x)*i/nx, z = lo.z+(hi.z-lo.z)*j/nz, y = height(x,z);
+        const double x = lo.x+(hi.x-lo.x)*i/nx, z = lo.z+(hi.z-lo.z)*j/nz, y = land.height(x,z);
         double low, high;
-        if (y > lo.y-even && through.at(x,z,low,high)) stand({x,low,z});
+        if (y > lo.y-even && through.at(x,z,low,high)) stand({x,low,z},y);
       }
   }
   if (deepest < -1e-8) return false;
@@ -293,17 +328,34 @@ struct Aabb {
 };
 
 static Aabb aabb_of(const Body& b) {
+  if (b.shape == Shape::Convex && !b.hull.empty()) {
+    // All three ways at once, as least() and most() have them one by one.
+    const V x = b.q.inv_rotate(basis[0]), y = b.q.inv_rotate(basis[1]), z = b.q.inv_rotate(basis[2]);
+    V lo, hi;
+    for (const V& v : b.hull) {
+      const V p{dot(x,v),dot(y,v),dot(z,v)};
+      lo = {std::min(lo.x,p.x),std::min(lo.y,p.y),std::min(lo.z,p.z)}, hi = {std::max(hi.x,p.x),std::max(hi.y,p.y),std::max(hi.z,p.z)};
+    }
+    return {b.p.x+lo.x, b.p.x+hi.x, b.p.y+lo.y, b.p.y+hi.y, b.p.z+lo.z, b.p.z+hi.z};
+  }
   const V lo = b.least(), hi = b.most();
   return {lo.x, hi.x, lo.y, hi.y, lo.z, hi.z};
 }
 
-bool simulate(Context& ctx, const WaterSurface& top, Bodies& bodies, double dt, Meetings& meetings, Splashes& splashes) {
+bool simulate(Context& ctx, const WaterSurface& top, Bodies& bodies, double dt, Meetings& meetings, Splashes& splashes, std::vector<BoxAxes>& box_axes) {
   if (bodies.empty()) return false;
   if (!std::isfinite(dt) || dt <= 0 || dt > 60) throw Error("physics tick must be in (0,60] seconds");
   auto planet = ctx.records.find("planet.state");
   double g    = planet == ctx.records.end() ? 9.81 : planet->second.num("gravity",9.81);
   const Air air = air_of(ctx);
-  auto walls  = standing(buildings(ctx));
+  GroundGrid land(ctx);
+  std::vector<std::array<double, 4>> about;  // where bodies are and may come to
+  for (const Body& b : bodies) {
+    const Aabb a = aabb_of(b);
+    const double r = 1 + length(b.velocity) * dt + .5 * g * dt * dt;
+    about.push_back({a.x0 - r, a.z0 - r, a.x1 + r, a.z1 + r});
+  }
+  auto walls = standing(buildings(ctx, about));
   for (Body& b : standing(boulders(ctx))) walls.push_back(std::move(b));
   for (Body& b : bystanders(ctx,bodies,dt)) walls.push_back(std::move(b));
   std::vector<Aabb> wall_boxes(walls.size());
@@ -314,19 +366,22 @@ bool simulate(Context& ctx, const WaterSurface& top, Bodies& bodies, double dt, 
   std::vector<V> previous(count);
   std::vector<Aabb> boxes(count);
   std::vector<char> moves(count);
-  std::vector<size_t> order(count);
+  std::vector<size_t> order(count), next_moving(count + 1, count);
   std::iota(order.begin(), order.end(), 0);
-  std::vector<std::pair<size_t, size_t>> pairs;
+  struct Pair { size_t i, j; V* apart; int box; };
+  std::vector<Pair> pairs;
+  constexpr int max_cached_boxes = 4096;
   const std::vector<Joint> ties = joints_of(ctx,bodies);
   Body world;  // what a body is tied to that is tied to no other
   for (size_t i = 0; i < count; ++i) boxes[i] = aabb_of(bodies[i]);
+  std::unordered_map<uint64_t, V> apart;  // what told two from each other last; walls count on after the bodies
+  Body was;  // keeps its room from one body to the next
 
   // Takes those that move on by h, among the others as they stand; false when all of them rest.
-  const auto advance = [&](double h) {
-    for (size_t i = 0; i < count; ++i) {
-      if (!moves[i]) continue;
+  const auto advance = [&](double h, const std::vector<size_t>& moving, bool ccd_only) {
+    for (size_t i : moving) {
       previous[i] = bodies[i].p;
-      const Body was = bodies[i];
+      was = bodies[i];
       integrate(ctx,top,air,bodies[i],g,h);
       if ((was.sleeping() || was.afloat > 0) && stirs(bodies[i],bodies[i].velocity-was.velocity,h)) bodies[i].quiet = 0;
       wade(ctx,top,bodies[i],was,h,meetings,splashes);
@@ -334,29 +389,54 @@ bool simulate(Context& ctx, const WaterSurface& top, Bodies& bodies, double dt, 
     }
     // Sweep-and-prune broadphase along X.
     std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return boxes[a].x0 < boxes[b].x0; });
+		// Skip runs of stationary bodies without changing the order of contacts.
+		for (size_t a = count; a-- > 0;)
+			next_moving[a] = moves[order[a]] ? a : next_moving[a + 1];
     pairs.clear();
+    int used_boxes = 0;
     for (size_t a = 0; a < order.size(); ++a) {
       size_t i = order[a];
-      for (size_t b = a + 1; b < order.size(); ++b) {
+		const bool moving = moves[i];
+		for (size_t b = moving ? a + 1 : next_moving[a + 1]; b < count; b = moving ? b + 1 : next_moving[b + 1]) {
         size_t j = order[b];
         if (boxes[j].x0 > boxes[i].x1) break;
-        if ((moves[i] || moves[j]) && boxes[i].y0 <= boxes[j].y1 && boxes[i].y1 >= boxes[j].y0 &&
-            boxes[i].z0 <= boxes[j].z1 && boxes[i].z1 >= boxes[j].z0)
-          pairs.push_back({i, j});
+        if (boxes[i].y0 <= boxes[j].y1 && boxes[i].y1 >= boxes[j].y0 &&
+            boxes[i].z0 <= boxes[j].z1 && boxes[i].z1 >= boxes[j].z0) {
+					// Contact impulses do not change orientation within this substep; joints can.
+					if (bodies[i].shape == Shape::Box && bodies[j].shape == Shape::Box) {
+						int ix = -1;
+						if (ties.empty() && used_boxes < max_cached_boxes) {
+							ix = used_boxes++;
+							if (size_t(ix) == box_axes.size()) box_axes.emplace_back();
+							box_axes[ix].ready = 0;
+						}
+						pairs.push_back({i, j, nullptr, ix});
+					} else {
+						pairs.push_back({i, j, &apart[uint64_t(std::min(i,j)) << 32 | std::max(i,j)], -1});
+					}
+				}
       }
     }
     for (int pass = 0; pass < 4; ++pass) {
-      for (auto [i, j] : pairs) collide(bodies[i], bodies[j], meetings);
-      for (size_t i = 0; i < count; ++i) {
-        if (!moves[i]) continue;
+      // A flight pass which changes no body would repeat exactly the same tests.
+      bool empty = ccd_only && pairs.empty() && ties.empty();
+      for (const Pair& p : pairs)
+        collide(bodies[p.i], bodies[p.j], meetings, p.apart, p.box < 0 ? nullptr : &box_axes[p.box]);
+      for (size_t i : moving) {
         Body& b = bodies[i];
         for (size_t w = 0; w < walls.size(); ++w)
-          if (boxes[i].overlaps(wall_boxes[w])) collide(b, walls[w], meetings);
-        if (ground(ctx,b,meetings) && !pass && !b.upright) {
+          if (boxes[i].overlaps(wall_boxes[w])) {
+            empty = false;
+            collide(b, walls[w], meetings, &apart[uint64_t(i) << 32 | (count + w)]);
+          }
+        const bool grounded = ground(land,b,meetings);
+        if (grounded) empty = false;
+        if (grounded && !pass && !b.upright && !b.going) {
           b.velocity = b.velocity*std::exp(-b.mat.friction*h);
           b.spin     = b.spin*std::exp(-2*b.mat.friction*h);
         }
       }
+      if (empty) break;
       // Along the row one way and then the other, so that chains draw taut from both ends.
       const auto tie = [&](const Joint& j) {
         if (moves[size_t(j.a)] || (j.b >= 0 && moves[size_t(j.b)])) hold(j,bodies[size_t(j.a)],j.b < 0 ? world : bodies[size_t(j.b)]);
@@ -365,8 +445,7 @@ bool simulate(Context& ctx, const WaterSurface& top, Bodies& bodies, double dt, 
       else for (const Joint& j : ties | std::views::reverse) tie(j);
     }
     bool active = false;
-    for (size_t i = 0; i < count; ++i) {
-      if (!moves[i]) continue;
+    for (size_t i : moving) {
       Body& b = bodies[i];
       bool asleep = b.sleeping();
       double limit = std::min(.025,g*h*.25);
@@ -386,29 +465,39 @@ bool simulate(Context& ctx, const WaterSurface& top, Bodies& bodies, double dt, 
   };
 
   std::vector<char> fast(count);
+  std::vector<size_t> fast_moving, slow_moving;
+  slow_moving.reserve(count);
   for (int step = 0; step < steps; ++step) {
     // What would cross much of its own width in a step goes first, in as many
     // small ones as it takes not to pass through anything. The rest does not
     // wait for it: a shell in the air costs a ship nothing.
     int parts = 1;
+    fast_moving.clear();
     for (size_t i = 0; i < count; ++i) {
       const Body& b = bodies[i];
       const double wide = std::max(.05, std::min({b.half.x, b.half.y, b.half.z}));
       const double needs = b.sleeping() ? 0 : length(b.velocity) * dt / (.4 * wide);
       fast[i] = needs > 1;
-      if (fast[i]) parts = std::max(parts, int(std::min(1600., std::ceil(needs))));
+      if (fast[i]) {
+        fast_moving.push_back(i);
+        parts = std::max(parts, int(std::min(1600., std::ceil(needs))));
+      }
     }
     bool active = false;
     if (parts > 1) {
       moves = fast;
       for (int part = 0; part < parts; ++part) {
         meetings.within(part * dt / parts);
-        active = advance(dt / parts);
+        active = advance(dt / parts, fast_moving, true);
       }
       meetings.within(0);
     }
-    for (size_t i = 0; i < count; ++i) moves[i] = !fast[i] && !bodies[i].pinned;
-    active = advance(dt) || active;
+    slow_moving.clear();
+    for (size_t i = 0; i < count; ++i) {
+      moves[i] = !fast[i] && !bodies[i].pinned;
+      if (moves[i]) slow_moving.push_back(i);
+    }
+    active = advance(dt, slow_moving, false) || active;
     meetings.step(bodies,dt);
     if (!active) return false;
   }

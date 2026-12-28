@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>A3 sea step measurement</title>
+<pre id="result">Measuring the seven-ship rain-night fixture…</pre>
+<script type="module">
+	const element = document.getElementById("result");
+	const worker = new Worker("./sea-a3-worker.mjs", { type: "module" });
+	worker.onmessage = ({ data }) => {
+		window.a3Result = data;
+		element.textContent = JSON.stringify(data, null, 2);
+	};
+	worker.onerror = event => {
+		window.a3Result = { error: event.message };
+		element.textContent = event.message;
+	};
+</script>

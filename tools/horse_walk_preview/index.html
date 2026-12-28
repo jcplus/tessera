@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<style>
+:root {
+	--air: #4b5966;
+	--amber: #9a3f0b;
+	--ink: #182a32;
+	--line: #c5d1d2;
+	--muted: #4c6168;
+	--paper: #f1f4f2;
+	--seam: #5653a1;
+	--stance: #087257;
+	--white: #fff;
+	color-scheme: light;
+}
+
+* {
+	box-sizing: border-box;
+}
+
+body {
+	background: var(--paper);
+	color: var(--ink);
+	font: 15px/1.5 system-ui, "PingFang SC", sans-serif;
+	margin: 0;
+}
+
+main {
+	margin: auto;
+	max-width: 1500px;
+	padding: 28px 28px 22px;
+}
+
+h1 {
+	font-size: clamp(25px, 4vw, 34px);
+	letter-spacing: -.04em;
+	line-height: 1.15;
+	margin: 0 0 8px;
+}
+
+p {
+	margin: 0;
+}
+
+header > p,
+footer,
+.duration {
+	color: var(--muted);
+}
+
+.controls {
+	align-items: center;
+	background: var(--white);
+	border: 1px solid var(--line);
+	display: flex;
+	flex-wrap: wrap;
+	gap: 10px;
+	margin: 18px 0 12px;
+	padding: 9px 12px;
+}
+
+button {
+	background: var(--paper);
+	border: 1px solid var(--line);
+	border-radius: 4px;
+	color: inherit;
+	cursor: pointer;
+	font: inherit;
+	min-height: 34px;
+	padding: 3px 10px;
+}
+
+button:hover {
+	border-color: var(--muted);
+}
+
+button:disabled {
+	cursor: default;
+	opacity: .5;
+}
+
+#play {
+	background: var(--ink);
+	color: var(--white);
+	min-width: 64px;
+}
+
+#phase {
+	accent-color: var(--seam);
+	flex: 1 1 170px;
+	min-width: 0;
+}
+
+#phaseText {
+	color: var(--muted);
+	font-variant-numeric: tabular-nums;
+	min-width: 72px;
+	text-align: right;
+}
+
+#phaseText[data-seam="true"] {
+	color: var(--seam);
+	font-weight: 700;
+}
+
+.legend {
+	color: var(--muted);
+	display: flex;
+	flex-wrap: wrap;
+	font-size: 13px;
+	gap: 6px 16px;
+	margin-bottom: 12px;
+}
+
+.legend b {
+	color: var(--ink);
+	font-weight: 620;
+}
+
+.legend .contact {
+	color: var(--stance);
+}
+
+.legend .deep {
+	color: var(--amber);
+}
+
+.legend .junction {
+	color: var(--seam);
+}
+
+.scroll {
+	overflow-x: auto;
+}
+
+.board {
+	--columns: repeat(3, minmax(0, 1fr));
+	display: grid;
+	gap: 12px;
+	grid-template-columns: var(--columns);
+	min-width: 750px;
+	position: relative;
+}
+
+.board[data-transition="yes"] {
+	--columns: repeat(2, minmax(0, 1fr));
+	max-width: 1100px;
+	min-width: 640px;
+}
+
+.board > canvas {
+	inset: 0;
+	pointer-events: none;
+	position: absolute;
+}
+
+.variant {
+	min-width: 0;
+	position: relative;
+}
+
+.heading {
+	align-items: baseline;
+	border-top: 2px solid var(--ink);
+	display: flex;
+	gap: 8px;
+	justify-content: space-between;
+	padding: 7px 2px;
+}
+
+.heading h2 {
+	font-size: 16px;
+	margin: 0;
+}
+
+.duration {
+	font-size: 12px;
+	white-space: nowrap;
+}
+
+.view {
+	border: 1px solid var(--line);
+	overflow: hidden;
+	position: relative;
+}
+
+.views {
+	display: grid;
+	gap: 6px;
+}
+
+.side {
+	aspect-ratio: 1.64;
+}
+
+.hind {
+	aspect-ratio: 2.2;
+}
+
+.view h3,
+.scale {
+	background: var(--white);
+	color: var(--muted);
+	font-size: 11px;
+	font-weight: 600;
+	line-height: 1.4;
+	margin: 0;
+	padding: 3px 5px;
+	position: absolute;
+	top: 6px;
+}
+
+.view h3 {
+	left: 6px;
+}
+
+.scale {
+	bottom: 6px;
+	right: 6px;
+	top: auto;
+}
+
+.pelvis-speed {
+	background: var(--white);
+	color: var(--seam);
+	font-size: 11px;
+	font-variant-numeric: tabular-nums;
+	font-weight: 650;
+	padding: 3px 5px;
+	position: absolute;
+	right: 6px;
+	top: 6px;
+}
+
+.foot {
+	--mark: var(--air);
+	align-items: center;
+	background: var(--white);
+	border: 1px solid var(--mark);
+	border-radius: 12px;
+	color: var(--mark);
+	display: flex;
+	font-size: 10px;
+	font-variant-numeric: tabular-nums;
+	gap: 4px;
+	line-height: 16px;
+	padding: 0 5px;
+	pointer-events: none;
+	position: absolute;
+	transform: translate(-50%, -50%);
+	white-space: nowrap;
+}
+
+.toe-point {
+	--mark: var(--air);
+	background: var(--white);
+	border: 1px solid var(--mark);
+	border-radius: 50%;
+	height: 6px;
+	pointer-events: none;
+	position: absolute;
+	transform: translate(-50%, -50%);
+	width: 6px;
+}
+
+.foot[data-state="contact"],
+.toe-point[data-state="contact"] {
+	--mark: var(--stance);
+	font-weight: 700;
+}
+
+.foot[data-state="deep"],
+.toe-point[data-state="deep"] {
+	--mark: var(--amber);
+}
+
+.toe-point:not([data-state="air"]) {
+	background: var(--mark);
+}
+
+.foot[hidden],
+.toe-point[hidden] {
+	display: none;
+}
+
+.tracks {
+	align-items: center;
+	display: grid;
+	font-size: 11px;
+	gap: 4px 6px;
+	grid-template-columns: auto minmax(0, 1fr);
+	margin: 7px 1px 0;
+}
+
+.track {
+	background: var(--white);
+	border-inline: 2px solid var(--seam);
+	height: 13px;
+	position: relative;
+}
+
+.track svg {
+	display: block;
+	height: 100%;
+	width: 100%;
+}
+
+.track i {
+	background: var(--seam);
+	height: calc(100% + 4px);
+	pointer-events: none;
+	position: absolute;
+	top: -2px;
+	width: 2px;
+}
+
+footer {
+	font-size: 12px;
+	margin-top: 14px;
+}
+
+#status[data-error] {
+	color: var(--amber);
+	font-weight: 700;
+}
+
+@media (max-width: 780px) {
+	main {
+		padding: 18px 12px;
+	}
+
+	.legend {
+		font-size: 12px;
+	}
+}
+</style>
+<main>
+	<header>
+		<h1>__TITLE__</h1>
+		<p>同一模型、同一相位。各动作按自身时长归一化，三组同时回到接缝。</p>
+	</header>
+	<div class="controls" aria-label="三组共用播放控制">
+		<button id="play" type="button" disabled>播放</button>
+		<button id="prev" type="button" aria-label="上一步相位" disabled>−1</button>
+		<button id="next" type="button" aria-label="下一步相位" disabled>+1</button>
+		<button id="seam" type="button" disabled>定位接缝</button>
+		__SECOND_BEAT__
+		<input id="phase" type="range" min="0" max="120" value="0" aria-label="共同循环相位" disabled>
+		<output id="phaseText" for="phase">0% · 接缝</output>
+	</div>
+	<div class="legend" aria-label="标记图例">
+		<span><b class="contact">● 青绿</b> 落地／支撑</span>
+		<span><b class="deep">▲ 橙色</b> 低于地面 20 mm 以上</span>
+		<span><b>○ 空心</b> 未判为支撑</span>
+		<span><b class="junction">│ 紫线</b> 循环接缝与相位游标</span>
+	</div>
+	<div class="scroll" tabindex="0" aria-label="三列并排；窄屏可横向滚动">
+		<div class="board" id="board" data-stride="__STRIDE__" data-gait="__CLIP__" data-paired="__PAIRED__" data-pelvis-phase="__PELVIS_PHASE__" data-transition="__TRANSITION__">
+			<article class="variant" data-clip="body.0___CLIP__" __NATIVE_HIDDEN__>
+				<div class="heading"><h2>01 · 原步态</h2><span class="duration"></span></div>
+				<div class="views">
+					<div class="view side"><h3>侧面 · 全身</h3></div>
+					<div class="view hind"><h3>后蹄 · 近景</h3><span class="scale">青线＝地面</span></div>
+				</div>
+				<div class="tracks"></div>
+			</article>
+			<article class="variant" data-clip="__SECOND_CLIP__">
+				<div class="heading"><h2>02 · __SECOND_LABEL__</h2><span class="duration"></span></div>
+				<div class="views">
+					<div class="view side"><h3>侧面 · 全身</h3></div>
+					<div class="view hind"><h3>后蹄 · 近景</h3><span class="scale">青线＝地面</span></div>
+				</div>
+				<div class="tracks"></div>
+			</article>
+			<article class="variant" data-clip="__THIRD_CLIP__">
+				<div class="heading"><h2>03 · __THIRD_LABEL__</h2><span class="duration"></span></div>
+				<div class="views">
+					<div class="view side"><h3>侧面 · 全身</h3></div>
+					<div class="view hind"><h3>后蹄 · 近景</h3><span class="scale">青线＝地面</span></div>
+				</div>
+				<div class="tracks"></div>
+			</article>
+		</div>
+	</div>
+	<footer>
+		<p id="status" role="status">正在读入对照 GLB…</p>
+		<p>后蹄标记使用每蹄 3 个原网格趾点。接触带为 −20 至 +6 mm，持续至少 3 个采样。地面刻度按 __STRIDE__ m／圈向后滑动；马身留在视野内。</p>
+		__GAIT_NOTE__
+	</footer>
+</main>
+<script id="horse-glb" type="application/octet-stream">__ASSET__</script>
+<script>__PREVIEW__</script>

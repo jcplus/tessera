@@ -46,9 +46,11 @@ def touched(engine, known, kernel, mesh):
     code = text(glob.glob(os.path.join(ROOT, "engines", engine, "*.[ch]pp")))
     if not mesh:
         code = re.sub(r"(?s)#ifdef TESSERA_(?:MESH_COLLISION|WITH_JOLT)\b.*?#(?:else|endif)", "", code)
+    # Submitting a mesh is not a call to the terrain helper named add.
+    code = code.replace("scene.add(", "scene.submit_mesh(")
     found = names(code, known)
     for f, reads in kernel.items():
-        if re.search(r"\b%s\(" % f, code):
+        if re.search(r"\b%s(?: \w+)?\(" % f, code):  # called, or set up as a variable
             found |= reads
     return found
 

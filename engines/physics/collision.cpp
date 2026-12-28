@@ -4,54 +4,72 @@ namespace tessera::physics {
 
 #ifndef TESSERA_WITH_JOLT
 // Intersect a line interval with the three pairs of box planes.
-static bool clip(const Body& box, V start, V delta, double& lo, double& hi) {
-  for (V e : basis) {
-    V axis   = box.q.rotate(e);
-    double d = dot(delta,axis), x = dot(start-box.p,axis), h = dot(box.half,e);
-    if (std::abs(d) < 1e-10) {
-      if (std::abs(x) > h+1e-9) return false;
-      continue;
-    }
-    double a = (-h-x)/d, b = (h-x)/d;
-    lo       = std::max(lo,std::min(a,b));
-    hi       = std::min(hi,std::max(a,b));
-    if (lo > hi) return false;
-  }
-  return true;
+static bool clip(const V (&planes)[3], const double (&half)[3], V offset, const double (&direction)[3], double& lo, double& hi) {
+	for (int i = 0; i < 3; ++i) {
+		double d = direction[i], x = dot(offset,planes[i]), h = half[i];
+		if (std::abs(d) < 1e-10) {
+			if (std::abs(x) > h+1e-9) return false;
+			continue;
+		}
+		double a = (-h-x)/d, b = (h-x)/d;
+		lo       = std::max(lo,std::min(a,b));
+		hi       = std::min(hi,std::max(a,b));
+		if (lo > hi) return false;
+	}
+	return true;
 }
 
 // Average the endpoints of the clipped edges in both directions.
 static void edges(const Body& a, const Body& b, V& sum, int& count) {
-  for (int i = 0; i < 3; ++i) {
-    V axis = basis[i], u = basis[(i+1)%3], v = basis[(i+2)%3];
-    V span = a.q.rotate(axis)*dot(a.half,axis);
-    for (int s : {-1,1}) for (int t : {-1,1}) {
-      V mid     = a.p + a.q.rotate(u*(s*dot(a.half,u)) + v*(t*dot(a.half,v)));
-      double lo = -1, hi = 1;
-      if (!clip(b,mid,span,lo,hi)) continue;
-      sum = sum + mid + span*((lo+hi)*.5);
-      ++count;
-    }
-  }
+	const V planes[3] = {b.q.rotate(basis[0]), b.q.rotate(basis[1]), b.q.rotate(basis[2])};
+	const double half[3] = {dot(b.half,basis[0]), dot(b.half,basis[1]), dot(b.half,basis[2])};
+	for (int i = 0; i < 3; ++i) {
+		V axis = basis[i], u = basis[(i+1)%3], v = basis[(i+2)%3];
+		V span = a.q.rotate(axis)*dot(a.half,axis);
+		// Four parallel edges share the same directions against the target box's planes.
+		const double direction[3] = {dot(span,planes[0]), dot(span,planes[1]), dot(span,planes[2])};
+		for (int s : {-1,1}) for (int t : {-1,1}) {
+			V mid     = a.p + a.q.rotate(u*(s*dot(a.half,u)) + v*(t*dot(a.half,v)));
+			double lo = -1, hi = 1;
+			if (!clip(planes,half,mid-b.p,direction,lo,hi)) continue;
+			sum = sum + mid + span*((lo+hi)*.5);
+			++count;
+		}
+	}
 }
 
-static bool boxes(const Body& a, const Body& b, Contact& c) {
-  auto test = [&](V axis) {
-    double len = length(axis);
-    if (len < 1e-8) return true;
-    axis       = axis*(1/len);
-    double d   = dot(a.p-b.p,axis);
-    double gap = a.extent(axis)+b.extent(axis)-std::abs(d);
-    if (gap < 0) return false;
-    if (gap < c.depth) c = {axis*(d < 0 ? -1 : 1), {}, gap};
-    return true;
-  };
-  for (V e : basis) {
-    if (!test(a.q.rotate(e)) || !test(b.q.rotate(e))) return false;
-    for (V f : basis)
-      if (!test(cross(a.q.rotate(e),b.q.rotate(f)))) return false;
-  }
-  return true;
+static bool boxes(const Body& a, const Body& b, Contact& c, BoxAxes* cache) {
+	const V delta = a.p-b.p;
+	int index = 0;
+	const auto test = [&](auto make_axis) {
+		BoxAxes::Axis projection;
+		if (cache && index < cache->ready) {
+			projection = cache->axes[index];
+		} else {
+			const V axis = make_axis();
+			const double len = length(axis);
+			if (len < 1e-8) {
+				projection = {{}, -1};
+			} else {
+				const V normal = axis*(1/len);
+				projection = {normal, a.extent(normal)+b.extent(normal)};
+			}
+			if (cache) cache->axes[cache->ready++] = projection;
+		}
+		++index;
+		if (projection.reach == -1) return true;
+		const double d   = dot(delta,projection.normal);
+		const double gap = projection.reach-std::abs(d);
+		if (gap < 0) return false;
+		if (gap < c.depth) c = {projection.normal*(d < 0 ? -1 : 1), {}, gap};
+		return true;
+	};
+	for (V e : basis) {
+		if (!test([&] { return a.q.rotate(e); }) || !test([&] { return b.q.rotate(e); })) return false;
+		for (V f : basis)
+			if (!test([&] { return cross(a.q.rotate(e),b.q.rotate(f)); })) return false;
+	}
+	return true;
 }
 
 // Closest point on triangle (a,b,c) to point p.
@@ -204,7 +222,9 @@ static bool capsule_vs_body(const Body& a, const Body& b, Contact& c) {
   return true;
 }
 
-static bool convex_sat(const Body& a, const Body& b, Contact& c) {
+// `apart` keeps the way that last told the two from each other: as they hardly
+// move from one pass to the next, it mostly still does.
+static bool convex_sat(const Body& a, const Body& b, Contact& c, V* apart) {
   auto project = [](const Body& body, V axis, double& lo, double& hi) {
     if (body.shape == Shape::Convex) {
       V local = body.q.inv_rotate(axis);
@@ -219,15 +239,34 @@ static bool convex_sat(const Body& a, const Body& b, Contact& c) {
       lo = mid - e, hi = mid + e;
     }
   };
-  auto test = [&](V axis) {
-    double l = length(axis);
-    if (l < 1e-8) return true;
-    axis = axis * (1.0 / l);
+  const auto between = [&](V axis) {
     double alo, ahi, blo, bhi;
-    project(a, axis, alo, ahi);
-    project(b, axis, blo, bhi);
+    project(a, axis, alo, ahi), project(b, axis, blo, bhi);
+    return std::min(ahi, bhi) < std::max(alo, blo);
+  };
+  if (apart && dot(*apart, *apart) > 0 && between(*apart)) return false;
+  const auto told = [&](V axis) {
+    if (apart) *apart = axis;
+    return false;
+  };
+  // Most that are near do not touch, and one look the right way tells: from
+  // the nearest place of the one to the middle of the other.
+  const auto toward = [](const Body& from, const Body& to) {
+    if (from.shape != Shape::Box) return to.p - from.p;
+    const V o = from.q.inv_rotate(to.p - from.p);
+    return from.q.rotate(o - V{clamp(o.x, -from.half.x, from.half.x), clamp(o.y, -from.half.y, from.half.y), clamp(o.z, -from.half.z, from.half.z)});
+  };
+  for (V axis : {a.shape == Shape::Box ? toward(a, b) : toward(b, a), V{1, 0, 0}, V{0, 0, 1}, V{0, 1, 0}})
+    if (between(axis)) return told(axis);
+  // Along the way out of a face of `of` its own reach is known.
+  auto test = [&](V axis, const Body* of = nullptr, const HullFace* f = nullptr) {
+    double alo, ahi, blo, bhi;
+    if (of == &a) alo = dot(a.p, axis) + f->lo, ahi = dot(a.p, axis) + f->hi;
+    else project(a, axis, alo, ahi);
+    if (of == &b) blo = dot(b.p, axis) + f->lo, bhi = dot(b.p, axis) + f->hi;
+    else project(b, axis, blo, bhi);
     double gap = std::min(ahi, bhi) - std::max(alo, blo);
-    if (gap < 0) return false;
+    if (gap < 0) return told(axis);
     if (gap < c.depth) {
       double dir = (alo + ahi) < (blo + bhi) ? -1.0 : 1.0;
       c = {axis * dir, {}, gap};
@@ -236,14 +275,14 @@ static bool convex_sat(const Body& a, const Body& b, Contact& c) {
   };
   if (a.shape == Shape::Convex) {
     for (const HullFace& f : a.faces)
-      if (!test(a.q.rotate(f.n))) return false;
+      if (!test(a.q.rotate(f.n), &a, &f)) return false;
   } else {
     for (V e : basis)
       if (!test(a.q.rotate(e))) return false;
   }
   if (b.shape == Shape::Convex) {
     for (const HullFace& f : b.faces)
-      if (!test(b.q.rotate(f.n))) return false;
+      if (!test(b.q.rotate(f.n), &b, &f)) return false;
   } else {
     for (V e : basis)
       if (!test(b.q.rotate(e))) return false;
@@ -288,29 +327,29 @@ Meetings::Blow resolve(Body& a, Body& b, V n, V point, double depth) {
   if (len < 1e-9) return {point,n,normal,-speed};
   V tangent  = slip*(1/len);
   // What walks holds the ground by its own steps.
-  double cap = a.upright || b.upright ? 0 : normal*std::sqrt(a.mat.friction*b.mat.friction);
+  double cap = a.upright || b.upright || a.going || b.going ? 0 : normal*std::sqrt(a.mat.friction*b.mat.friction);
   apply(tangent*(-std::min(cap,len/effective(tangent))));
   return {point,n,normal,-speed};
 }
 
-void collide(Body& a, Body& b, Meetings& meetings) {
+void collide(Body& a, Body& b, Meetings& meetings, V* apart, BoxAxes* box) {
   if (length(a.p-b.p) > a.boundRadius()+b.boundRadius()) return;
-  if (a.shape != Shape::Sphere && b.shape == Shape::Sphere) return collide(b,a,meetings);
-  if (a.shape != Shape::Sphere && a.shape != Shape::Capsule && b.shape == Shape::Capsule) return collide(b,a,meetings);
+  if (a.shape != Shape::Sphere && b.shape == Shape::Sphere) return collide(b,a,meetings,apart);
+  if (a.shape != Shape::Sphere && a.shape != Shape::Capsule && b.shape == Shape::Capsule) return collide(b,a,meetings,apart);
   Contact c;
   if (a.shape == Shape::Sphere) {
     if (!sphere_vs_body(a.p, a.half.x, b, c)) return;
   } else if (a.shape == Shape::Capsule) {
     if (!capsule_vs_body(a, b, c)) return;
   } else if (a.shape == Shape::Box && b.shape == Shape::Box) {
-    if (!boxes(a,b,c)) return;
+    if (!boxes(a,b,c,box)) return;
     V sum;
     int count = 0;
     edges(a,b,sum,count);
     edges(b,a,sum,count);
     c.point = count ? sum*(1.0/count) : (a.p+b.p)*.5;
   } else {
-    if (!convex_sat(a, b, c)) return;
+    if (!convex_sat(a, b, c, apart)) return;
   }
   meetings.meet(a,b,resolve(a,b,c.n,c.point,c.depth));
 }

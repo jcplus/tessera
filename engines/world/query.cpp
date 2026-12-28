@@ -38,9 +38,9 @@ void Query::bring(const Context& ctx, uint64_t version) {
     ground_.build();
   }
   water_ = water_surface(ctx);
-  walls_ = buildings(ctx);
+  walls_ = footprints(ctx);
   things_.clear();
-  for (const Obstacle& o : walls_) things_.push_back({o.solid, kBuilding, o.id});
+  for (const Obstacle& o : buildings(ctx)) things_.push_back({o.solid, kBuilding, o.id});
   for (const Obstacle& o : boulders(ctx)) things_.push_back({o.solid, kStone, o.id});
   if (const Json* all = record(ctx, "physics.bodies"))
     for (const Json& b : all->items()) things_.push_back({solid_of(b), kBody, b.integer("id", 0)});

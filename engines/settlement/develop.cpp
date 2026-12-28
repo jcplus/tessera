@@ -3,7 +3,7 @@
 #include <cmath>
 #include <map>
 
-#include "settlement.hpp"
+#include "rooms.hpp"
 
 namespace tessera::settlement {
 
@@ -501,6 +501,11 @@ Json Settlement::develop(Context& ctx, const Json& a, std::vector<Site>& sites, 
   const size_t first_path = roads.size();
   roads.insert(roads.end(), paths.begin(), paths.end());
   int cut = clear_plants(ctx, added, roads, first_road);
+  if (a.flag("rooms", false)) {
+    int all = int(std::count_if(sites.begin(), sites.end(), [](const Site& s) { return s.rooms; }));
+    for (Site& s : added)
+      if (all < kMostRooms && has_rooms(s)) s.rooms = true, ++all;
+  }
   sites.insert(sites.end(), added.begin(), added.end());
   if (level) level_roads(ctx, roads, first_path, sites);
   for (size_t i = first_road; i < roads.size(); ++i) roads[i].age = age;
@@ -525,6 +530,7 @@ Json Settlement::develop(Context& ctx, const Json& a, std::vector<Site>& sites, 
   share["count"] = lots.size();
   share["built"] = std::count_if(lots.begin(), lots.end(), [](const Lot& l) { return l.use != "open"; });
   share["land"] = plan.land, share["coverage"] = plan.land > 0 ? std::round(plan.taken / plan.land * 1000) / 1000 : 0;
+  if (a.flag("rooms", false)) out["with_rooms"] = std::count_if(added.begin(), added.end(), [](const Site& s) { return s.rooms; });
   out["tallest"] = tallest, out["unconnected"] = unconnected, out["plants_cleared"] = cut;
   for (auto& [k, v] : rejects) out["rejected"][k] = v;
   return out;

@@ -199,6 +199,13 @@ Figure figure_of(const Design& d) {
   const double child_face = 1 - ramp(age, 2, 15);
   f.young = mix(mix(-.18, .30, sex), 1, child_face);
   f.eyes = 1 + .26 * child_face + .05 * (sex - .5) * (1 - child_face);
+	if (d.get("base_face") >= .5) {
+		f.young = 0;
+		f.eyes  = 1;
+	}
+  f.young = std::clamp(f.young + d.get("childlike"), -1., 1.2);
+  f.eyes *= d.get("eye_size");
+  f.nose = d.get("nose_size"), f.mouth = d.get("mouth_size"), f.jaw = d.get("jaw"), f.chin = d.get("chin"), f.cheek = .006 * d.get("cheeks");
   f.hands = V3{1, 1, 1} * hand;
   f.bow = d.get("kyphosis") * 1.15 + ramp(age, 40, 90) * .12;
   for (size_t i = 0; i < f.face.size(); ++i) f.face[i] = d.get("face" + std::to_string(i + 1));

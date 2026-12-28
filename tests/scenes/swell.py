@@ -5,10 +5,9 @@ from statistics import mean, median
 from stage import KEEL, SHIP, Measure, drawn_water, lean, open_sea, record, turned
 
 
-def fronts():
-    """Steep waves along their way: slope of the face and of the back in degrees, the share whose lip
-    hangs over, and the farthest that one does, in metres."""
-    n, faces, backs, laps = 97, [], [], []
+def front_profiles():
+    """Crests along the wave direction, with crest-to-foot height and slopes before filtering."""
+    n = 97
     with open_sea(n, 6) as w:
         w.call("weather.set", wind_speed=0)
         w.call("hydro.swell", height=3, period=6, direction=math.pi / 2)
@@ -21,15 +20,23 @@ def fronts():
                 if y < max(p[1] for p in line[i - 8:i + 9]):
                     continue
                 foot = min(range(i, min(len(line), i + 12)), key=lambda j: line[j][1])
-                if y - line[foot][1] < 1:
+                height = y - line[foot][1]
+                if height <= 0:
                     continue
                 steep = max(math.atan2(line[j][1] - line[j + 1][1], line[j + 1][0] - line[j][0]) for j in range(i, foot))
-                if steep < math.radians(35):
-                    continue
-                faces.append(math.degrees(steep))
-                back = line[max(0, i - 8)]
-                backs.append(math.degrees(math.atan2(y - back[1], line[i][0] - back[0])))
-                laps.append(max(line[j][0] - line[j + 1][0] for j in range(i - 1, foot)))
+                back = line[i - 8]
+                back_angle = math.degrees(math.atan2(y - back[1], line[i][0] - back[0]))
+                lap = max(line[j][0] - line[j + 1][0] for j in range(i - 1, foot))
+                yield height, math.degrees(steep), back_angle, lap
+
+
+def steep_fronts(profiles):
+    return [(face, back, lap) for height, face, back, lap in profiles if height >= 1 and face >= 35]
+
+
+def fronts():
+    """Steep waves along their way: front, front/back ratio, overhang share and distance."""
+    faces, backs, laps = zip(*steep_fronts(front_profiles()))
     return median(faces), median(faces) / max(1e-6, median(backs)), mean(v > 0 for v in laps), max(laps)
 
 

@@ -122,6 +122,15 @@ static void hang(Body& b, const Json& a) {
   l.bright = within(a,"bright",l.bright,0,1000);
   l.cast   = within(a,"cast",l.cast,0,1000);
   l.reach  = within(a,"reach",l.reach,0,200);
+  l.fault  = within(a,"fault",l.fault,0,1);
+  numbers("beam",l.beam,2,89);
+  if (a.has("way")) {
+    l.way = vectorArg(a.get("way"));
+    if (!(length(l.way) > 1e-6)) throw Error("way must have a length");
+    l.way = l.way*(1/length(l.way));
+  }
+  if (l.beam[1] > 0 && !(l.beam[0] > 0 && l.beam[0] <= l.beam[1])) throw Error("beam is [middle, whole], the middle not the wider");
+  if (l.beam[1] > 0 && !(length(l.way) > 0)) l.way = {0,0,1};
   if (a.has("lit")) {
     const std::string lit = a.text("lit","");
     auto when = std::find(std::begin(whens),std::end(whens),lit);
@@ -184,7 +193,8 @@ static Body makeBody(const Json& a, int id) {
     pts.reserve(pts_j.size());
     for (const Json& p : pts_j.items()) pts.push_back(vectorArg(p));
     V center;
-    b.volume = build_hull(pts, b.hull, b.faces, center, b.half);
+    const Hull& k = hull_of(pts);
+    b.volume = k.volume, b.hull = k.verts, b.faces = k.faces, b.half = k.half, center = k.center;
     if (!(b.volume > 1e-6) || std::max({b.half.x,b.half.y,b.half.z}) > 500) throw Error("degenerate or oversized convex hull");
     b.inverseMass = 1/(b.volume*b.mat.density);
     auto [x,y,z]  = b.half;
@@ -209,6 +219,8 @@ static Body makeBody(const Json& a, int id) {
     b.footing = a.flag("footing",false);
     if (const Json& w = a.get("walk"); w.is_array() && w.size() == 3) b.walk[0] = w[0].number(), b.walk[1] = w[1].number(), b.grip = w[2].number();
   }
+  b.firm = a.num("firm",0);
+  if (!(b.firm >= 0 && b.firm <= 1e9)) throw Error("firm must be 0..1e9 Pa");
   b.keel = a.num("keel",0), b.streamline = a.num("streamline",0);
   if (!(b.keel >= 0 && b.keel <= 1e5)) throw Error("keel must be 0..100000 square metres");
   b.ballast = a.num("ballast",0);
@@ -242,6 +254,7 @@ static Json encode(const Body& b) {
     j["points"] = std::move(pts);
   } else j["size"] = xyz(b.half*2);
   if (b.afloat > 0) j["afloat"] = b.afloat;
+  if (b.firm > 0) j["firm"] = b.firm;
   if (b.keel > 0) j["keel"] = b.keel;
   if (b.ballast > 0) j["ballast"] = b.ballast;
   if (b.shipped > 0) j["shipped"] = b.shipped, j["aboard"] = b.aboard, j["pool"] = xyz(b.pool);
@@ -270,6 +283,8 @@ static Json encode(const Body& b) {
       Json o     = Json::object();
       o["name"]  = l.name, o["at"] = xyz(l.at), o["color"] = Json::list<double>({l.color[0],l.color[1],l.color[2]}), o["bright"] = l.bright;
       o["size"]  = Json::list<double>({l.size[0],l.size[1]}), o["cast"] = l.cast, o["reach"] = l.reach, o["lit"] = whens[l.when];
+      if (l.beam[1] > 0) o["way"] = xyz(l.way), o["beam"] = Json::list<double>({l.beam[0],l.beam[1]});
+      if (l.fault > 0) o["fault"] = l.fault;
       all.push(std::move(o));
     }
   }
@@ -283,18 +298,28 @@ static Json encode(const Body& b) {
   return j;
 }
 
-Bodies read(const Context& ctx) {
+static Bodies selected(const Context& ctx, const std::set<int>* ids, std::vector<size_t>* rows) {
   Bodies bodies;
   auto it = ctx.records.find(key);
   if (it == ctx.records.end()) return bodies;
-  for (const Json& j : it->second.items()) {
-    Body b  = makeBody(j,j.integer("id",0));
+	for (size_t i = 0; i < it->second.size(); ++i) {
+		const Json& j = it->second[i];
+		const int id  = j.integer("id", 0);
+		if (ids && !ids->contains(id))
+			continue;
+		if (rows)
+			rows->push_back(i);
+		Body b = makeBody(j, id);
     b.sail.boom = j.get("sail").num("boom",0);
     b.quiet = j.num("quiet",0), b.afloat = clamp(j.num("afloat",0),0,1);
     if (const Json& at = j.get("pool"); at.size() == 3) b.shipped = j.num("shipped",0), b.aboard = j.num("aboard",0), b.pool = {at[0].number(),at[1].number(),at[2].number()};
     bodies.push_back(b);
   }
   return bodies;
+}
+
+Bodies read(const Context& ctx) {
+	return selected(ctx, nullptr, nullptr);
 }
 
 // Where bodies are, for a host that moves its own models with them.
@@ -320,9 +345,12 @@ static void write(Context& ctx, const Bodies& bodies) {
 class Physics : public Engine {
 #ifdef TESSERA_WITH_JOLT
   std::shared_ptr<Dynamics> world;
+#else
+  std::vector<BoxAxes> box_axes;
 #endif
   Meetings meetings;
   std::vector<Rope> ropes;
+  std::map<int, DrawnRope> drawn;
   int next_rope = 1;
   // Their points for a host, and what they are for engines.
   void lay_ropes(Context& ctx) const {
@@ -331,6 +359,12 @@ class Physics : public Engine {
     t.comps = 5, t.data.clear();
     for (const Rope& r : ropes)
       for (const V& p : r.p) t.data.insert(t.data.end(),{float(r.id),float(p.x),float(p.y),float(p.z),float(r.radius)});
+  }
+  // A frail one that the wind took is told of.
+  void told(Context& ctx) const {
+    const Json& all = std::as_const(ctx).record("physics.ropes");
+    for (size_t i = 0; i < ropes.size() && i < all.size(); ++i)
+      if (ropes[i].gale > 0 && ropes[i].told().integer("b", 0) != all[i].integer("b", 0)) return tell_ropes(ctx);
   }
   void tell_ropes(Context& ctx) const {
     Json list = Json::array();
@@ -389,17 +423,17 @@ class Physics : public Engine {
     d["name"]     = name();
     d["version"]  = kVersion;
     d["summary"]  = "Rigid bodies with friction, terrain and building contacts, buoyancy, currents and wind. Sails and rudders drive and steer them, and forces may last. Hulls ride the waves and press the water aside, what falls in makes waves, and every contact is told when it begins. People and animals stop bodies and are not moved by them.";
-    d["reads"]    = Json::list<std::string>({"planet.state","terrain.height","hydro.depth","hydro.surface","hydro.current","weather.wind","weather.state","settlement.sites","stone.instances","stone.face","people.agents","fauna.animals","flight.aircraft","hydro.washes",key,joints,hulls});
+    d["reads"]    = Json::list<std::string>({"planet.state","terrain.height","terrain.firm","hydro.depth","hydro.surface","hydro.current","weather.wind","weather.state","settlement.sites","settlement.rooms","stone.instances","stone.face","people.agents","fauna.animals","fauna.moves","grime.mire","flight.aircraft","hydro.washes",key,joints,hulls});
     declare(d, R"J({
       "physics.bodies":{"kind":"list","for":"engines","holds":{"id":"number","shape":"box | sphere | capsule | convex","material":"id","ccd":"true | false",
-        "pinned?":"true for one that nothing moves","mass":"kg","size?":"box: [x,y,z] m","radius?":"sphere and capsule, m","height?":"capsule: between the middles of its ends, m",
-        "points?":"convex: [[x,y,z],...] about the centre of mass","afloat?":"0..1, how far it has settled on the water","keel?":"as given","ballast?":"as given",
+        "pinned?":"true for one that nothing moves","upright?":"true for one that keeps its feet down","footing?":"upright: whether it stands on something","walk?":"upright: how it is told to walk, [m/s along x, along z, m/s2]","mass":"kg","size?":"box: [x,y,z] m","radius?":"sphere and capsule, m","height?":"capsule: between the middles of its ends, m",
+        "points?":"convex: [[x,y,z],...] about the centre of mass","afloat?":"0..1, how far it has settled on the water","firm?":"as given","keel?":"as given","ballast?":"as given",
         "shipped?":"m3 of water on its deck","aboard?":"m3 of it that the sea around has left behind: it weighs on the hull until it has run off over the sides","pool?":"middle of it, [x,y,z] m from the body",
         "streamline?":"as given","sail?":{"area":"m2","at":"[x,y,z] m","trim?":"as given","boom":"radians from fore and aft at which it now stands, its end out to port above 0"},"rudder?":{"area":"m2","at":"[x,y,z] m","angle":"radians"},
         "forces?":[{"name":"text","force":"[x,y,z] N","at":"[x,y,z] m","turns":"true | false"}],
-        "lamps?":[{"name":"text","at":"[x,y,z] m in the axes of the body","color":"linear [r,g,b] 0..1","bright":"times that colour","size":"[wide,high] m","cast":"as given","reach":"m","lit":"always | dusk | never"}],"position":"centre of mass, [x,y,z] m","velocity":"[x,y,z] m/s","spin":"[x,y,z] rad/s","rotation":"quaternion [x,y,z,w]",
+        "lamps?":[{"name":"text","at":"[x,y,z] m in the axes of the body","color":"linear [r,g,b] 0..1","bright":"times that colour","size":"[wide,high] m","cast":"as given","reach":"m","lit":"always | dusk | never","way?":"unit vector, for a beam","beam?":"[middle, whole] half angles, degrees","fault?":"0..1"}],"position":"centre of mass, [x,y,z] m","velocity":"[x,y,z] m/s","spin":"[x,y,z] rad/s","rotation":"quaternion [x,y,z,w]",
         "quiet":"s it has hardly moved","sleeping":"true | false"},"when":"every operation, and each tick while one is awake"},
-      "physics.poses":{"kind":"table","for":"host","holds":["id in physics.bodies","x, m","y, m","z, m","turn x","turn y","turn z","turn w","velocity x, m/s","y","z","spin x, rad/s","y","z","0..1, how much of it floats"],
+      "physics.poses":{"kind":"table","for":"engines","holds":["id in physics.bodies","x, m","y, m","z, m","turn x","turn y","turn z","turn w","velocity x, m/s","y","z","spin x, rad/s","y","z","0..1, how much of it floats"],
         "when":"each tick, add, remove and impulse"},
       "physics.hull":{"kind":"channel","for":"engines","holds":["how deep hulls press the surface down, m","height of the water they float on, m"],
         "when":"each tick; only while a body floats that covers more than 4 m2; presses with its whole weight from 8 m2"},
@@ -412,7 +446,7 @@ class Physics : public Engine {
       "physics.constraints":{"kind":"list","for":"internal","holds":{"id":"number","type":"fixed | point | hinge | distance | rope","a":"body id",
         "b":"body id, 0 for the world","length?":"distance and rope: m","pa":"anchor in the axes of a","pb":"in those of b","xa?":"hinge and fixed: axis in a","xb?":"in b","ya?":"across it in a","yb?":"in b"},"when":"physics.constrain"},
       "physics.ropes":{"kind":"list","for":"host","holds":{"id":"number","a":"body it is tied to at one end, 0 for the world, -1 for none","b":"the same at the other end","length":"m","radius":"m","weight":"kg/m",
-        "color":"sRGB number","points":"rows it has in physics.strands","joint?":"id in physics.constraints that keeps its ends within its length"},"when":"physics.rope, and when a body it is tied to is removed; absent when there are none"},
+        "color":"sRGB number","points":"rows it has in physics.strands","laid":"strands it is twisted of, 0 for a plain cord","taper":"0..1","frill":"width of a ruffled band in radii, 0 for a cord","gale?":"m/s at which it lets go","joint?":"id in physics.constraints that keeps its ends within its length"},"when":"physics.rope, and when a body it is tied to is removed; absent when there are none"},
       "physics.strands":{"kind":"table","for":"host","holds":["id in physics.ropes","x, m","y, m","z, m","radius, m"],"when":"each tick, the points of each rope from end to end; empty when there are none"}})J");
 #ifdef TESSERA_MESH_COLLISION
     d["reads"].push("settlement.colliders");
@@ -437,7 +471,7 @@ class Physics : public Engine {
       "radius":"sphere or capsule radius 0.025..500, default 0.5 (sphere) / 0.35 (capsule)","height":"capsule cylinder height 0.01..1000, default 1.0",
       "points":"convex local vertices [[x,y,z],...], 4..256 non-coplanar points","material":"wood (default), stone, metal, rubber or ice",
       "ccd":"Jolt linear cast + adaptive rotational substeps, default true; builtin always takes what is fast in small steps of its own","velocity":"[x,y,z] m/s","spin":"[x,y,z] rad/s","rotation":"unit quaternion [x,y,z,w]",
-      "keel":"square metres of fin under a hull that keep it from slipping sideways, default 0","streamline":"share of the end-on drag that a fine bow and stern take away, 0..1, default 0","ballast":"metres the weight hangs below the middle while afloat, which rights a hull that leans, default 0",
+      "firm":"Pa: how firm it is. A soft one is drawn as its own weight shapes it, spread flat on what bears it, the more the bigger, heavier and softer it is; it still meets others in its first shape. Default 0, it keeps its shape","keel":"square metres of fin under a hull that keep it from slipping sideways, default 0","streamline":"share of the end-on drag that a fine bow and stern take away, 0..1, default 0","ballast":"metres the weight hangs below the middle while afloat, which rights a hull that leans, default 0",
       "sail":"as for the operation sail, without id","rudder":"as for the operation rudder, without id","forces":"list of what the operation force takes, without id","lamps":"list of what the operation lamp takes, without id"})J"));
     o["remove"]   = op_spec("Remove bodies.",Json::parse(R"({"id":"body id","ids":"or [id,...] to remove many in one go"})"));
     o["impulse"]  = op_spec("Apply an impulse and wake a body.",Json::parse(R"({"id":"body id","impulse":"[x,y,z] N s","point":"world [x,y,z], default centre"})"));
@@ -446,6 +480,7 @@ class Physics : public Engine {
     o["lamp"]     = op_spec("Hang a lamp on a body, or change it. It goes where the body goes, lights what is about it and is told among the lamps of present with the number of the body.",Json::parse(R"({"id":"body id","at":"[x,y,z] m in the axes of the body from its centre, default half a metre over its top",
       "color":"linear [r,g,b], 0..1 each, default [1,0.64,0.3]","bright":"how many times that colour the eye sees, 0..1000, default 6; as shown, not a photometric value","size":"[wide,high] m, 0..20, default [0.3,0.3]; 0 for a light that is not seen itself",
       "cast":"light it throws on what faces it one metre off, in the brightness of the lamp, 0..1000, default 3","reach":"metres at which its light has died away, 0..200, default 24","lit":"always (default), dusk: while the sun of weather is low, or never",
+      "way":"[x,y,z] the way a beam points, in the axes of the body, default ahead [0,0,1]","beam":"[middle, whole]: half the angle at which its bright middle has halved, and half the angle of the weak light about it, degrees to 89, as of a torch; default [0,0], it shines all round","fault":"0..1: how bad its contact is. Now and then it stutters for a second or two and goes dark for a moment; default 0",
       "name":"to tell it from others on the same body, up to 16, default empty","remove":"true takes it off"})"));
     o["sail"]     = op_spec("Give a body a sail, or trim it. It draws from the wind of weather, pushes and heels the body, and cannot drive it into the wind.",Json::parse(R"({"id":"body id","area":"m2, 0 takes it down","at":"where the wind acts on it, [x,y,z] m in the axes of the body from its centre, default over the middle",
       "trim":"radians from fore and aft to the boom, 0..pi/2, or \"auto\" for the best at each moment (default); the bow is the end of the longer level side in + direction"})"));
@@ -461,9 +496,11 @@ class Physics : public Engine {
       "anchor_b":"distance and rope: world [x,y,z], defaults to centre of b; required for world",
       "length":"distance and rope: positive metres, default initial distance"})"));
     o["unconstrain"] = op_spec("Remove a constraint and wake its bodies.",Json::parse(R"({"id":"constraint id"})"));
-    o["rope"]        = op_spec("Hang a rope, a cable or a trailing thread, or take one down. It swings by its weight, streams in the wind and lies on the ground, bodies and buildings. Tied at both ends it keeps them within its length, measured straight; bodies do not feel its weight.",Json::parse(R"({
+    o["rope"]        = op_spec("Hang a rope, a cable or a trailing thread, or take one down. It swings by its weight, streams in the wind and in the wake of what goes by, and lies on the ground, bodies and buildings. Tied at both ends it keeps them within its length, measured straight; bodies do not feel its weight.",Json::parse(R"({
       "a":"body one end is tied to; none for a place in the world","anchor":"world [x,y,z] of that end, default the centre of a","b":"body the other end is tied to","anchor_b":"world [x,y,z] of that end, default the centre of b; without b and anchor_b it hangs free",
-      "length":"metres 0.05..1000, default from end to end; required for a free end","radius":"metres 0.001..1, default 0.02","weight":"kg per metre, default as hemp of that radius","color":"sRGB number","segments":"1..128, default by length, 4..24; 4096 points in all",
+      "length":"metres 0.05..1000, default from end to end; required for a free end","radius":"metres 0.001..1, default 0.02","weight":"kg per metre, default as hemp of that radius","color":"sRGB number","segments":"1..128, default by length, 4..24; 8192 points in all",
+      "laid":"strands it is twisted of, 2..7, seen from near by; default 0, a plain cord","taper":"0..1, how much thinner it ends than it begins","frill":"width of a ruffled band in place of a cord, in radii, up to 40","lift":"0..1, share of its weight that the medium bears, 1 floats",
+      "stiff":"0..1, how firmly it springs back to its own bow","curl":"turns to a metre of that bow, 0 straight","swirl":"m/s of the eddies that stir it","gale":"m/s of air across it at which it lets go of what it is tied to, one end after the other; default 0, never",
       "way":"the way a free one is laid out at first, default down","remove":"id of one to take down instead"})"));
     o["reset"]       = op_spec("Clear bodies, constraints and ropes; numbers start over.",Json::object());
     return d;
@@ -483,7 +520,22 @@ class Physics : public Engine {
       press(ctx,{},{});
       return out;
     }
-    Bodies bodies = read(ctx);
+		// Walking and persistent forces change commands, not poses. Decode
+		// just the controlled bodies unless the solver needs the full set.
+		bool partial = op == "walk";
+#ifndef TESSERA_WITH_JOLT
+		partial |= op == "force";
+#endif
+		std::set<int> ids;
+		std::vector<size_t> rows;
+		if (partial) {
+			if (op == "walk") {
+				for (const Json& id : a.get("bodies").items())
+					ids.insert(int(id.number()));
+			} else
+				ids.insert(a.integer("id", -1));
+		}
+		Bodies bodies = partial ? selected(ctx, &ids, &rows) : read(ctx);
     if (op == "constrain" || op == "unconstrain") {
       if (op == "constrain") out = constrain(ctx,bodies,a);
       else {
@@ -664,7 +716,12 @@ class Physics : public Engine {
       }
       out["affected"] = count;
     } else throw Error("unknown physics op: "+op);
-    write(ctx,bodies);
+		if (partial) {
+			for (size_t i = 0; i < rows.size(); ++i)
+				ctx.records[key][rows[i]] = encode(bodies[i]);
+			ctx.touch(key);
+		} else
+			write(ctx,bodies);
 #ifdef TESSERA_WITH_JOLT
     if (op == "add" || op == "remove") world.reset();
 #endif
@@ -678,9 +735,15 @@ class Physics : public Engine {
       meetings.clear(), tell(ctx,{});
       press(ctx,{},bodies);
       const bool swung = !ropes.empty() && swing(ctx,water_surface(ctx),air_of(ctx),bodies,bodies,ropes,dt);
-      if (swung) lay_ropes(ctx);
+      if (swung) lay_ropes(ctx), told(ctx);
       return swung;
     }
+    // Those that live in a body move it.
+    if (const auto it = ctx.records.find("fauna.moves"); it != ctx.records.end())
+      for (const Json& m : it->second.items())
+        for (Body& b : bodies)
+          if (b.id == int(m[0].number()) && !b.pinned)
+            b.going = true, b.quiet = 0, b.go = {m[1].number(),m[2].number(),m[3].number()}, b.turn = {m[4].number(),m[5].number(),m[6].number()};
     // Bodies move a few metres in a tick at most; the water stands still meanwhile.
     const WaterSurface top = water_about(ctx,bodies);
     const Channel* hull = ctx.find(hulls);
@@ -704,6 +767,16 @@ class Physics : public Engine {
           b.sway = {clamp((lay(k,0,1,at.gz)-at.gz)/dt,-1,1),0,clamp((at.gx-lay(k,1,0,at.gx))/dt,-1,1)};
         }
       }
+    // Slime holds the feet of those who walk through it.
+    std::vector<std::pair<Body*,V>> held;
+    if (const auto it = ctx.tables.find("grime.mire"); it != ctx.tables.end() && it->second.comps == 3)
+      for (size_t i = 0; i+2 < it->second.data.size(); i += 3)
+        for (Body& b : bodies) {
+          const double most = it->second.data[i+2], asks = std::hypot(b.walk[0],b.walk[1]);
+          if (b.id != int(it->second.data[i]) || !b.upright || asks <= most) continue;
+          held.push_back({&b,{b.walk[0],0,b.walk[1]}});
+          b.walk[0] *= most/asks, b.walk[1] *= most/asks;
+        }
     ship(ctx,bodies,dt);
     Splashes splashes;
     const Bodies before = ropes.empty() ? Bodies{} : bodies;
@@ -711,21 +784,24 @@ class Physics : public Engine {
 #ifdef TESSERA_WITH_JOLT
     bool active  = advance(world,ctx,top,bodies,dt,meetings,splashes);
 #else
-    bool active  = simulate(ctx,top,bodies,dt,meetings,splashes);
+    bool active  = simulate(ctx,top,bodies,dt,meetings,splashes,box_axes);
 #endif
+    for (const auto& [b,w] : held) b->walk[0] = w.x, b->walk[1] = w.z;
     const bool settling = settle(ctx,top,bodies,dt);
     if (active || !resting || settling) write(ctx,bodies);
     press(ctx,top,bodies);
     tell(ctx,splashes);
     const bool swung = !ropes.empty() && swing(ctx,water_surface(ctx),air_of(ctx),before,bodies,ropes,dt);
-    if (swung) lay_ropes(ctx);
+    if (swung) lay_ropes(ctx), told(ctx);
     return active || settling || swung;
   }
   void present(Context& ctx, Scene& scene) override {
     const Bodies bodies = read(ctx);
-    presentBodies(bodies,scene);
-    presentRopes(ropes,scene);
-    presentLamps(bodies,darkness(ctx),scene);
+		if (scene.wants("physics"))
+			presentBodies(ctx,bodies,scene);
+		if (scene.wants("physics.ropes") || scene.wants("physics.feelers"))
+			presentRopes(ropes,drawn,scene);
+    presentLamps(bodies,darkness(ctx),ctx.clock.t/std::max(1e-6,ctx.clock.scale),scene);
   }
 };
 

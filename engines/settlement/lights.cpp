@@ -4,7 +4,7 @@
 #include <map>
 #include <tuple>
 
-#include "settlement.hpp"
+#include "rooms.hpp"
 
 namespace tessera::settlement {
 
@@ -42,6 +42,10 @@ Mesh post() {
 }
 
 }  // namespace
+
+bool seen_inside(const Site& b, const Scene& scene) {
+  return b.rooms && has_rooms(b) && (!scene.has_eye || std::hypot(b.x - scene.eye[0], b.z - scene.eye[2]) < kInside + std::max(b.w, b.d) / 2);
+}
 
 void present_lights(const Context& ctx, const std::vector<Road>& roads, const std::vector<Site>& sites, Scene& scene) {
   // Street lamps stand there by day as well.
@@ -107,8 +111,55 @@ void present_lights(const Context& ctx, const std::vector<Road>& roads, const st
     const int at = int(std::lround(b.x * 8)) * 4099 + int(std::lround(b.z * 8));
     const double c = std::cos(b.yaw), s = std::sin(b.yaw), y0 = ctx.height(b.x, b.z);
     const double usual = draw(at, 1, 2);  // some have more light than others
+    // Behind the windows of a building with rooms stand its rooms: a lamp in
+    // each, whose light stays between its walls; from afar the panes glow.
+    std::vector<char> on;
+    const Interior* in = b.rooms && has_rooms(b) ? &interior_of(b) : nullptr;
+    const bool open = in && seen_inside(b, scene);
+    const auto warmth = [&](double cool, double level, Lamp& l) {
+      const double warm[3] = {1, .55, .22}, white[3] = {.82, .9, 1};
+      for (int k = 0; k < 3; ++k) l.color[k] = float(level * (warm[k] + (white[k] - warm[k]) * cool));
+    };
+    const auto coolness = [&](int room) { return home ? std::pow(draw(at, room, 5), 5) : .45 + .4 * draw(at, room / 6, 5); };
+    if (in) {
+      on.resize(in->rooms.size());
+      for (size_t i = 0; i < in->rooms.size(); ++i) {
+        const std::string& use = in->rooms[i].use;
+        const int n = int(i) + 10;
+        const double share = use == "shop" || use == "taproom" ? hour > 7 && hour < 21.5 ? .95 : .12 : use == "lobby" || use == "hallway" || use == "reception" ? .9 : awake(hour, home) * (.65 + .7 * usual);
+        on[i] = draw(at, n, 3) < share && dark >= .15 + .7 * draw(at, n, 4);
+      }
+      for (const Piece& p : in->pieces) {
+        if (!open || p.what != "lamp" || !on[size_t(p.room)]) continue;
+        const Room& r = in->rooms[size_t(p.room)];
+        Lamp l;
+        l.at[0] = float(b.x + c * p.x + s * p.z), l.at[1] = float(y0 + p.y + .03), l.at[2] = float(b.z - s * p.x + c * p.z);
+        warmth(coolness(p.room + 10), 2.2, l);
+        l.half_w = l.half_h = .06f;
+        const double x = (r.r.x0 + r.r.x1) / 2, z = (r.r.z0 + r.r.z1) / 2, hx = (r.r.x1 - r.r.x0) / 2, hz = (r.r.z1 - r.r.z0) / 2;
+        l.cast = float(.55 + .055 * hx * hz), l.reach = float(std::hypot(hx, hz, r.high) * 1.5);
+        const double within[8] = {b.x + c * x + s * z, y0 + r.y + r.high / 2, b.z - s * x + c * z, hx + .02, r.high / 2 + (r.raftered ? 6 : .02), hz + .02, c, s};
+        std::copy(within, within + 8, l.within);
+        scene.shine(l);
+      }
+    }
     for (size_t i = 0; i < it->second.size(); ++i) {
       const Pane& p = it->second[i];
+      if (in) {
+        int room = -1;
+        const double x = p.at[0] - p.face[0] * .6, z = p.at[2] - p.face[2] * .6;
+        for (size_t k = 0; k < in->rooms.size() && room < 0; ++k)
+          if (in->rooms[k].floor == p.floor && in->rooms[k].r.holds(x, z)) room = int(k);
+        if (room < 0 || !on[size_t(room)]) continue;
+        Lamp l;
+        l.at[0] = float(b.x + c * p.at[0] + s * p.at[2]), l.at[1] = float(y0 + p.at[1]), l.at[2] = float(b.z - s * p.at[0] + c * p.at[2]);
+        l.face[0] = float(c * p.face[0] + s * p.face[2]), l.face[2] = float(-s * p.face[0] + c * p.face[2]);
+        warmth(coolness(room + 10), .7, l);
+        l.half_w = open ? 0.f : float(p.half_w), l.half_h = open ? 0.f : float(p.half_h);
+        if (p.floor == 0) l.cast = float(1.1 * p.half_w * p.half_h * 4), l.reach = 9;
+        if (!open || p.floor == 0) scene.shine(l);
+        continue;
+      }
       const int n = int(i) + 10;
       const double share = p.shop ? (home ? hour > 7 && hour < 21.5 ? .95 : .12 : .75) : awake(hour, home) * (.65 + .7 * usual);
       if (draw(at, n, 3) >= share || dark < .15 + .7 * draw(at, n, 4)) continue;

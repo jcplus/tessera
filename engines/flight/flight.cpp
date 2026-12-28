@@ -62,7 +62,7 @@ class Flight : public Engine {
     d["name"] = "flight";
     d["version"] = kVersion;
     d["summary"] = "Aircraft: take-off from a run, climb by the thrust to spare, turns by banking, a course held in wind and gusts, a pilot that follows points and keeps clear of the land.";
-    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "hydro.depth", "settlement.sites", "weather.state", "weather.wind", "planet.state"});
+    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "hydro.depth", "settlement.sites","settlement.rooms", "weather.state", "weather.wind", "planet.state"});
     declare(d, R"J({
       "flight.aircraft":{"kind":"list","for":"engines","holds":{"id":"from flight.add","craft":"archetype","state":"rolling (on the runway) | leaving (climbing out, straight on) | flying | down (it hit something)",
         "position":"[x,y,z] m","velocity":"over the ground, [x,y,z] m/s","yaw":"of the nose, radians","pitch":"nose up, radians","roll":"right side down, radians","airspeed":"m/s","load":"lift over weight",

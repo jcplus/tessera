@@ -13,6 +13,7 @@
 #include "people_schedules.inc"
 #include "tessera/body/body.hpp"
 #include "tessera/body/garment.hpp"
+#include "tessera/body/hair.hpp"
 #include "tessera/body/joints.hpp"
 #include "tessera/body/motion.hpp"
 #include "tessera/kernel.hpp"
@@ -20,7 +21,7 @@
 namespace tessera {
 namespace {
 
-constexpr size_t kMax = 2000, kLoose = 16;  // people; those with loose clothes on
+constexpr size_t kMax = 2000, kLoose = 16, kGroomed = 8;  // people; those with loose clothes on; those with hair that swings
 const char* kHomes[] = {"house", "farmhouse", "terrace", "shop", "inn", "apartment"};
 constexpr int kLooks = 16;
 
@@ -30,7 +31,7 @@ bool in(const char* const* list, size_t n, const std::string& s) {
   return false;
 }
 
-enum class Posture { kStand, kWalk, kWork, kGreet, kShelter, kLie };
+enum class Posture { kStand, kWalk, kWork, kGreet, kShelter, kLie, kSit };
 
 // Behaviour output: target, desired speed and posture (mapped to clips in present()).
 struct Intent {
@@ -55,6 +56,18 @@ struct WeatherCond {
   std::string season = "summer";
 };
 
+// A building with rooms: where one can be in it, and the way there from its
+// door, in metres on the map.
+struct House {
+  struct Spot {
+    Posture posture = Posture::kStand;
+    V3 at;
+    double yaw = 0;
+    std::vector<V3> path;
+  };
+  std::vector<Spot> spots;
+};
+
 struct Person {
   int home = -1;       // index into settlement.sites, -1 for a visitor
   int household = -1;  // household id (matches home site index)
@@ -75,19 +88,29 @@ struct Person {
   size_t next = 0;
   bool use_flow = false;
   double wait = 0;
+  int inside = -1;        // the building it is in, when that has rooms: index into settlement.sites
+  int spot = -1;          // which of its places it has or goes to
+  bool at_work = false, leaving = false, arrived = false;
+  std::vector<V3> route;  // through the rooms, and how far it has come
+  size_t leg = 0;
   double down = 0;        // seconds to lie yet
   double retry = -1e9;    // when to look again for a way that was not there
   std::string held;       // clip it stays in, where it is; empty: goes about its day
+  double began = -1;      // when it began that, if it goes through it once and stays at its end; below 0 round and round
   Json pose;              // what its pose was asked for, when it is held in one
   Clip posed;
   std::map<int, std::shared_ptr<const Skin>> posed_skin;  // for each level of detail
   double step = 0;        // how far it is through its stride, 0..1
   double pace = 0;        // strides a second
+  bool strode = false;    // has set a foot down since it last stood
   std::string gait = "idle";
   std::vector<body::Garment> worn;  // loose clothes
   std::shared_ptr<body::Outfit> outfit;
   std::map<std::string, double> face;  // movements of the face and how far, 0..1
   body::Stance stood;     // where the outfit saw it last
+  std::shared_ptr<const body::HairCut> cut;  // hair that swings; none: the locks of its look
+  std::shared_ptr<body::Hair> hair;
+  body::Stance combed;    // where the hair saw it last
 };
 
 // A pool of looks: 0..8 adults, 9..12 elders, 13..15 children.
@@ -127,6 +150,7 @@ const char* clip_of(const Intent& in, double t) {
   switch (in.posture) {
     case Posture::kWork: return "work";
     case Posture::kLie: return "lie";
+    case Posture::kSit: return "sit";
     case Posture::kGreet: return std::fmod(t, 23) < 2.4 ? "wave" : "idle";
     default: return "idle";
   }
@@ -143,9 +167,12 @@ class People : public Engine {
     d["name"] = "people";
     d["version"] = kVersion;
     d["summary"] = "Households living in the settlement: age-based schedules, occupations from settlement buildings, weather-adapted outdoor activity and shared local avoidance.";
-    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "hydro.depth", "sand.depth", "settlement.sites", "settlement.edge", "settlement.bridges", "stone.instances", "stone.face", "weather.state", "fire.fires", "physics.bodies", "physics.contacts", "fauna.animals", "game clock"});
+    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.drifts", "terrain.cover", "hydro.depth", "sand.depth", "flora.turf", "weather.snow", "settlement.sites","settlement.rooms", "settlement.edge", "settlement.bridges", "stone.instances", "stone.face", "weather.state", "fire.fires", "physics.bodies", "physics.contacts", "fauna.animals", "game clock"});
     declare(d, R"J({
-      "people.agents":{"kind":"rows","for":"engines","holds":["x, m","y, m","z, m","yaw, radians","what the person does; home means indoors and out of sight, fallen lying on the back",
+      "people.steps":{"kind":"rows","for":"engines","holds":["number of the step, one more each time","person, index into people.agents","0 the left foot, 1 the right","x of the middle of the sole, m","y, m","z, m",
+        "yaw of the foot, radians","speed over the ground, m/s; 0 for a foot set down to stand","length of the sole, m","width, m","what it comes down on: water | wood | paved | snow | rock | sand | grass | earth"],
+        "when":"in the tick in which feet come down; empty after"},
+      "people.agents":{"kind":"rows","for":"engines","holds":["x, m","y, m","z, m","yaw, radians","what the person does; home means at home and out of sight, indoors at home in a building with rooms, fallen lying on the back",
         "index of the home in settlement.sites, -1 without one","height, m"],"when":"every 0.2 s while they move, each tick while there are bodies"}})J");
     d["presents"] = true;
     Json& o = d["ops"];
@@ -153,13 +180,15 @@ class People : public Engine {
     o["populate"] = op_spec("Give every home its household: adults with reachable workplaces and occupations, plus children and elders in larger homes.", Json::parse(R"({"per_home":"people per home, default 2","max":"cap, default 400","seed":"default world seed"})"));
     o["spawn"] = op_spec("Add visitors without a home who wander around a point.", Json::parse(R"({"x":"metres","z":"metres","count":"default 1"})"));
     o["wear"] = op_spec("Dress a person in clothes that hang loose: they lie on the body and on each other, swing as it moves and stream in the wind. At most 16 people at a time.",
-                        Json::parse(R"J({"person":"index into people.agents, default 0","garments":"list of at most 4 {kind: cape|scarf|skirt|sash, fabric: from people.fabrics, default cotton, color: sRGB, length: 0.4..1.6 of the usual, width: 0.5..1.6 of the usual}; empty takes them off"})J"));
+                        Json::parse(R"J({"person":"index into people.agents, default 0","garments":"list of at most 4 {kind: cape|scarf|skirt|sash, fabric: from people.fabrics, default cotton, color: sRGB, length: 0.4..1.6 of the usual, width: 0.5..1.6 of the usual, pleated: bool for skirts, default false, patches: 0..1 how much is mended, soiled: 0..1 how dirty}; empty takes them off"})J"));
     o["hold"] = op_spec("Keep a person in place in one clip, or let them go about their day again.",
-                        Json::parse(R"J({"person":"index into people.agents, default 0","clip":"idle|walk|run|work|wave|sit|lie|ride, or false to let go","yaw":"degrees to turn to, optional"})J"));
+                        Json::parse(R"J({"person":"index into people.agents, default 0","clip":"idle|walk|run|work|wave|sit|lie|ride|roll_left|roll_right|roll_ahead|backstep, or false to let go","once":"true to begin it now, go through it once and stay at its end; default false","yaw":"degrees to turn to, optional"})J"));
     o["pose"] = op_spec("Put a person into a pose and keep them there: angles that are given are kept, hands and feet go where they are told, fingers close until they touch, limbs keep out of each other and of the trunk. What is not given stays as near to standing at ease as the rest allows. Balance is not looked after. Returns every angle, how far each part missed (metres; degrees for a palm), how far limbs are still within each other, how many fingers of a hand touch, and the ends of what is held.",
                         Json::parse(R"J({"person":"index into people.agents, default 0","pose":"{angles: {degree of freedom as in people.joints: degrees}, reach: {hand_l|hand_r|foot_l|foot_r: [x,y,z] metres from the ground between the feet, +x to their left, +z ahead}, palm: {hand_l|hand_r: [x,y,z] the way it faces}, grip: {hand_l|hand_r: 0..1}, held: {hand_l|hand_r: radius of a bar across the palm, 0.003..0.06 m}, pelvis: [x,y,z] metres from standing}, all optional; false to let go","yaw":"degrees to turn to, optional"})J"));
     o["face"] = op_spec("Move a person's face: each movement by its weight, together. What is not named goes back to rest. The eyes blink by themselves.",
                         Json::parse(R"J({"person":"index into people.agents, default 0","face":"{movement: 0..1}, movements as people.looks lists them for the biped; {} for a face at rest"})J"));
+    o["groom"] = op_spec("Give a person hair that hangs and swings: roots spread evenly over the scalp and thinner at its line, combed from the whorl and the parting; guide hairs that keep their set, stream in the wind, rub and lie on head, neck and shoulders. Drawn as single strands, as cards or as the pointed tufts of drawn figures, on the same guides. At most 8 people at a time.",
+                          Json::parse(R"J({"person":"index into people.agents, default 0","style":"strands | cards | tufts, default strands","look":"natural | drawn, default drawn for tufts and natural for the others","tie":"none | tail | twin, default none","length":"metres on someone 1.75 m tall, 0.02..1, default 0.3","density":"0..1, default 0.6","volume":"0..1, default 0.4","wave":"0..1, default 0.15","curl":"0..1, default 0","fringe":"0 swept aside .. 1 down to the eyes, default 0.5","stiff":"0..1 how well it keeps its set, default 0.4","clump":"0..1 how the ends run together, default 0.45","part":"-1..1 where it parts, default 0.3","color":"sRGB, default the hair of the look","remove":"true for the locks of the look again","report":"true to change nothing and tell how many guides and hairs there are, how deep the worst is in the skin, metres, and how far off its length, a share"})J"));
     o["fabrics"] = op_spec("Kinds of loose clothes and the fabrics they are cut from: weight, thickness, give under 100 N/m along and across, resistance to shear and bending, friction. With a wind, also how far from upright a strip of each leans that hangs by its end in even air, and its longest thread.",
                            Json::parse(R"J({"wind":"m/s, 0..20, optional","length":"of the strip, 0.2..2 m, default 0.8","fabric":"only this one"})J"));
     o["stats"] = op_spec("Counts by activity, household, age group, occupation and outdoor share.", Json::object());
@@ -248,7 +277,7 @@ class People : public Engine {
             e.wx = cx_, e.wz = cz_;
             e.occupation = e.age == "child" ? "child" : "retired";
           }
-          e.x = e.hx, e.z = e.hz, e.y = nav::walk_height(ctx, e.x, e.z);
+          e.x = e.hx, e.z = e.hz, e.y = ground_at(ctx, e.x, e.z);
           e.shift = (r() - .5) * 1.4, e.rain_tol = r();
           e.look = look_for_age(e.age, r);
           people_.push_back(e);
@@ -270,7 +299,7 @@ class People : public Engine {
       for (int i = 0; i < count && people_.size() < kMax; ++i) {
         Person e;
         if (!free_spot(ctx, x + (r() - .5) * 6, z + (r() - .5) * 6, e.x, e.z)) break;
-        e.hx = e.wx = e.x, e.hz = e.wz = e.z, e.y = nav::walk_height(ctx, e.x, e.z);
+        e.hx = e.wx = e.x, e.hz = e.wz = e.z, e.y = ground_at(ctx, e.x, e.z);
         e.activity = "idle", e.age = "adult", e.occupation = "visitor";
         e.shift = (r() - .5) * 1.4, e.rain_tol = r(), e.look = look_for_age(e.age, r);
         people_.push_back(e);
@@ -300,7 +329,7 @@ class People : public Engine {
         }
         looks_ = pool, custom_ = true;
       } else if (a.flag("reset", false)) looks_.clear(), custom_ = false;
-      for (Person& e : people_) e.outfit.reset();  // it was cut for the body they had
+      for (Person& e : people_) e.outfit.reset(), e.hair.reset();  // it was cut for the body they had
       if (looks_.empty()) looks_ = make_looks(uint32_t(ctx.seed));
       for (Person& e : people_)
         if (e.held == "pose") take_pose(ctx, e, Json(e.pose));  // as this body takes it
@@ -321,6 +350,30 @@ class People : public Engine {
       out["person"] = int(&e - people_.data()), out["garments"] = list;
       return out;
     }
+    if (op == "groom") {
+      Person& e = person_of(a);
+      Json out = Json::object();
+      out["person"] = int(&e - people_.data());
+      if (a.flag("remove", false)) {
+        e.cut.reset(), e.hair.reset();
+        return out;
+      }
+      if (a.flag("report", false)) {
+        if (!e.hair || !e.hair->settled()) throw Error("no hair that swings on them yet");
+        const auto& g = e.hair->guides();
+        const int n = e.hair->points();
+        double worst = 0;
+        for (size_t i = 1; i < g.size(); ++i)
+          if (i % size_t(n)) worst = std::max(worst, std::fabs(len(g[i] - g[i - 1]) / e.hair->pitch(int(i / size_t(n))) - 1));
+        out["guides"] = int(g.size()) / n, out["hairs"] = int(e.hair->roots().size()), out["sunk"] = e.hair->sunk(), out["stretch"] = worst;
+        return out;
+      }
+      const auto cut = std::make_shared<const body::HairCut>(body::read_hair(a));
+      if (size_t(std::count_if(people_.begin(), people_.end(), [&](const Person& p) { return &p != &e && p.cut; })) >= kGroomed) throw Error("at most 8 people with hair that swings");
+      e.cut = cut, e.hair.reset();
+      out["hair"] = body::describe(*cut);
+      return out;
+    }
     if (op == "hold") {
       Person& e = person_of(a);
       const Json& c = a.get("clip");
@@ -330,7 +383,7 @@ class People : public Engine {
         if (clip.empty() || body::cached(body::preset("man"), 2)->skin->clip(clip) < 0) throw Error("unknown clip '" + clip + "'");
       }
       if (a.has("yaw")) e.yaw = a.num("yaw", 0) * M_PI / 180;
-      e.held = clip, e.vx = e.vz = 0;
+      e.held = clip, e.vx = e.vz = 0, e.began = !clip.empty() && a.flag("once", false) ? clock_ : -1;
       e.pose = Json(), e.posed_skin.clear();
       if (!clip.empty()) e.activity = "idle", e.path.clear(), e.use_flow = false, e.intent = {e.x, e.z, 0, Posture::kStand};
       publish(ctx);
@@ -403,11 +456,13 @@ class People : public Engine {
         if (std::any_of(e.path.begin() + long(std::min(e.next, e.path.size())), e.path.end(), [&](int k) { return field_.blocked[size_t(k)]; })) walk_to(ctx, e, e.gx, e.gz, std::string(e.goal));
       }
     }
+    learn_houses(ctx);
     struck(ctx);
     const std::vector<nav::Rover> rovers = nav::rovers(ctx, true);
     WeatherCond wc = read_weather(ctx);
     Rng r(uint32_t(clock_ * 977) + 13);
     std::vector<nav::Agent> agents(people_.size());
+    Json steps = Json::array();
     const double radius = nav::mover_of("foot")->radius;
     std::vector<std::array<double, 3>> fires;
     if (auto fi = ctx.records.find("fire.fires"); fi != ctx.records.end())
@@ -430,7 +485,12 @@ class People : public Engine {
         ag.active = false;
         continue;
       }
-      plan_step(ctx, e, hour, scale, dt, wc, r, px, pz);
+      if (e.inside < 0) plan_step(ctx, e, hour, scale, dt, wc, r, px, pz);
+      if (e.inside < 0) step_in(e, i, hour);
+      if (e.inside >= 0) {
+        ag.active = false;
+        continue;
+      }
       bool fleeing = false;
       for (const auto& fl : fires) {
         const double dx = e.x - fl[0], dz = e.z - fl[1], d = std::hypot(dx, dz);
@@ -451,14 +511,20 @@ class People : public Engine {
     nav::avoid(agents, dt, &field_, 2.5, rovers);
     for (size_t i = 0; i < people_.size(); ++i) {
       Person& e = people_[i];
+      if (e.inside >= 0) {
+        e.vx = e.vz = 0;
+        if (e.down > 0) e.intent = {e.x, e.z, 0, Posture::kLie};
+        else if (e.held.empty()) live(ctx, e, i, hour, scale, dt, wc, r, steps);
+        continue;
+      }
       if (!agents[i].active) {
         e.vx = e.vz = 0;
-        e.y = nav::walk_height(ctx, e.x, e.z);
+        e.y = ground_at(ctx, e.x, e.z);
         e.intent = {e.hx, e.hz, 0, e.down > 0 ? Posture::kLie : Posture::kShelter};
         continue;
       }
       e.x = agents[i].x, e.z = agents[i].z, e.vx = agents[i].vx, e.vz = agents[i].vz;
-      e.y = nav::walk_height(ctx, e.x, e.z);
+      e.y = ground_at(ctx, e.x, e.z);
       double spd = std::hypot(e.vx, e.vz);
       if (spd > .15) e.yaw = std::atan2(e.vx, e.vz);
       else if (e.activity == "leisure") {
@@ -475,11 +541,11 @@ class People : public Engine {
                   : e.activity == "leisure" ? Posture::kGreet
                   : Posture::kStand;
       e.intent = {e.gx, e.gz, spd, pos};
-      const body::Going go = pos == Posture::kWalk ? body::going_of(looks_[size_t(e.look) % looks_.size()], spd) : body::Going{};
-      e.gait = go.clip, e.pace = go.stride > 0 ? spd / go.stride : 0;
-      e.step = std::fmod(e.step + e.pace * dt, 1.);
+      stride(ctx, e, i, spd, dt, steps);
     }
+    if (Json& was = ctx.record("people.steps"); steps.size() || was.size()) was = std::move(steps);
     clothe(ctx, dt);
+    comb(ctx, dt);
     if (clock_ - published_ >= .2 || ctx.records.count("physics.bodies")) publish(ctx);
     return false;
   }
@@ -497,9 +563,9 @@ class People : public Engine {
     };
     std::map<std::pair<size_t, int>, std::vector<size_t>> seen;
     for (size_t i = 0; i < people_.size(); ++i)
-      if (people_[i].activity != "home") seen[{size_t(people_[i].look) % looks_.size(), level_of(people_[i])}].push_back(i);
+      if (people_[i].activity != "home") seen[{people_[i].cut ? looks_.size() + i : size_t(people_[i].look) % looks_.size(), level_of(people_[i])}].push_back(i);
     for (const auto& [which, who] : seen) {
-      Mesh m = *body::cached(looks_[which.first], which.second);
+      Mesh m = *body::cached(which.first < looks_.size() ? looks_[which.first] : shorn(people_[who.front()]), which.second);
       m.name = "person_" + std::to_string(which.first) + (which.second == 1 ? "" : which.second == 0 ? "_near" : "_far");
       auto& list = scene.instances[m.name];
       int ankle[2] = {-1, -1};
@@ -513,13 +579,13 @@ class People : public Engine {
         in.x = float(e.x), in.y = float(e.y), in.z = float(e.z), in.yaw = float(e.yaw);
         const auto [clip, t] = moment(e, i, *m.skin, 0);
         in.clip = clip, in.time = float(t);
-        if (e.down <= 0) {
+        if (e.down <= 0 && e.inside < 0) {
           // The ground under each foot, where the clip has it.
           const Pose now = pose_of(*m.skin, clip, t);
           for (int side = 0; side < 2; ++side) {
             if (ankle[side] < 0) continue;
             const double fx = now.world[size_t(ankle[side]) * 16 + 12], fz = now.world[size_t(ankle[side]) * 16 + 14], c = std::cos(e.yaw), s = std::sin(e.yaw);
-            (side ? in.foot_r : in.foot_l) = float(clamp(nav::walk_height(ctx, e.x + c * fx + s * fz, e.z - s * fx + c * fz) - e.y, -.45, .45));
+            (side ? in.foot_r : in.foot_l) = float(clamp(ground_at(ctx, e.x + c * fx + s * fz, e.z - s * fx + c * fz) - e.y, -.45, .45));
           }
         }
         if (which.second < 2) in.mix = face_of(e, *m.skin, i);
@@ -545,6 +611,14 @@ class People : public Engine {
     for (const Person& e : people_)
       if (e.activity != "home" && e.outfit && e.outfit->dressed()) e.outfit->draw(sewn);
     if (!sewn.m.indices.empty()) scene.add(sewn.done("people.cloth"));
+    MeshBuilder locks[2];  // lit as fibres; lit as drawn
+    for (const Person& e : people_) {
+      if (e.activity == "home" || !e.hair || !e.hair->settled()) continue;
+      const V3 eye{scene.eye[0], scene.eye[1], scene.eye[2]};
+      e.hair->draw(locks[e.cut->drawn()], level_of(e), scene.has_eye ? &eye : nullptr);
+    }
+    for (int k = 0; k < 2; ++k)
+      if (!locks[k].m.indices.empty()) locks[k].m.name = k ? "people.hair_drawn" : "people.hair", scene.add(std::move(locks[k].m));
   }
 
   Json save(const Context&) const override {
@@ -560,10 +634,16 @@ class People : public Engine {
       o.push(worn);
       Json face = Json::object();
       for (const auto& [name, w] : e.face) face[name] = w;
-      o.push(face), o.push(e.step), o.push(e.pose);
+      o.push(face), o.push(e.step), o.push(e.pose), o.push(e.cut ? body::describe(*e.cut) : Json()), o.push(e.began);
+      Json way = Json::array();
+      if (e.inside >= 0) {
+        way = Json::list<double>({double(e.inside), double(e.spot), double(e.at_work), double(e.leaving), double(e.leg), e.y});
+        for (const V3& p : e.route) way.push(p.x), way.push(p.y), way.push(p.z);
+      }
+      o.push(way);
       list.push(o);
     }
-    s["people"] = list, s["clock"] = clock_;
+    s["people"] = list, s["clock"] = clock_, s["steps"] = double(steps_);
     if (custom_) {
       Json looks = Json::array();
       for (const auto& d : looks_) looks.push(d.describe());
@@ -591,14 +671,21 @@ class People : public Engine {
           if (o.size() >= 30 && o[29].is_object())
             for (const auto& [name, w] : o[29].members()) e.face[name] = clamp(w.number(), 0, 1);
           if (o.size() >= 32) e.step = clamp(o[30].number(), 0, 1), e.pose = o[31];
+          if (o.size() >= 33 && o[32].is_object()) e.cut = std::make_shared<const body::HairCut>(body::read_hair(o[32]));
+          if (o.size() >= 34) e.began = o[33].number();
         }
       } else {
         e.household = e.home;
       }
-      e.y = nav::walk_height(ctx, e.x, e.z);
+      e.y = ground_at(ctx, e.x, e.z);
+      if (o.size() >= 35 && o[34].size() >= 6) {
+        const Json& way = o[34];
+        e.inside = int(way[0].number()), e.spot = int(way[1].number()), e.at_work = way[2].number() > 0, e.leaving = way[3].number() > 0, e.leg = size_t(std::max(0., way[4].number())), e.y = way[5].number();
+        for (size_t k = 6; k + 2 < way.size(); k += 3) e.route.push_back({way[k].number(), way[k + 1].number(), way[k + 2].number()});
+      }
       people_.push_back(e);
     }
-    clock_ = s.num("clock", 0);
+    clock_ = s.num("clock", 0), steps_ = int64_t(std::max(0., s.num("steps", 0)));
     looks_.clear(), custom_ = false;
     for (const auto& l : s.get("looks").items()) looks_.push_back(body::read(l)), custom_ = true;
     for (Person& e : people_)
@@ -607,6 +694,181 @@ class People : public Engine {
   }
 
  private:
+  // Where feet stand: down in the snow where it lies on open ground.
+  static double ground_at(const Context& ctx, double x, double z) {
+    const double y = nav::walk_height(ctx, x, z);
+    return y > ctx.height(x, z) + .1 ? y : y - ctx.height(x, z) + tread_height(ctx, x, z);
+  }
+  // Adds a row of people.steps: a foot that came down `ago` seconds back.
+  void set_foot(const Context& ctx, Json& steps, size_t who, int side, double ago, double speed) {
+    const Person& e = people_[who];
+    const body::Soles soles = body::soles_of(looks_[size_t(e.look) % looks_.size()], speed > 0 ? e.gait : "idle");
+    const double c = std::cos(e.yaw), s = std::sin(e.yaw), out = side ? -soles.apart : soles.apart;
+    const double x = clamp(e.x - e.vx * ago + c * out + s * soles.ahead, 0, ctx.n - 1), z = clamp(e.z - e.vz * ago - s * out + c * soles.ahead, 0, ctx.n - 1);
+    const double y = e.inside >= 0 ? e.y : ground_at(ctx, x, z);
+    Json row = Json::list<double>({double(++steps_), double(who), double(side), x, y, z, e.yaw, speed, soles.length, soles.width});
+    row.push(underfoot(ctx, x, y, z));
+    steps.push(row);
+  }
+  // The feet as it goes, from how fast it is.
+  void stride(const Context& ctx, Person& e, size_t i, double speed, double dt, Json& steps) {
+    const bool walks = e.intent.posture == Posture::kWalk;
+    const body::Going go = walks ? body::going_of(looks_[size_t(e.look) % looks_.size()], speed) : body::Going{};
+    e.gait = go.clip, e.pace = go.stride > 0 ? speed / go.stride : 0;
+    // The left foot comes down as the stride begins, the right one half way through.
+    const double from = e.step, to = from + e.pace * dt;
+    for (int half = int(std::floor(from * 2)) + 1; half <= int(std::floor(to * 2)); ++half) set_foot(ctx, steps, i, half % 2, (to - half * .5) / e.pace, speed);
+    if (!walks && e.strode) set_foot(ctx, steps, i, 0, 0, 0), set_foot(ctx, steps, i, 1, 0, 0);
+    e.strode = walks && (e.strode || std::floor(to * 2) > std::floor(from * 2));
+    e.step = std::fmod(to, 1.);
+  }
+
+  // -------------------------------------------------------------- indoors
+  void learn_houses(const Context& ctx) {
+    const auto it = ctx.records.find("settlement.rooms");
+    std::string mark;
+    const Json* sites = nullptr;
+    if (it != ctx.records.end() && ctx.records.count("settlement.sites")) {
+      sites = &ctx.records.at("settlement.sites");
+      for (const Json& r : it->second.items()) {
+        const Json& b = (*sites)[size_t(r.integer("site", 0))];
+        char at[96];
+        std::snprintf(at, sizeof at, ";%d,%.2f,%.2f,%.3f,%.2f,", r.integer("site", 0), b.num("x", 0), b.num("z", 0), b.num("yaw", 0), ctx.height(b.num("x", 0), b.num("z", 0)));
+        mark += at + r.text("plan", "");
+      }
+    }
+    if (mark == houses_mark_) return;
+    houses_mark_ = std::move(mark), houses_.clear();
+    if (sites)
+      for (const Json& r : it->second.items()) {
+        const int site = r.integer("site", 0);
+        const Json& b = (*sites)[size_t(site)];
+        const double x = b.num("x", 0), z = b.num("z", 0), c = std::cos(b.num("yaw", 0)), s = std::sin(b.num("yaw", 0)), y = ctx.height(x, z);
+        const auto put = [&](const Json& p) { return V3{x + c * p[0].number() + s * p[2].number(), y + p[1].number(), z - s * p[0].number() + c * p[2].number()}; };
+        House& h = houses_[site];
+        for (const Json& p : r.get("spots").items()) {
+          House::Spot spot;
+          const std::string what = p.text("for", "");
+          spot.posture = what == "sit" ? Posture::kSit : what == "lie" ? Posture::kLie : what == "work" ? Posture::kWork : Posture::kStand;
+          spot.at = put(p.get("at")), spot.yaw = p.num("yaw", 0) + b.num("yaw", 0);
+          for (const Json& q : p.get("path").items()) spot.path.push_back(put(q));
+          if (spot.path.size() > 1) h.spots.push_back(std::move(spot));
+        }
+      }
+    for (Person& e : people_)  // whose building is gone or changed stands where it is
+      if (e.inside >= 0 && (!houses_.count(e.inside) || size_t(std::max(0, e.spot)) >= houses_[e.inside].spots.size())) {
+        e.inside = e.spot = -1, e.route.clear(), e.leaving = false, e.activity = "idle";
+        double fx, fz;
+        if (free_spot(ctx, e.x, e.z, fx, fz)) e.x = fx, e.z = fz;
+      }
+  }
+  // A place nobody else has: a bed by night, else a seat, or something to do.
+  int find_spot(const Person& e, size_t who, int site, bool work, bool night) const {
+    const auto& spots = houses_.at(site).spots;
+    std::vector<char> taken(spots.size(), 0);
+    for (const Person& q : people_)
+      if (&q != &e && q.inside == site && q.spot >= 0 && !q.leaving) taken[size_t(q.spot)] = 1;
+    int best = -1;
+    double least = 1e9;
+    for (size_t i = 0; i < spots.size(); ++i) {
+      if (taken[i]) continue;
+      const Posture p = spots[i].posture;
+      double cost = Rng(uint32_t(i * 7919 + who * 104729 + size_t(clock_ * (night ? 0 : 1)) * 31 + 5))();
+      if (night) cost += p == Posture::kLie ? 0 : p == Posture::kSit ? 2 : 4;
+      else if (work) cost += p == Posture::kWork ? 0 : p == Posture::kSit ? 2 : p == Posture::kStand ? 3 : 9;
+      else cost += p == Posture::kLie ? 9 : p == Posture::kSit ? 0 : .4;
+      if (int(i) == e.spot && !night) cost += 1;
+      if (cost < least) least = cost, best = int(i);
+    }
+    return best;
+  }
+  static bool is_night(const Person& e, double hour) {
+    const double h = std::fmod(hour - e.shift + 24, 24);
+    return h >= 21.5 || h < 6.5;
+  }
+  // Whoever has come to a building with rooms goes in; whoever was at home all along is there already.
+  void step_in(Person& e, size_t who, double hour) {
+    const bool work = e.activity == "work";
+    if (!work && e.activity != "home") return;
+    const int site = work ? e.workplace : e.home;
+    if (!houses_.count(site)) return;
+    const int spot = find_spot(e, who, site, work, !work && is_night(e, hour));
+    if (spot < 0) return;  // full: as if it had no rooms
+    const House::Spot& s = houses_.at(site).spots[size_t(spot)];
+    e.inside = site, e.spot = spot, e.at_work = work, e.leaving = false, e.leg = 0, e.route.clear(), e.path.clear(), e.use_flow = false;
+    if (work || e.arrived) e.route = s.path, e.route.push_back(s.at);
+    else e.x = s.at.x, e.y = s.at.y, e.z = s.at.z, e.yaw = s.yaw;
+    e.arrived = false, e.activity = work ? "work" : "indoors", e.wait = 20 + 40 * Rng(uint32_t(who) * 31 + 7)();
+  }
+  // From where it is to another place, or out, back along the way it came as far as both go the same.
+  void go_on(Person& e, int spot) {
+    const auto& spots = houses_.at(e.inside).spots;
+    const std::vector<V3>& was = spots[size_t(e.spot)].path;
+    size_t same = 0;
+    if (spot >= 0) {
+      const std::vector<V3>& to = spots[size_t(spot)].path;
+      while (same < was.size() && same < to.size() && len(was[same] - to[same]) < 1e-3) ++same;
+    }
+    e.route.clear(), e.leg = 0;
+    for (size_t k = was.size(); k-- > (same ? same - 1 : 0);) e.route.push_back(was[k]);
+    e.leaving = spot < 0;
+    if (spot < 0) return;
+    const House::Spot& s = spots[size_t(spot)];
+    for (size_t k = same; k < s.path.size(); ++k) e.route.push_back(s.path[k]);
+    e.route.push_back(s.at), e.spot = spot;
+  }
+  // Life within doors: on the way through the rooms, or at a place in them.
+  void live(Context& ctx, Person& e, size_t who, double hour, double scale, double dt, const WeatherCond& wc, Rng& r, Json& steps) {
+    constexpr double kSpeed = 1.1;
+    if (e.activity == "idle" || e.activity == "home") e.activity = e.at_work ? "work" : "indoors";
+    if (e.leg < e.route.size()) {
+      double left = kSpeed * dt;
+      const V3 from{e.x, e.y, e.z};
+      V3 at = from;
+      while (left > 0 && e.leg < e.route.size()) {
+        const V3 to = e.route[e.leg] - at;
+        const double d = len(to);
+        if (d <= left) at = e.route[e.leg++], left -= d;
+        else at = at + to * (left / d), left = 0;
+      }
+      const V3 gone = at - from;
+      e.x = at.x, e.y = at.y, e.z = at.z;
+      const double speed = std::hypot(gone.x, gone.z) / dt;
+      if (speed > .2) {
+        const double turn = std::remainder(std::atan2(gone.x, gone.z) - e.yaw, 2 * M_PI);
+        e.yaw += clamp(turn, -7 * dt, 7 * dt);
+      }
+      e.vx = gone.x / dt, e.vz = gone.z / dt;
+      if (e.leg < e.route.size()) {
+        e.intent = {e.route.back().x, e.route.back().z, speed, Posture::kWalk};
+        stride(ctx, e, who, std::max(speed, .3), dt, steps);
+        return;
+      }
+      e.route.clear(), e.leg = 0, e.vx = e.vz = 0;
+      if (e.leaving) {
+        e.inside = e.spot = -1, e.leaving = false, e.activity = "idle", e.retry = -1e9;
+        e.intent = {e.x, e.z, 0, Posture::kStand};
+        stride(ctx, e, who, 0, dt, steps);
+        return;
+      }
+    }
+    const House::Spot& s = houses_.at(e.inside).spots[size_t(e.spot)];
+    e.x = s.at.x, e.y = s.at.y, e.z = s.at.z, e.yaw = s.yaw;
+    e.intent = {e.x, e.z, 0, s.posture};
+    stride(ctx, e, who, 0, dt, steps);
+    const std::string want = scheduled_goal(e, std::fmod(hour - e.shift + 24, 24), wc);
+    e.wait -= dt * std::max(1.0, scale / 60);
+    if (want != "stay" && want != (e.at_work ? "work" : "home") && (want != "wander" || e.wait <= 0)) {
+      go_on(e, -1);
+      return;
+    }
+    const bool night = !e.at_work && is_night(e, hour), lies = s.posture == Posture::kLie;
+    if (night ? lies || e.wait > 0 : !lies && e.wait > 0) return;
+    const int spot = find_spot(e, who, e.inside, e.at_work, night);
+    e.wait = 30 + 60 * r();
+    if (spot >= 0 && spot != e.spot) go_on(e, spot);
+  }
+
   Person& person_of(const Json& a) {
     const int i = a.integer("person", 0);
     if (i < 0 || size_t(i) >= people_.size()) throw Error("no person of that number");
@@ -643,6 +905,11 @@ class People : public Engine {
       const int clip = skin.clip(e.gait);
       if (clip >= 0) return {clip, (e.step - ago * e.pace + 1) * skin.clips[size_t(clip)].duration};
     }
+    if (e.began >= 0 && !e.held.empty() && e.down <= 0) {
+      const int clip = skin.clip(e.held);
+      const double whole = skin.clips[size_t(clip)].duration;
+      return {clip, clamp(clock_ - ago - e.began, 0, whole * (1 - 1. / std::max(2, skin.clips[size_t(clip)].frames)))};
+    }
     return {skin.clip(e.held.empty() || e.down > 0 ? clip_of(e.intent, t) : e.held), t};
   }
   Json take_pose(Context& ctx, Person& e, const Json& ask) {
@@ -654,11 +921,56 @@ class People : public Engine {
   std::shared_ptr<const Skin> skin_in_pose(Person& e, int level) {
     auto& kept = e.posed_skin[level];
     if (!kept) {
-      auto skin = std::make_shared<Skin>(*body::cached(looks_[size_t(e.look) % looks_.size()], level)->skin);
+      auto skin = std::make_shared<Skin>(*body::cached(e.cut ? shorn(e) : looks_[size_t(e.look) % looks_.size()], level)->skin);
       skin->clips = {e.posed};
       kept = skin;
     }
     return kept;
+  }
+
+  Design shorn(const Person& e) const {
+    Design d = looks_[size_t(e.look) % looks_.size()];
+    d.values["groomed"] = 1, d.values["hair"] = std::max(d.get("hair"), .3);
+    if (e.cut->color >= 0) d.colors["hair"] = uint32_t(e.cut->color);
+    return d;
+  }
+
+  // Air that people and animals stir as they go; a person by its place in the list, from 1.
+  void stirred(const Context& ctx, Draught& air) const {
+    for (const Living& l : persons(ctx)) air.add(l.solid.p, l.velocity, l.solid.half.x, l.solid.half.y + l.solid.half.x, l.id + 1);
+    for (const Living& l : animals(ctx)) air.add(l.solid.p, l.velocity, std::min(l.solid.half.x, l.solid.half.z), l.solid.half.y);
+  }
+
+  // Hair goes with the head and the air.
+  void comb(Context& ctx, double dt) {
+    if (std::none_of(people_.begin(), people_.end(), [](const Person& e) { return bool(e.cut); })) return;
+    if (looks_.empty()) looks_ = make_looks(uint32_t(ctx.seed));
+    const auto it = ctx.records.find("weather.state");
+    const Json weather = it == ctx.records.end() ? Json() : it->second;
+    const Gusts gusts(weather);
+    const double to = weather.is_object() ? weather.num("wind_dir", 0) : 0, blow = weather.is_object() ? weather.num("wind_speed", 0) : 0;
+    Draught draught(ctx);  // others go by
+    stirred(ctx, draught);
+    for (size_t i = 0; i < people_.size(); ++i) {
+      Person& e = people_[i];
+      if (!e.cut) continue;
+      if (e.activity == "home") {
+        e.hair.reset();
+        continue;
+      }
+      const Design d = shorn(e);
+      const body::Stance now{e.x, e.y, e.z, e.yaw};
+      if (!e.hair) e.hair = std::make_shared<body::Hair>(d, *e.cut), e.combed = now;
+      if (std::hypot(now.x - e.combed.x, now.y - e.combed.y, now.z - e.combed.z) > 1 + 10 * dt) e.hair->carry(now);
+      e.combed = now;
+      const V3 air = V3{std::cos(to), 0, std::sin(to)} * (blow * gusts.wind(e.x, e.z));
+      const V3 stood{e.x, e.y + .8, e.z};
+      const Draught stir = draught.about(stood - V3{1, 1, 1}, stood + V3{1, 1, 1}, int(i) + 1);
+      const bool still = e.held == "pose" && e.down <= 0;
+      const auto skin = still ? skin_in_pose(e, 2) : body::cached(d, 2)->skin;
+      const auto [clip, t] = still ? std::pair<int, double>{0, 0.} : moment(e, i, *skin, 0);
+      e.hair->step(dt, pose_of(*skin, clip, t), now, [&](V3 p) { return air + stir.wakes(p); });
+    }
   }
 
   // Loose clothes go with the body and the air.
@@ -669,6 +981,8 @@ class People : public Engine {
     const Json weather = it == ctx.records.end() ? Json() : it->second;
     const Gusts gusts(weather);
     const double to = weather.is_object() ? weather.num("wind_dir", 0) : 0, blow = weather.is_object() ? weather.num("wind_speed", 0) : 0;
+    Draught draught(ctx);  // others go by
+    stirred(ctx, draught);
     const int parts = std::max(1, int(std::ceil(dt / .02 - 1e-9)));
     for (size_t i = 0; i < people_.size(); ++i) {
       Person& e = people_[i];
@@ -684,6 +998,8 @@ class People : public Engine {
       const double far = std::hypot(now.x - e.stood.x, now.y - e.stood.y, now.z - e.stood.z);
       if (far > 1 + 10 * dt) e.outfit->carry(now), e.stood = now;  // set down elsewhere
       const V3 air = V3{std::cos(to), 0, std::sin(to)} * (blow * gusts.wind(e.x, e.z));
+      const V3 stood{e.x, e.y + .8, e.z};
+      const Draught stir = draught.about(stood - V3{1, 1, 1}, stood + V3{1, 1, 1}, int(i) + 1);
       const double turn = std::remainder(now.yaw - e.stood.yaw, 2 * M_PI);
       for (int p = 1; p <= parts; ++p) {
         const double u = double(p) / parts;
@@ -691,7 +1007,7 @@ class People : public Engine {
         const auto skin = still ? skin_in_pose(e, 2) : mesh->skin;
         const auto [clip, t] = still ? std::pair<int, double>{0, 0.} : moment(e, i, *skin, dt * (1 - u));
         const body::Stance at{e.stood.x + (now.x - e.stood.x) * u, e.stood.y + (now.y - e.stood.y) * u, e.stood.z + (now.z - e.stood.z) * u, e.stood.yaw + turn * u};
-        e.outfit->step(dt / parts, pose_of(*skin, clip, t), at, [air](V3) { return air; });
+        e.outfit->step(dt / parts, pose_of(*skin, clip, t), at, [&](V3 p) { return air + stir.wakes(p); });
       }
       e.stood = now;
     }
@@ -743,7 +1059,10 @@ class People : public Engine {
   nav::CostField field_;
   nav::FlowField centre_flow_;
   double cx_ = 0, cz_ = 0;
+  int64_t steps_ = 0;  // set down since the start
   double clock_ = 0, built_ = -1e9, published_ = -1;
+  std::map<int, House> houses_;  // those with rooms, by their index in settlement.sites
+  std::string houses_mark_ = "-";
   uint64_t lying_ = 0;  // bodies that lay about when the field was built
 
   void load_schedules() {
@@ -873,7 +1192,7 @@ class People : public Engine {
       ++c[e.activity], ++ag[e.age], ++oc[e.occupation];
       if (e.household >= 0) homes.insert(e.household);
       if (e.workplace >= 0) works.insert(e.workplace);
-      if (e.activity != "home") ++outdoors;
+      if (e.activity != "home" && e.inside < 0) ++outdoors;
     }
     for (const auto& [k, v] : c) by[k] = v;
     for (const auto& [k, v] : ag) ages[k] = v;
@@ -975,7 +1294,7 @@ class People : public Engine {
       double arrive_r = e.goal == "centre" ? (std::hypot(e.gx - cx_, e.gz - cz_) < .1 ? 4.5 : 1.2) : e.goal == "work" ? 2.0 : .9;
       if (dist_goal <= arrive_r) {
         arrived = true;
-        e.activity = e.goal == "home" ? "home" : e.goal == "work" ? "work" : e.goal == "centre" ? "leisure" : "idle";
+        e.activity = e.goal == "home" ? "home" : e.goal == "work" ? "work" : e.goal == "centre" ? "leisure" : "idle"; e.arrived = true;
         e.wait = 3 + r() * 9;
       } else if (e.use_flow && centre_flow_.valid()) {
         double dx = 0, dz = 0;
@@ -992,7 +1311,7 @@ class People : public Engine {
         }
         if (e.next >= e.path.size()) {
           arrived = true;
-          e.activity = e.goal == "home" ? "home" : e.goal == "work" ? "work" : e.goal == "centre" ? "leisure" : "idle";
+          e.activity = e.goal == "home" ? "home" : e.goal == "work" ? "work" : e.goal == "centre" ? "leisure" : "idle"; e.arrived = true;
           e.wait = 3 + r() * 9;
         } else {
           int k = e.path[e.next];

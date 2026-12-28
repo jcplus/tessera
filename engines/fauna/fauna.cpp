@@ -133,12 +133,19 @@ class Fauna : public Engine {
     d["name"] = "fauna";
     d["version"] = kVersion;
     d["summary"] = "Animals: herds, flocks and schools driven by a species table, Froude-number gaits, distance-driven animation and needs (hunger, thirst, fatigue, fear).";
-    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "sand.depth", "stone.instances", "stone.face", "settlement.edge", "settlement.bridges", "hydro.depth", "hydro.sea", "hydro.current", "flora.instances", "settlement.sites", "people.agents", "fire.fires", "physics.bodies", "physics.contacts", "planet.state", "weather.state", "game clock"});
+    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.drifts", "terrain.cover", "flora.turf", "weather.snow", "sand.depth", "stone.instances", "stone.face", "settlement.edge", "settlement.bridges", "hydro.depth", "hydro.sea", "hydro.current", "flora.instances", "settlement.sites", "people.agents", "fire.fires", "grime.film", "physics.bodies", "physics.contacts", "planet.state", "weather.state", "game clock"});
     declare(d, R"J({
       "fauna.animals":{"kind":"rows","for":"engines","holds":["species, id from kinds","x, m","y, m","z, m","yaw, radians","what it does","length, m","width without wings, m","height, m","middle of that above y, m","speed ahead, m/s"],
         "when":"every 0.2 s while they move, each tick while there are bodies"},
       "fauna.riders":{"kind":"rows","for":"engines","holds":{"id":"from fauna.ride","x":"m","y":"m","z":"m","yaw":"radians","speed":"m/s","clip":"the gait","along":"m of its path gone","length":"of the mount, m","width":"m"},
         "when":"each tick while there is a mount"},
+      "fauna.forms":{"kind":"list","for":"host","holds":{"id":"from fauna.embody","of":"the body in physics.bodies that carries it, 0 for none","body":"its archetype","position":"[x,y,z] m","ahead":"unit vector","up":"unit vector",
+        "clip":"its motion","phase":"0..1 of the clip","effort":"speed of its motion against the usual","strain?":"of a larva: [drawn together, mouth open at the head, at the other end], each 0..1","mood?":"of a larva: rests | roused | spits | spent","breath?":"s from one breath of the machinery in it to the next, for one that is part machine","beat?":"0..1 of that breath now. A place whose charge is [much, far] shines much times (0.1 + 0.9 w), w = 0.5 + 0.5 cos(2 pi (beat - 0.6 far)) squared: the light sets out from its source and arrives at far = 1 later"},"when":"each tick while there is one"},
+      "fauna.spits":{"kind":"list","for":"engines","holds":{"form":"id of the form that spits","body":"the body that carries it","at":"[x,y,z] m, its mouth","velocity":"[x,y,z] m/s","volume":"m3 of acid that left it in this tick"},"when":"in ticks in which a larva spits, else absent"},
+      "fauna.moves":{"kind":"rows","for":"engines","holds":["the body in physics.bodies","velocity it makes for along x, m/s","y","z","spin about x, rad/s","y","z"],
+        "when":"each tick while a form crawls or rolls; absent when none does"},
+      "fauna.joints":{"kind":"table","for":"engines","holds":["the body in physics.bodies that carries the form, 0 for none","where the joint is along it at rest, m from its middle","x, m","y, m","z, m","the way ahead there, x","y","z","the way up there, x","y","z","half the thickness of the form, m"],
+        "when":"each tick; the joints of every larva, from the middle one"},
       "fauna.dust":{"kind":"table","for":"host","holds":["x, m","y, m","z, m","radius, m","thickness 0..0.5"],
         "when":"each tick while dust hangs in the air"}})J");
     d["presents"] = true;
@@ -157,6 +164,10 @@ class Fauna : public Engine {
                         Json::parse(R"J({"path":"[[x,z],...], at least two points","speed":"m/s, 0..20, default 9","loop":"bool: start again at the end, default it stops there","at":"metres of the path already gone","running":"bool: start at speed, default true","horse":"equine preset (horse, pony, draft_horse, foal, donkey, zebra) or {preset|archetype, params, colors}, default horse","rider":"biped preset or design, default man; false for none","cloth":"what the rider has on that hangs loose: a list as in people.wear, or an sRGB colour for a cape, scarf and sash, false for none","mane":"bool, default true"})J"));
     o["pace"] = op_spec("Change the speed of a mount; it walks, trots or gallops as that speed asks.", Json::parse(R"({"id":"from fauna.ride, default the first","speed":"m/s, 0..20"})"));
     o["dismiss"] = op_spec("Take a mount away.", Json::parse(R"({"id":"from fauna.ride, default all"})"));
+    o["embody"] = op_spec("Set a living form at a place or on a physics body that carries it, change one or take it away. It stays there and goes through its motion: a larva writhes in bouts, with cramps, while swellings run along it and lumps push out here and there, a medusa closes and opens its bell, a whale swims on the spot, a bunch of eggs swings from the place it is put at. What is part machine (bio_jellyfish, bio_whale, silk_egg) is shown as two meshes, the second named as the first with _works, whose light goes out from its source with every breath.",
+                         Json::parse(R"J({"id":"form to change or remove; omit for a new one","of":"id of the physics body that carries it, its middle in the middle of that","position":"[x,y,z] of its middle, when nothing carries it","up":"[x,y,z] the way its back points, in the axes of what carries it, default [0,1,0]","ahead":"[x,y,z] the way its head points, default [0,0,1]","body":"preset (grub, giant_grub, jellyfish, giant_jellyfish, bio_jellyfish, bio_whale, bio_whale_young, bio_whale_calf, silk_egg or any other) or {preset|archetype, params, colors}, default grub","clip":"default writhe for a larva, stroke for a medusa, swim for a cetacean, else idle","vigor":"0..1 how much it stirs, default 0.6","pace":"0.02..10 times the speed that its size gives it, default 1; less looks larger","hold":"what of a larva stays where it is put as it bends: middle, head (one that hangs by a rope) or tail, default middle","phase":"0..1 of the clip to begin at","strain":"[drawn together, mouth open at the head, mouth open at the other end] of a larva, each 0..1, as fauna.forms has it","slime":"0..1: slime that runs down over a larva as a sheet with fingers at its end, default 0","down":"[x,y,z] the way it runs, in the axes of the form; default down as the form lies","film":"{full: m, deep: [m, ...]}: how thick slime lies in 24 by 24 cells of the skin, as grime.film has it; default what grime says of the body that carries it, else sheets of its own","firm":"Pa: how firm the flesh of a larva is. It gives under its own weight, the more the bigger and the softer it is: it spreads flat on a floor, hangs through between two ends, and is heavier below where it hangs by one. Default 0, it keeps its shape","rest":"how its weight bears on it: floor, ends or hangs; default as it lies on what carries it","floor":"m from its middle down to what it lies on, default found","roam":"0..1: how often a larva on a loose body crawls a few strides or rolls over, default 0","range":"m from where it was put within which it stays, default 3","way":"[[x,y,z],...]: 3..200 places of a closed way it goes round by itself, its nose along it, leaning into the turns; [] to stay","speed":"m/s along that way, 0..100, default 0","along":"0..1 of the way to begin at, default 0","remove":"bool; without an id all of them"})J"));
+    o["provoke"] = op_spec("Let larvae defend themselves against a body: when it comes near, one draws itself together and lets go a few times, turns its mouth to it if it gets about by itself, and spits acid at where it will be; a great one lets it fall from its lower end. As much as its size gives: 3.5 litres at 1.2 m, near the square of the length. What the acid does is up to grime. Returns {roused}, how many.",
+                            Json::parse(R"J({"at":"id of a physics body","ids":"forms that do so, default all larvae","reach":"times the usual distance, that is 2.2 m and half its length from its skin, for those longer than 8 m 2.5 m and a sixth of its length to the side; default 1","rest":"s until one can do it again, two and a half times that for the great ones, which take turns; default 7","remove":"true to leave off"})J"));
     o["ocean"] = op_spec("Exchange of sea fish schools with the virtual ocean through the sea edges.",
                          Json::parse(R"J({"schools":"schools to keep in the map, or \"auto\" (sea area x density x planet.state ocean.fish)","stay":"mean seconds a school stays, 10..36000, default 120","exchange":"bool, default true"})J"));
     o["stats"] = op_spec("Counts by species, state, gait and average needs, plus ocean exchange.", Json::object());
@@ -169,9 +180,9 @@ class Fauna : public Engine {
     ctx.ensure_size();
     sync(ctx);
     if (op == "reset") {
-      animals_.clear(), riding_.clear();
+      animals_.clear(), riding_.clear(), forms_.clear();
       next_group_ = 0;
-      publish(ctx), riding_.publish(ctx);
+      publish(ctx), riding_.publish(ctx), forms_.publish(ctx);
       return stats();
     }
     if (op == "species") {
@@ -265,6 +276,16 @@ class Fauna : public Engine {
       return stats();
     }
     if (op == "stats") return stats();
+    if (op == "provoke") {
+      Json out = forms_.provoke(ctx, a);
+      forms_.publish(ctx);
+      return out;
+    }
+    if (op == "embody") {
+      Json out = forms_.set(ctx, a);
+      forms_.publish(ctx);
+      return out;
+    }
     if (op == "ride" || op == "pace" || op == "dismiss") {
       Json out = op == "ride" ? riding_.add(ctx, a) : op == "pace" ? riding_.pace(a) : riding_.dismiss(a);
       riding_.publish(ctx);
@@ -294,6 +315,7 @@ class Fauna : public Engine {
     sync(ctx);
     dt = std::min(dt, .25);
     if (!riding_.empty()) riding_.step(ctx, dt), riding_.publish(ctx);
+    if (!forms_.empty()) forms_.step(ctx, dt), forms_.publish(ctx);
     if (animals_.empty() && !sea_open(ctx)) return false;
     exchange(ctx, dt);
     if (animals_.empty()) return false;
@@ -305,7 +327,7 @@ class Fauna : public Engine {
 
   void present(Context& ctx, Scene& scene) override {
     sync(ctx);
-    riding_.present(scene);
+    riding_.present(scene), forms_.present(ctx, scene);
     // As fine as it is seen, for bodies that come in several levels.
     const auto level_of = [&](const Animal& e) {
       if (looks_[size_t(e.kind)].type != "equine") return 0;
@@ -387,6 +409,7 @@ class Fauna : public Engine {
     }
     s["species"] = sp_list, s["looks"] = looks;
     if (!riding_.empty()) s["rides"] = riding_.save();
+    if (!forms_.empty()) s["forms"] = forms_.save();
     return s;
   }
   void load(Context& ctx, const Json& s) override {
@@ -422,10 +445,12 @@ class Fauna : public Engine {
     publish(ctx);
     riding_.load(ctx, s.has("rides") ? s.get("rides") : Json::array());
     riding_.publish(ctx);
+    forms_.load(s.get("forms")), forms_.publish(ctx);
   }
 
  private:
   fauna::Riding riding_;
+  fauna::Forms forms_;
   std::vector<Species> species_;
   std::vector<Design> looks_;
   std::vector<Animal> animals_;
@@ -610,7 +635,7 @@ class Fauna : public Engine {
     switch (species_[size_t(e.kind)].habitat) {
       case Water: return ground + ctx.depth(e.x, e.z) * .45;
       case Air: return std::max(ground, ground + ctx.depth(e.x, e.z)) + 11 + 3 * std::sin(e.phase * .3);
-      default: return ground;
+      default: return tread_height(ctx, e.x, e.z);
     }
   }
 

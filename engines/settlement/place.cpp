@@ -3,7 +3,7 @@
 #include <cmath>
 #include <map>
 
-#include "settlement.hpp"
+#include "rooms.hpp"
 
 namespace tessera::settlement {
 
@@ -70,6 +70,7 @@ Json Settlement::place(Context& ctx, const Json& a, std::vector<Site>& sites, st
   int floors = std::clamp(a.integer("floors", df), 1, 40);
   Vec2 at{a.num("x", ctx.n / 2.0), a.num("z", ctx.n / 2.0)};
   bool clear = a.flag("clear", false), strict = a.flag("strict", false);
+  const bool rooms = a.flag("rooms", false);
   std::vector<Site> items;
   std::vector<Road> lanes;
   if (mode == "single") {
@@ -109,6 +110,10 @@ Json Settlement::place(Context& ctx, const Json& a, std::vector<Site>& sites, st
   } else
     castle(at, a.num("yaw", 0) * M_PI / 180, clamp(a.num("extent", 16), 6, 64), floors, theme, uint32_t(a.num("seed", 31)),
            a.flag("fortify", true), group, items, lanes);
+  if (rooms)
+    for (Site& s : items) s.rooms = has_rooms(s);
+  if (rooms && std::count_if(sites.begin(), sites.end(), [](const Site& q) { return q.rooms; }) + std::count_if(items.begin(), items.end(), [](const Site& q) { return q.rooms; }) > kMostRooms)
+    throw Error("at most " + std::to_string(kMostRooms) + " buildings with rooms");
   // Validate each piece.
   Ground g = ground(ctx, roads);
   std::vector<Site> added;

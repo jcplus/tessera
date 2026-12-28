@@ -16,7 +16,9 @@
 //   29..31 lamps: cells across (0: none), metres to a cell, and where the
 //          cells begin. A cell has kLamps places, each where a lamp that
 //          reaches it begins, 0 for none: its place, reach, light thrown on
-//          what faces it a metre off, and the way it faces (0: all round)
+//          what faces it a metre off, and the way it faces (0: all round);
+//          then its beam, its room, and at 23 where its table of what stands in
+//          its light begins, 0 for none, as in lampshade.hpp
 #pragma once
 
 #include <vector>

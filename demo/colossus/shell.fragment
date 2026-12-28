@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="zh">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>雾潮深层</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0a0d0c; overflow: hidden; }
+  body { font: 13px/1.6 system-ui, "PingFang SC", sans-serif; color: #dfe6e1; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #hud, #keys { position: fixed; left: 16px; pointer-events: none; text-shadow: 0 1px 3px #000a; font-variant-numeric: tabular-nums; }
+  #hud { top: 12px; opacity: .55; }
+  #keys { bottom: 14px; opacity: .8; transition: opacity 1.2s; }
+  #cover { position: fixed; inset: 0; background: #0a0d0c; display: grid; place-items: center; font-size: 15px; transition: opacity 1.4s; pointer-events: none; }
+	#loading {
+		font-variant-numeric: tabular-nums;
+		width: min(430px, 84vw);
+	}
+
+	#loading header,
+	#loading footer,
+	#loading section {
+		align-items: baseline;
+		display: flex;
+		gap: 12px;
+		justify-content: space-between;
+	}
+
+	#loading header,
+	#loading footer {
+		color: #9cafaa;
+		font-size: 12px;
+	}
+
+	#loading section {
+		margin-top: 16px;
+	}
+
+	#say {
+		overflow-wrap: anywhere;
+	}
+
+	#percent {
+		font-size: 29px;
+		font-weight: 400;
+	}
+
+	#track {
+		background: #28332e;
+		height: 4px;
+		margin: 6px 0 15px;
+	}
+
+	#bar {
+		background: #b0d8c8;
+		height: 100%;
+		width: 0;
+	}
+
+	#sting {
+		background: radial-gradient(ellipse at center, transparent 45%, rgba(150, 190, 20, .55) 100%);
+		inset: 0;
+		opacity: 0;
+		pointer-events: none;
+		position: fixed;
+	}
+
+	#elapsed {
+		white-space: nowrap;
+	}
+
+	#workers {
+		border-top: 1px solid #26302c;
+		color: #90aaa0;
+		font-size: 12px;
+		margin-top: 20px;
+		padding-top: 12px;
+	}
+	[hidden] {
+		display: none !important;
+	}
+
+	#mist-deck {
+		border: 0;
+		height: 100%;
+		inset: 0;
+		position: fixed;
+		width: 100%;
+	}
+
+	#mission {
+		background: #0a171be8;
+		border-left: 2px solid #b0d8c8;
+		box-sizing: border-box;
+		color: #e3efe9;
+		max-width: min(440px, calc(100vw - 32px));
+		padding: 10px 16px;
+		pointer-events: none;
+		position: fixed;
+		right: 16px;
+		top: 12px;
+		z-index: 2;
+	}
+
+	#chapter {
+		color: #b0d8c8;
+		font-size: 12px;
+		letter-spacing: .12em;
+	}
+
+	#bearing {
+		display: inline-block;
+		margin-right: .4em;
+	}
+
+	#mission-action {
+		background: #203e3d;
+		border: 1px solid #a8dbcf;
+		color: inherit;
+		cursor: pointer;
+		font: inherit;
+		margin-top: 8px;
+		padding: 4px 12px;
+		pointer-events: auto;
+	}
+</style>
+<body>
+	<aside id="mission" aria-label="雾潮深层任务">
+		<div id="chapter">雾潮深层 · 01 / 上层栈道</div>
+		<span id="bearing" aria-hidden="true" hidden>↑</span><span id="objective">正在进入上层栈道。</span>
+		<div id="dialogue" hidden></div>
+		<div><button id="mission-action" type="button" hidden></button></div>
+	</aside>
+	<div id="world" hidden>
+<canvas id="view"></canvas>
+<div id="sting"></div>
+<div id="hud"></div>
+<div id="keys">WASD 走动 · Shift 快跑 · Ctrl 慢走 · 方向键＋空格 侧翻／后撤步 · 拖动鼠标转视角 · 滚轮远近 · 1 手枪 · 0 空手 · H 换发型 · Esc 自动漫游</div>
+<div id="cover">
+	<div id="loading">
+		<header><span>下层竖井　/　场景加载</span><span id="stage">准备中</span></header>
+		<section><span id="say" role="status">载入引擎</span><strong id="percent">0%</strong></section>
+		<div id="track" role="progressbar" aria-label="总体加载进度" aria-valuenow="0"><div id="bar"></div></div>
+		<footer><span id="detail">读取程序与资源</span><span id="elapsed">0.0 秒</span></footer>
+		<div id="workers">等待渲染器启动</div>
+	</div>
+</div>
+</div>

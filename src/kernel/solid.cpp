@@ -1,6 +1,8 @@
 // Closed shapes: hulls, rays, upright lines, and what of the world has one.
 #include "tessera/kernel/solid.hpp"
 
+#include <unordered_map>
+#include <bit>
 #include <limits>
 #include <map>
 
@@ -119,17 +121,15 @@ double build_hull(const std::vector<V3>& pts, std::vector<V3>& verts, std::vecto
     faces = std::move(next);
   }
 
-  // Compact referenced vertices and compute exact volume & centroid.
+  // Keep the vertices that faces use, in the order they came in, and compute
+  // exact volume & centroid. A hull built of a hull is the same one.
   std::vector<int> remap(pts.size(), -1);
-  for (HullFace& f : faces) {
-    for (uint16_t* id : {&f.a, &f.b, &f.c}) {
-      if (remap[*id] < 0) {
-        remap[*id] = int(verts.size());
-        verts.push_back(pts[*id]);
-      }
-      *id = uint16_t(remap[*id]);
-    }
-  }
+  for (const HullFace& f : faces)
+    for (const uint16_t id : {f.a, f.b, f.c}) remap[id] = 0;
+  for (size_t i = 0; i < pts.size(); ++i)
+    if (remap[i] == 0) remap[i] = int(verts.size()), verts.push_back(pts[i]);
+  for (HullFace& f : faces)
+    for (uint16_t* id : {&f.a, &f.b, &f.c}) *id = uint16_t(remap[*id]);
   double vol = 0;
   V3 com;
   for (const HullFace& f : faces) {
@@ -139,12 +139,17 @@ double build_hull(const std::vector<V3>& pts, std::vector<V3>& verts, std::vecto
   }
   if (vol <= 1e-9) return 0;
   center = com * (1.0 / vol);
+  if (len(center) < 1e-9 * std::cbrt(vol)) center = {};  // about its middle already
   half = {0, 0, 0};
   for (V3& v : verts) {
     v = v - center;
     half.x = std::max(half.x, std::abs(v.x));
     half.y = std::max(half.y, std::abs(v.y));
     half.z = std::max(half.z, std::abs(v.z));
+  }
+  for (HullFace& f : faces) {
+    f.lo = 1e30, f.hi = -1e30;
+    for (const V3& v : verts) f.lo = std::min(f.lo, dot(f.n, v)), f.hi = std::max(f.hi, dot(f.n, v));
   }
   return vol;
 }
@@ -203,6 +208,32 @@ bool Columns::at(double x, double z, double& low, double& high, double* up) cons
   return true;
 }
 
+
+bool leave(const Solid& s, V3& p, double r) {
+  const V3 o = p - s.p;
+  if (len(o) > s.boundRadius() + r) return false;
+  if (s.shape == Solid::Shape::Sphere || s.shape == Solid::Shape::Capsule) {
+    const V3 axis = s.shape == Solid::Shape::Capsule ? s.q.rotate({0, 1, 0}) : V3{}, on = axis * clamp(dot(o, axis), -s.half.y, s.half.y);
+    const V3 out = s.shape == Solid::Shape::Capsule ? o - on : o;
+    const double far = len(out), need = s.half.x + r;
+    if (!(far < need && far > 1e-9)) return false;
+    return p = p + out * ((need - far) / far), true;
+  }
+  const V3 l = s.q.inv_rotate(o);
+  double best = -INFINITY;
+  V3 n;
+  if (s.shape == Solid::Shape::Convex) {
+    for (const HullFace& f : s.faces)
+      if (const double d = dot(f.n, l - s.hull[f.a]) - r; d > best) best = d, n = f.n;
+  } else {
+    const double v[] = {l.x, l.y, l.z}, h[] = {s.half.x, s.half.y, s.half.z};
+    const V3 ways[] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    for (int k = 0; k < 3; ++k)
+      if (const double d = std::abs(v[k]) - h[k] - r; d > best) best = d, n = ways[k] * (v[k] < 0 ? -1. : 1.);
+  }
+  if (best >= 0) return false;
+  return p = p - s.q.rotate(n) * best, true;
+}
 
 double ray(const Solid& s, V3 origin, V3 direction, V3* normal) {
   const V3 o = s.q.inv_rotate(origin - s.p), d = s.q.inv_rotate(direction);
@@ -294,6 +325,20 @@ std::vector<Side> planes(const Solid& s) {
   return planes(flat);
 }
 
+const Hull& hull_of(const std::vector<V3>& pts) {
+  // Bodies are read anew at each step, and by several engines: the same points
+  // give the same hull, so it is built once.
+  static thread_local std::unordered_map<uint64_t, Hull> known;
+  uint64_t key = 1469598103934665603ull;
+  for (const V3& p : pts)
+    for (const double c : {p.x, p.y, p.z}) key = (key ^ std::bit_cast<uint64_t>(c)) * 1099511628211ull, key ^= key >> 29;
+  if (known.size() > 4096) known.clear();
+  Hull& k = known[key];
+  if (!std::equal(pts.begin(), pts.end(), k.of.begin(), k.of.end(), [](const V3& u, const V3& v) { return u.x == v.x && u.y == v.y && u.z == v.z; }))
+    k.volume = build_hull(pts, k.verts, k.faces, k.center, k.half), k.of = pts;
+  return k;
+}
+
 Solid solid_of(const Json& b) {
   auto vec = [](const Json& j) { return V3{j[0].number(), j[1].number(), j[2].number()}; };
   Solid s;
@@ -306,29 +351,57 @@ Solid solid_of(const Json& b) {
     s.shape = Shape::Convex;
     std::vector<V3> pts;
     for (const Json& p : b.get("points").items()) pts.push_back(vec(p));
-    V3 middle;
-    build_hull(pts, s.hull, s.faces, middle, s.half);
-    s.p = s.p + s.q.rotate(middle);
+    const Hull& k = hull_of(pts);
+    s.hull = k.verts, s.faces = k.faces, s.half = k.half, s.p = s.p + s.q.rotate(k.center);
   } else s.half = vec(b.get("size")) * .5;
   return s;
 }
 
-std::vector<Obstacle> buildings(const Context& ctx) {
+namespace {
+
+// The boxes of a building that is hollow, about its own middle. Buildings that
+// are alike share a plan, so each plan is read once.
+const std::vector<std::pair<V3, V3>>& boxes_of(const Json& inside) {
+  static thread_local std::unordered_map<std::string, std::vector<std::pair<V3, V3>>> known;
+  const Json& rows = inside.get("solid");
+  auto [it, added] = known.try_emplace(inside.text("plan", ""));
+  if (!added && it->second.size() == rows.size()) return it->second;
+  it->second.clear();
+  for (const Json& r : rows.items()) it->second.push_back({{r[0].number(), r[1].number(), r[2].number()}, {r[3].number(), r[4].number(), r[5].number()}});
+  return it->second;
+}
+
+std::vector<Obstacle> masonry(const Context& ctx, bool hollow, const std::vector<std::array<double, 4>>* about = nullptr) {
   std::vector<Obstacle> out;
   auto it = ctx.records.find("settlement.sites");
   if (it == ctx.records.end()) return out;
+  std::unordered_map<int, const Json*> inside;
+  if (auto rooms = ctx.records.find("settlement.rooms"); hollow && rooms != ctx.records.end())
+    for (const Json& r : rooms->second.items()) inside[r.integer("site", -1)] = &r;
   int id = 0;
   for (const Json& site : it->second.items()) {
     const double x = site.num("x", 0), z = site.num("z", 0), yaw = site.num("yaw", 0), ground = ctx.height(x, z);
     const double c = std::cos(yaw), s = std::sin(yaw), tall = site.get("facade").num("height", 3 * site.num("floors", 1));
     const Rotation q{{0, std::sin(yaw * .5), 0}, std::cos(yaw * .5)};
+    auto open = inside.find(id);
+    if (about && open != inside.end()) {
+      const double r = std::hypot(site.num("w", 0), site.num("d", 0)) / 2 + 1;
+      if (std::none_of(about->begin(), about->end(), [&](const auto& a) { return a[0] < x + r && a[2] > x - r && a[1] < z + r && a[3] > z - r; })) open = inside.end();
+    }
+    if (open != inside.end())
+      for (const auto& [at, half] : boxes_of(*open->second)) {
+        Obstacle o;
+        o.id = id, o.solid.q = q, o.solid.half = half;
+        o.solid.p = {x + c * at.x + s * at.z, ground + at.y, z - s * at.x + c * at.z};
+        out.push_back(o);
+      }
     auto wing = [&](double u, double v, double w, double d, double h, double ridge, bool along, bool hipped) {
       Obstacle o;
       o.id = id;
       o.solid.q = q;
       o.solid.p = {x + c * u + s * v, ground + h * .5, z - s * u + c * v};
       o.solid.half = {w * .5, h * .5, d * .5};
-      out.push_back(o);
+      if (open == inside.end()) out.push_back(o);
       if (ridge < h + .05) return;
       // The roof: four eaves and the two ends of the ridge.
       const double l = along ? w : d, a = along ? d : w, end = hipped ? std::max(.05, (l - a) / 2) : l / 2;
@@ -353,6 +426,12 @@ std::vector<Obstacle> buildings(const Context& ctx) {
   }
   return out;
 }
+
+}  // namespace
+
+std::vector<Obstacle> buildings(const Context& ctx) { return masonry(ctx, true); }
+std::vector<Obstacle> buildings(const Context& ctx, const std::vector<std::array<double, 4>>& about) { return masonry(ctx, true, &about); }
+std::vector<Obstacle> footprints(const Context& ctx) { return masonry(ctx, false); }
 
 int indoors(const std::vector<Obstacle>& walls, double x, double z) {
   for (const Obstacle& o : walls) {

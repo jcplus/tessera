@@ -1,0 +1,25 @@
+{
+  "size": 65,
+  "seed": 5,
+  "step_s": 0.1,
+  "sample_s": 0.5,
+  "hazard_s": 34,
+  "end_s": 74,
+  "river": {"x": 32, "half_width": 8, "bank_height": 4, "cut": 3.2, "initial_level": 2.8},
+  "road": {"class": "road", "path": [[9, 32], [55, 32]]},
+  "walking_query": {"from": [10, 32], "to": [54, 32], "mover": "foot"},
+  "rain_gauge": [10, 12],
+  "upstream_gauge": [32, 26],
+  "day": {"hour": 11, "time_scale": 0, "rain": 0, "wind_speed": 3, "temperature": 17},
+  "villagers": {"per_home": 4, "max": 16, "seed": 7},
+  "buildings": [
+    {"mode": "single", "type": "house", "x": 14, "z": 21, "yaw": 0, "rooms": true},
+    {"mode": "single", "type": "house", "x": 20, "z": 43, "yaw": 180, "rooms": true},
+    {"mode": "single", "type": "shop", "x": 48, "z": 21, "yaw": 0, "rooms": true},
+    {"mode": "single", "type": "barn", "x": 53, "z": 43, "yaw": 180, "rooms": true}
+  ],
+  "obstacle": {"size": [2, 2, 2], "position": [18, 5, 32], "material": "stone"},
+  "storm": {"rain": 1, "rain_kind": "steady", "cloud": 1},
+  "inflow": {"x": 32, "z": 9, "kind": "source", "rate": 10},
+  "fire": {"kind": "bonfire", "x": 43, "z": 31, "radius": 2, "detail": 0.25, "seconds": 16}
+}

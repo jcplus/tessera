@@ -396,6 +396,75 @@ std::vector<Frame> on_the_spot(const Mover& m, const std::string& clip, int fram
   return out;
 }
 
+// Out of the way: over the shoulder to a side or ahead, or a leap back. The
+// body as a whole goes where its place goes; here are its turns about its own
+// middle and how high that is, with its lowest part on the ground.
+struct Dodge {
+  const char* name;
+  double seconds;
+  V3 over;  // the way it rolls over, nought for a leap
+};
+constexpr int kDodge = 26;
+const std::vector<Dodge>& dodges() {
+  static const std::vector<Dodge> t{{"roll_left", .72, {1, 0, 0}}, {"roll_right", .72, {-1, 0, 0}}, {"roll_ahead", .72, {0, 0, 1}}, {"backstep", .6, {}}};
+  return t;
+}
+std::vector<Frame> dodging(const Mover& m, const Dodge& how) {
+  std::vector<Frame> out;
+  const double s = m.size();
+  const bool rolls = len(how.over) > 0;
+  std::vector<V3> skin, normal;
+  const auto middle = [&] {
+    V3 c;
+    for (const V3& p : skin) c = c + p * (1 / double(skin.size()));
+    return c;
+  };
+  m.skin(m.place(m.standing()), skin, normal);
+  const V3 stood = middle();
+  for (int i = 0; i < kDodge; ++i) {
+    const double p = double(i) / (kDodge - 1);
+    Mover::Pose x = m.standing();
+    const auto set = [&](const std::string& name, double v) {
+      if (const int k = m.dof(name); k >= 0) x[size_t(k)] = clamp(x[size_t(k)] + v, m.dofs()[size_t(k)].lo, m.dofs()[size_t(k)].hi);
+    };
+    double turned = 0, up = 0;
+    if (rolls) {
+      const double tuck = soft(p / .2) * (1 - soft((p - .74) / .26)), side = how.over.x;
+      turned = kTau * soft((p - .06) / .74);
+      set("lumbar.flexion", .35 * tuck), set("waist.flexion", .3 * tuck), set("thorax.flexion", .25 * tuck), set("neck.flexion", .45 * tuck), set("head.flexion", .35 * tuck);
+      for (int k = 0; k < 2; ++k) {
+        const std::string t = k ? "_r" : "_l";
+        // The leg on the side it goes to folds first; the other pushes.
+        const double first = side == 0 ? 1 : (k == 0) == (side > 0) ? 1 : .86;
+        set("hip" + t + ".flexion", 1.95 * tuck * first), set("knee" + t + ".flexion", 2.15 * tuck * first), set("ankle" + t + ".flexion", .15 * tuck);
+        set("shoulder" + t + ".flexion", 1.0 * tuck), set("shoulder" + t + ".abduction", .25 * tuck), set("elbow" + t + ".flexion", 1.75 * tuck);
+      }
+    } else {
+      // Down, off both feet with the trunk ahead of them, and caught by the knees.
+      const double down = soft(p / .16) * (1 - soft((p - .18) / .14)), air = std::sin(M_PI * clamp((p - .2) / .42, 0, 1)), lands = soft((p - .56) / .1) * (1 - soft((p - .7) / .3)), low = std::max(down, lands);
+      up = .13 * s * air;
+      set("pelvis.flexion", .22 * low + .12 * air), set("lumbar.flexion", .14 * low), set("waist.flexion", .12 * low), set("neck.flexion", -.12 * low);
+      for (int k = 0; k < 2; ++k) {
+        const std::string t = k ? "_r" : "_l";
+        set("hip" + t + ".flexion", .95 * low + (k ? .75 : .35) * air), set("knee" + t + ".flexion", 1.25 * low + (k ? .95 : .55) * air), set("ankle" + t + ".flexion", .42 * low - .35 * air);
+        set("shoulder" + t + ".flexion", -.35 * down + .75 * air + .5 * lands), set("shoulder" + t + ".abduction", .5 * air + .3 * low), set("elbow" + t + ".flexion", .5 * low + .7 * air);
+      }
+    }
+    m.skin(m.place(x), skin, normal);
+    const V3 hub = m.place(x).at[0];
+    const Q by = how.over.x != 0 ? roll(-turned * how.over.x) : pitch(turned * how.over.z);
+    double least = 1e9;
+    for (V3& q : skin) q = hub + turn(by, q - hub), least = std::min(least, q.y);
+    const V3 c = middle();
+    Frame f = m.frame(x);
+    f.rot[0] = by * f.rot[0];
+    // Its middle stays over its place.
+    f.root = f.root + V3{(stood.x - c.x), up - least, (stood.z - c.z)};
+    out.push_back(std::move(f));
+  }
+  return out;
+}
+
 }  // namespace
 
 Going going_of(const Design& d, double speed) {
@@ -411,11 +480,25 @@ Going going_of(const Design& d, double speed) {
   return o;
 }
 
+Soles soles_of(const Design& d, const std::string& clip) {
+  if (d.type != "biped") throw Error("only a biped has soles");
+  const auto m = mover_of(d);
+  const Mover::Foot& f = m->foot[0];
+  const V3 home = m->home(m->bone("foot_l"));
+  const double back = f.heel.z, front = f.ball.z + f.tip.z;
+  Soles o;
+  o.length = front - back, o.width = .38 * o.length, o.apart = std::fabs(home.x), o.ahead = home.z + (back + front) / 2;
+  for (const Named& g : table())
+    if (clip == g.name) o.ahead += manner_of(d, g, m->leg()).ahead - home.z;
+  return o;
+}
+
 std::vector<ClipSpec> moving_clips(const Design& d) {
   const double root = std::sqrt(kG * stature_of(d));
   std::vector<ClipSpec> out{{"idle", 4, 24}};
   for (const Named& g : table()) out.push_back({g.name, stride_at(d, g) / (g.speed * root), kFrames});
   out.push_back({"work", 1.6, 16}), out.push_back({"wave", 1.2, 16}), out.push_back({"sit", 4, 8});
+  for (const Dodge& g : dodges()) out.push_back({g.name, g.seconds, kDodge});
   return out;
 }
 
@@ -431,6 +514,8 @@ const std::vector<Frame>* moving_frames(const Design& d, const std::string& clip
   std::vector<Frame> f;
   for (const Named& g : table())
     if (clip == g.name) f = Walk(*m, manner_of(d, g, m->leg())).frames();
+  for (const Dodge& g : dodges())
+    if (clip == g.name) f = dodging(*m, g);
   if (f.empty())
     for (const ClipSpec& c : moving_clips(d))
       if (c.name == clip) f = on_the_spot(*m, clip, c.frames);

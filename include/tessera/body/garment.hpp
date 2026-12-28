@@ -22,8 +22,10 @@ struct Garment {
   std::string fabric = "cotton";
   uint32_t color = 0x8a2f24;
   double length = 1, width = 1;  // against the usual cut
+  bool pleated = false;  // skirt only
+  double patches = 0, soiled = 0;  // 0..1: how much of it is mended, how dirty it is
 };
-Garment read_garment(const Json& j);  // {kind, fabric, color, length, width}; throws on what it does not know
+Garment read_garment(const Json& j);  // {kind, fabric, color, length, width, pleated, patches, soiled}; throws on what it does not know
 std::vector<Garment> read_garments(const Json& list);
 Json describe(const Garment& g);
 Json describe_garments();  // kinds with their usual sizes, and fabrics with what they are made of

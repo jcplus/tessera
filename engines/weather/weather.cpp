@@ -14,6 +14,7 @@
 #include <cmath>
 #include <map>
 
+#include "flurry.hpp"
 #include "weather.hpp"
 
 namespace tessera {
@@ -24,7 +25,7 @@ using namespace weather;
 constexpr double kSnowPerMm = .005;  // metres of snow that hold a millimetre of water
 constexpr double kSunlight = 1368;   // W/m2 above the air
 
-const char* kFields[] = {"hour", "day_of_year", "cloud", "rain", "temperature", "wind_speed", "wind_dir", "humidity", "fog", "lightning"};
+const char* kFields[] = {"hour", "day_of_year", "cloud", "rain", "temperature", "wind_speed", "wind_dir", "humidity", "fog", "ice", "lightning"};
 
 class Weather : public Engine {
  public:
@@ -35,10 +36,10 @@ class Weather : public Engine {
     d["name"] = "weather";
     d["version"] = kVersion;
     d["summary"] = "Weather that follows the climate of the place: dry and wet spells, drizzle, steady rain, showers, thunderstorms with lightning, snow, fog, wind shaped by the land, snow cover, light.";
-    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "planet.state", "hydro.depth", "hydro.surface", "settlement.roof", "settlement.edge", "flora.instances", "game clock"});
+    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "planet.state", "hydro.depth", "hydro.surface", "settlement.roof", "settlement.edge", "stone.face", "flora.instances", "terrain.drifts", "game clock"});
     declare(d, R"J({
       "weather.state":{"kind":"object","for":"engines","holds":{"hour":"0..24","day_of_year":"from 1","season":"id","temperature":"degC at height 0","cloud":"0..1",
-        "rain":"0..1","humidity":"0..1","wind_speed":"m/s","wind_dir":"way it blows, radians in map axes","fog":"0..1","kind":"id of the weather",
+        "rain":"0..1","humidity":"0..1","wind_speed":"m/s","wind_dir":"way it blows, radians in map axes","fog":"0..1","ice":"crystals of ice in the air, 0..1","kind":"id of the weather",
         "mm_per_hour":"rain or snow over the region, as water","snowing":"true | false","time":"game seconds","time_scale":"game seconds per simulated second",
         "wind":"[x,z] m/s","rain_mm_per_hour":"liquid rain on the map","rain_rate":"the same in m per simulated second",
         "clouds":"{type, base m, thickness m, cover 0..1, visible, seed, offset [x,z] m}","gusts":"{gone: m the wind has run}",
@@ -60,7 +61,7 @@ class Weather : public Engine {
     Json& o = d["ops"];
     o["reset"] = op_spec("Restart the clock and the weather; clears snow and pinned fields.", Json::parse(R"({"hour":"0..24, default 9","day_of_year":"1..365, default 120","time_scale":"game seconds per simulated second, default 60","seed":"weather seed, default world seed"})"));
     o["set"] = op_spec("Pin fields; give a field the value \"auto\" to release it. Also sets rain_kind, time_scale and clouds_visible.",
-                       Json::parse(R"({"hour":"0..24","day_of_year":"1..365","cloud":"0..1","rain":"precipitation 0..1; 1 is 12 mm per hour, over the region","rain_kind":"how rain falls: drizzle | steady | shower (moving shafts) | auto","temperature":"deg C at height 0","wind_speed":"m/s","wind_dir":"radians, direction the wind blows towards","humidity":"0..1","fog":"0..1","lightning":"flashes a minute within 3.5 km, 0..15","time_scale":"game seconds per simulated second","clouds_visible":"bool"})"));
+                       Json::parse(R"({"hour":"0..24","day_of_year":"1..365","cloud":"0..1","rain":"precipitation 0..1; 1 is 12 mm per hour, over the region","rain_kind":"how rain falls: drizzle | steady | shower (moving shafts) | auto","temperature":"deg C at height 0","wind_speed":"m/s","wind_dir":"radians, direction the wind blows towards","humidity":"0..1","fog":"0..1","ice":"ice crystals in the air, 0..1: a ring about the sun and thin high streaks","lightning":"flashes a minute within 3.5 km, 0..15","time_scale":"game seconds per simulated second","clouds_visible":"bool"})"));
     o["advance"] = op_spec("Advance the clock in coarse steps, also snow cover.", Json::parse(R"({"hours":"game hours, default 1"})"));
     o["forecast"] = op_spec("The coming hours, as they will be unless fields are pinned or the place changes.", Json::parse(R"({"hours":"default 24","step":"hours between entries, default 3"})"));
     o["climate"] = op_spec("Monthly means of the place: temperatures, rain in mm, wet days, cloud, humidity, wind. With years, the same counted from that many generated years.",
@@ -111,7 +112,7 @@ class Weather : public Engine {
           ctx.clock.set(ctx.clock.hour(), clamp(x, 1, ctx.clock.year_days));
           continue;
         }
-        if (std::string(f) == "cloud" || std::string(f) == "rain" || std::string(f) == "humidity" || std::string(f) == "fog") x = clamp(x, 0, 1);
+        if (std::string(f) == "cloud" || std::string(f) == "rain" || std::string(f) == "humidity" || std::string(f) == "fog" || std::string(f) == "ice") x = clamp(x, 0, 1);
         if (std::string(f) == "lightning") x = clamp(x, 0, 15);
         if (std::string(f) == "wind_speed") x = clamp(x, 0, 60);
         if (std::string(f) == "temperature") x = clamp(x, -60, 60);
@@ -166,7 +167,13 @@ class Weather : public Engine {
   }
 
   void present(Context& ctx, Scene& scene) override {
-    if (scene.wants("raindrop") || scene.wants("snowflake")) precipitation(ctx, scene);
+    if (frozen(s_.temperature) < .5) {
+      if (scene.wants("raindrop")) rainfall(ctx, scene);
+    } else {
+      const Tops top(ctx);
+      flakes(ctx, flurry(ctx), top, [&](double x, double y, double z) { return hard_at(x, y, z); }, scene);
+    }
+    spindrift(ctx, flurry(ctx), scene);
     if (scene.wants("weather.splash") || scene.wants("weather.ripple")) splashes(ctx, scene);
     channel(ctx, scene);
   }
@@ -199,6 +206,7 @@ class Weather : public Engine {
 
  private:
   struct Now : Moment {
+    double ice = 0;
     double rain = 0, wind_x = 0, wind_z = 0;  // rain: 0..1, how hard it looks
   } s_;
   struct Cloud {
@@ -427,39 +435,39 @@ class Weather : public Engine {
   }
   double hard_at(double x, double y, double z) const { return showers_.moving() ? hardness(s_.mm_per_hour * showers_.at(x, y, z)) : s_.rain; }
 
-  // Rain streaks or snow flakes over the map, moved by the clock. Each falls
-  // along a straight line with the wind until it meets a roof, the ground or
-  // water.
-  void precipitation(const Context& ctx, Scene& scene) const {
+  // Snow in the air at the moment.
+  Flurry flurry(const Context& ctx) const {
+    Flurry f;
+    f.clock = shown(ctx), f.hard = s_.rain, f.speed = s_.wind, f.seed = seed_ ^ 0x9e37u;
+    f.way_x = std::cos(s_.toward), f.way_z = std::sin(s_.toward), f.gone_x = showers_.sail_x / 2, f.gone_z = showers_.sail_z / 2;
+    f.loose = eased((1 - s_.temperature) / 3);  // thawing snow sticks together
+    return f;
+  }
+
+  // Rain streaks over the map, moved by the clock. Each falls along a straight
+  // line with the wind until it meets a roof, the ground or water.
+  void rainfall(const Context& ctx, Scene& scene) const {
     if (s_.rain <= .02) return;
-    const bool snow = frozen(s_.temperature) >= .5;
-    V3 along = lean();
-    if (snow) {  // flakes drift more, and whirl up again
-      const double k = len(along) * kDropFall / 1.1 * .5;
-      along = along * (std::min(k, 2.5) / std::max(1e-9, len(along)));
-    }
+    const V3 along = lean();
     MeshBuilder b;
-    const double white[3] = {.92, .94, 1}, blue[3] = {.62, .7, .82};
-    const double half = snow ? .1 : .6, wide = snow ? .1 : .035;
-    const V3 tilt = snow ? V3{0, 0, 0} : along * half;
+    const double blue[3] = {.62, .7, .82}, half = .6, wide = .035;
+    const V3 tilt = along * half;
     for (double a : {0.0, M_PI / 2}) {  // two crossed faces
       const double ux = std::cos(a) * wide, uz = std::sin(a) * wide;
-      const double* c = snow ? white : blue;
-      b.vertex(tilt.x - ux, -half, tilt.z - uz, c), b.vertex(tilt.x + ux, -half, tilt.z + uz, c);
-      b.vertex(ux - tilt.x, half, uz - tilt.z, c), b.vertex(-ux - tilt.x, half, -uz - tilt.z, c);
+      b.vertex(tilt.x - ux, -half, tilt.z - uz, blue), b.vertex(tilt.x + ux, -half, tilt.z + uz, blue);
+      b.vertex(ux - tilt.x, half, uz - tilt.z, blue), b.vertex(-ux - tilt.x, half, -uz - tilt.z, blue);
     }
     for (uint32_t q = 0; q < 2; ++q) b.m.indices.insert(b.m.indices.end(), {q * 4, q * 4 + 1, q * 4 + 2, q * 4, q * 4 + 2, q * 4 + 3});
-    Mesh m = b.done(snow ? "snowflake" : "raindrop");
+    Mesh m = b.done("raindrop");
     m.double_sided = true, m.casts_shadow = false;
-    const std::string id = m.name;
     scene.add(std::move(m));
-    auto& list = scene.instances[id];
+    auto& list = scene.instances["raindrop"];
     const int n = ctx.n, count = int(std::min(2400.0, n * n * .08));
-    const double t = shown(ctx), fall = snow ? 1.1 : kDropFall, span = 26;
+    const double t = shown(ctx), span = 26;
     const Tops top(ctx);
     const uint32_t key = seed_ ^ 0x9e37u;
     for (int i = 0; i < count; ++i) {
-      const double ran = t * fall / span + dice(key, uint32_t(i) * 8), round = std::floor(ran);
+      const double ran = t * kDropFall / span + dice(key, uint32_t(i) * 8), round = std::floor(ran);
       const uint32_t turn = key + uint32_t(int64_t(round)) * 7919u;  // falls somewhere else every time
       const double up = (1 - ran + round) * span, x = dice(turn, uint32_t(i) * 8 + 1) * (n - 1), z = dice(turn, uint32_t(i) * 8 + 2) * (n - 1);
       const double foot = ctx.height(x, z);
@@ -477,7 +485,6 @@ class Weather : public Engine {
       if (landed) continue;
       Instance in;
       in.x = float(px), in.z = float(pz), in.y = float(foot + up);
-      if (snow) in.yaw = float(dice(turn, uint32_t(i) * 8 + 3) * 6.28);
       list.push_back(in);
     }
   }
@@ -595,6 +602,8 @@ class Weather : public Engine {
     if (s_.rain > 0 && (pins_.count("rain") || falls_as_ != Rain::none)) s_.cloud = std::max(s_.cloud, s_.kind == Rain::shower ? .85 : .97);
     s_.humidity = pinned("humidity", s_.humidity), s_.cloud = pinned("cloud", s_.cloud);
     s_.temperature = pinned("temperature", s_.temperature), s_.fog = pinned("fog", s_.fog);
+    // In still damp frost the air glitters; heavy cloud and falling snow hide it.
+    s_.ice = pinned("ice", s_.rain > 0 ? 0 : eased((-2 - s_.temperature) / 12) * eased((s_.humidity - .4) / .3) * eased((.75 - s_.cloud) / .3));
     s_.wind = pinned("wind_speed", s_.wind), s_.toward = pinned("wind_dir", s_.toward);
     s_.wind_x = std::cos(s_.toward) * s_.wind, s_.wind_z = std::sin(s_.toward) * s_.wind;
   }
@@ -842,7 +851,7 @@ class Weather : public Engine {
     Json o = Json::object();
     o["hour"] = ctx.clock.hour(), o["day_of_year"] = ctx.clock.day_of_year(), o["season"] = season(ctx);
     o["temperature"] = s_.temperature, o["cloud"] = s_.cloud, o["rain"] = s_.rain, o["humidity"] = s_.humidity;
-    o["wind_speed"] = s_.wind, o["wind_dir"] = s_.toward, o["fog"] = s_.fog;
+    o["wind_speed"] = s_.wind, o["wind_dir"] = s_.toward, o["fog"] = s_.fog, o["ice"] = s_.ice;
     o["kind"] = kind(), o["mm_per_hour"] = s_.mm_per_hour;
     o["snowing"] = s_.rain > 0 && frozen(s_.temperature) >= .5;
     return o;

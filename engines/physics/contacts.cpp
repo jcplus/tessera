@@ -112,8 +112,9 @@ Bodies bystanders(const Context& ctx, const Bodies& bodies, double dt) {
 }
 
 void wade(const Context& ctx, const WaterSurface& top, const Body& b, const Body& was, double dt, Meetings& meetings, Splashes& splashes) {
-  const double up = b.extent({0, -1, 0}), tall = b.most().y - b.least().y, far = length(b.p - was.p);
+  const double far = length(b.p - was.p);
   if (far < 4 && clear_of(top, b) && clear_of(top, was)) return;
+	const double up = b.extent({0, -1, 0}), tall = b.most().y - b.least().y;
   double level = level_at(ctx, top, b.p.x, b.p.z), into = 0;
   V n{0, 1, 0};
   V at{b.p.x, level, b.p.z};

@@ -327,6 +327,38 @@ float lamp_clear(float m[16], vec3 p, vec3 target) {
   return open;
 }
 
+// Share of its light that a beam sends off at the cosine c from its middle: a
+// bright middle and a weak even light about it that ends at `spill`.
+float sends(float c, float hot, float spill) {
+  if (spill <= 0) return 1;
+  float a = acos(clamp(c, -1.0, 1.0)), e = clamp((spill - a) / (spill * 0.12), 0.0, 1.0);
+  return 0.95 * exp2(-a * a / (hot * hot)) + 0.05 * e * e * (3 - 2 * e);
+}
+
+// Whether the light of a lamp at `lp` gets to a point, from the table of what
+// stands about it, between the two nearest of its directions.
+float table_clear(int at, vec3 p, vec3 n, vec3 lp, float reach) {
+  float x = p.x - lp.x, z = p.z - lp.z, away = sqrt(x * x + z * z);
+  // Off the surface, and off one that stands by as much as two directions lie apart.
+  float off = 0.03 + 0.0065 * away, y = p.y + n.y * 0.03 - lp.y;
+  x = x + n.x * off, z = z + n.z * off, away = sqrt(x * x + z * z);
+  int along = int(away / reach * 128);
+  if (along >= 128) return 1;
+  float turn = atan(z, x) * 162.9746617 + 1023.5, way = floor(turn), soft = 0.02 + 0.004 * away;
+  int a = int(way) % 1024, b = (a + 1) % 1024;
+  int ka = at + (a * 128 + along) * 2, kb = at + (b * 128 + along) * 2;
+  if (along < 127 && away > around[ka + 1] + 0.01) ka = ka + 2;
+  if (along < 127 && away > around[kb + 1] + 0.01) kb = kb + 2;
+  float over_a = y - around[ka] * away, over_b = y - around[kb] * away;
+  return mix(smoothstep(-soft, 0.0, over_a), smoothstep(-soft, 0.0, over_b), turn - way);
+}
+
+// Whether a point lies in the room that holds the light of a lamp.
+bool in_room(device const float* r, vec3 p) {
+  float x = p.x - r[0], y = p.y - r[1], z = p.z - r[2];
+  return abs(r[6] * x - r[7] * z) <= r[3] && abs(y) <= r[4] && abs(r[7] * x + r[6] * z) <= r[5];
+}
+
 // Light of the lamps about a point on what lies there, occluded by walls in the overhead map.
 vec3 lamplight(float m[16], vec3 p, vec3 n) {
   vec3 sum = vec3(0, 0, 0);
@@ -347,8 +379,12 @@ vec3 lamplight(float m[16], vec3 p, vec3 n) {
     vec3 face = vec3(around[k + 7], around[k + 8], around[k + 9]);
     float gets = max((dot(n, to) / far + 0.12) / 1.12, 0.0);
     if (dot(face, face) > 0.5) gets = gets * max(-dot(face, to) / far, 0.0);
+    if (around[k + 14] > 0) gets = gets * sends(-(around[k + 10] * to.x + around[k + 11] * to.y + around[k + 12] * to.z) / far, around[k + 13], around[k + 14]);
     if (gets <= 0) continue;
-    float vis = d > 1.5 ? lamp_clear(m, p0, lp) : 1.0;
+    float vis = 1;
+    if (around[k + 18] > 0 && !in_room(q + k + 15, p)) continue;
+    if (around[k + 23] > 0) vis = table_clear(int(around[k + 23]), p, n, lp, around[k + 3]);
+    else if (around[k + 18] <= 0 && d > 1.5) vis = lamp_clear(m, p0, lp);
     sum = sum + vec3(around[k + 4], around[k + 5], around[k + 6]) * (gets * vis * fade * fade / (d + 0.5));
   }
   return sum;
@@ -420,8 +456,12 @@ vec4 shine(float m[16], vec3 p, vec3 n, vec3 view, float away, float film,
         vec3 h = normalize(ldir + view);
         float c = clamp(dot(w, h), 0.0, 1.0), a = 0.006 + 2 * rough, e = 1 - c * c + a * c * c;
         float spec = amount * (0.02 + 0.98 * pow(1 - clamp(dot(view, h), 0.0, 1.0), 5.0)) * min(6.0, a / (4 * e * e * max(max(lup, dot(w, view)), 0.1)));
+        if (around[k + 14] > 0) spec = spec * sends(-(around[k + 10] * to.x + around[k + 11] * to.y + around[k + 12] * to.z) / far, around[k + 13], around[k + 14]);
         if (spec < 0.002) continue;
-        float vis = d > 1.5 ? lamp_clear(m, p0, lp) : 1.0;
+        if (around[k + 18] > 0 && !in_room(q + k + 15, p)) continue;
+        float vis = 1;
+        if (around[k + 23] > 0) vis = table_clear(int(around[k + 23]), p, n, lp, around[k + 3]);
+        else if (around[k + 18] <= 0 && d > 1.5) vis = lamp_clear(m, p0, lp);
         light = light + vec3(around[k + 4], around[k + 5], around[k + 6]) * (spec * vis * fade * fade / (d + 0.5));
       }
     }

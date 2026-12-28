@@ -247,7 +247,7 @@ struct Shape {
   std::vector<double> bones;  // change of each bone's length, as a share of it
   std::vector<double> body, face;
   double head_wide = 1, head_tall = 1, hand = 1, foot = 1;
-  double eyes = 1, young = 0;
+  double eyes = 1, young = 0, nose = 1, mouth = 1, jaw = 1, chin = 1, cheek = 0;
 };
 
 // Bones between a joint and the root, for the left side.
@@ -293,7 +293,7 @@ V3 flesh(const Base& b, const Shape& s, int v) {
 // `rest` is the place on the standard body.
 V3 settle(const Base& b, const Shape& s, const Frames& at, V3 rest, bool ball, const std::array<double, 3>& z, V3 p) {
   if (z[0] > 0) {
-    if (s.young != 0) {
+    {
       // A small child: big eyes, a short nose and jaw under a full forehead. A
       // little of it softens a face, less than none hardens it.
       const V3 up = at.head - b.joint[size_t(b.head)].at;
@@ -302,13 +302,21 @@ V3 settle(const Base& b, const Shape& s, const Frames& at, V3 rest, bool ball, c
       const double low = std::clamp((eye.y - .012 - rest.y) / .07, 0.0, 1.2) * front;
       p.y += low * y * .014, p.x *= 1 - .07 * y * low, p.z -= y * low * .007;
       const V3 cheek{std::fabs(rest.x) - .043, rest.y - 1.560, rest.z - .088};
-      const double full = y * .0045 * std::exp(-dot(cheek, cheek) / (.022 * .022));
+      const double full = (y * .0045 + s.cheek) * std::exp(-dot(cheek, cheek) / (.022 * .022));
       p.x += full * .7, p.z += full * .7;
       const double dn = len(rest - (tip - V3{0, 0, .008}));
-      p = scaled_about(p, tip + up - V3{0, -.004, .026}, V3{1, 1, 1} * (1 - .52 * y), std::exp(-std::pow(dn / .024, 4)));
+      p = scaled_about(p, tip + up - V3{0, -.004, .026}, V3{1, 1, 1} * ((1 - .52 * y) * s.nose), std::exp(-std::pow(dn / .024, 4)));
       const V3 off = rest - eye;
       const double de = std::sqrt(off.x * off.x + off.y * off.y);
       p = scaled_about(p, eye + up, V3{1, 1, 1} * s.eyes, ball ? 1 : std::exp(-std::pow(de / .021, 4)) * front);
+      if (!ball) {
+        // The mouth, the jaw and the chin, each about its own place.
+        const double lips = std::exp(-std::pow(len(rest - V3{0, 1.534, .140}) / .034, 4));
+        p = scaled_about(p, V3{0, 1.534, .134} + up, {s.mouth, 1 + .5 * (s.mouth - 1), 1}, lips);
+        const double wide = eased(std::clamp((1.585 - rest.y) / .055, 0.0, 1.0)) * std::clamp((rest.z + .06) / .06, 0.0, 1.0) * z[0];
+        p.x *= 1 + (s.jaw - 1) * wide;
+        p.y -= (s.chin - 1) * .024 * eased(std::clamp((1.526 - rest.y) / .034, 0.0, 1.0)) * front * z[0];
+      }
     }
     p = scaled_about(p, at.head, {s.head_wide, s.head_tall, s.head_wide}, z[0]);
   }
@@ -501,7 +509,7 @@ Shape fit(const Base& b, const Figure& f, double& scale, std::array<double, kMea
   s.head_wide = f.want[kHead] / (scale * plain[kHead]);
   s.head_tall = f.head_tall / (scale * (b.rest[size_t(b.crown)].y - b.rest[size_t(b.chin)].y));
   s.hand = f.hands.x, s.foot = std::clamp(f.want[kFoot] / (scale * plain[kFoot]), .7, 1.4);
-  s.eyes = f.eyes, s.young = f.young;
+  s.eyes = f.eyes, s.young = f.young, s.nose = f.nose, s.mouth = f.mouth, s.jaw = f.jaw, s.chin = f.chin, s.cheek = f.cheek;
   for (size_t i = 0; i < f.face.size() && i < s.face.size(); ++i) s.face[i] = f.face[i];
 
   const Reader r(b, s);
@@ -560,7 +568,7 @@ int bone_named(const Base& b, const char* n) {
   return -1;
 }
 
-std::shared_ptr<const Human> make(const Figure& f) {
+std::shared_ptr<const Human> make(const Figure& f, bool portrait) {
   const Base& b = base();
   auto out = std::make_shared<Human>();
   Human& h = *out;
@@ -705,6 +713,19 @@ std::shared_ptr<const Human> make(const Figure& f) {
     bent[size_t(j)] = q;
     stood[size_t(j)] = J.parent < 0 ? joints[size_t(j)] : stood[size_t(J.parent)] + turn(bent[size_t(J.parent)], joints[size_t(j)] - joints[size_t(J.parent)]);
   }
+	// Move the head frame and its children together before skinning so that the
+	// scalp, hair collision shell and face turn about the same lowered pivot.
+	if (portrait) {
+		const size_t head = id("head");
+		const double span = stood[head].y-stood[id("neck")].y;
+		h.headDrop = std::min(.038*h.scale, .48*std::max(0.,span));
+		for (int j=0; j<b.joints; ++j)
+			for (int k=j; k>=0; k=b.joint[size_t(k)].parent)
+				if (size_t(k)==head) {
+					stood[size_t(j)].y -= h.headDrop;
+					break;
+				}
+	}
   double ground = 1e9;
   for (auto* side : {&half[0], &half[1], &inner})
     for (Point& p : *side) {
@@ -821,7 +842,7 @@ std::shared_ptr<const Human> human_of(const Design& d) {
     auto it = made.find(key);
     if (it != made.end()) return it->second;
   }
-  auto h = make(figure_of(d));
+  auto h = make(figure_of(d), d.get("sex") == 1 && d.get("female_base") >= .5);
   std::lock_guard<std::mutex> g(lock);
   if (made.size() > 256) made.clear();
   return made.emplace(key, h).first->second;

@@ -13,6 +13,7 @@
 #include "climb.hpp"
 #include "lichen.hpp"
 #include "tessera/plant/climber.hpp"
+#include "tessera/plant/laden.hpp"
 #include "tessera/plant/plant.hpp"
 #include "turf.hpp"
 
@@ -165,9 +166,11 @@ class Flora : public Engine {
     d["name"] = "flora";
     d["version"] = kVersion;
     d["summary"] = "Vegetation placement by species mix, density, clustering and site rules.";
-    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "hydro.depth", "hydro.wetness", "settlement.sites", "settlement.roads", "stone.instances", "stone.face", "settlement.edge", "planet.state", "weather.state", "weather.temperature", "weather.snow", "weather.wind", "fire.fires", "people.agents", "fauna.animals", "fauna.riders", "physics.bodies", "game clock"});
+    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "hydro.depth", "hydro.wetness", "settlement.sites","settlement.rooms", "settlement.roads", "stone.instances", "stone.face", "settlement.edge", "planet.state", "weather.state", "weather.temperature", "weather.snow", "weather.wind", "fire.fires", "people.agents", "fauna.animals", "fauna.riders", "physics.bodies", "physics.poses", "game clock"});
     declare(d, R"J({
       "flora.instances":{"kind":"rows","for":"engines","holds":["kind, index into kinds","x, m","z, m","height, m"],"when":"every operation, growth and burning"},
+      "flora.shed":{"kind":"rows","for":"engines","holds":["number, one more each time","x of the root of the bough, m","y, m","z, m","the way it points, radians in map axes","its length, m","how much snow it carried, 1 a usual load"],
+        "when":"in the tick in which snow slides off boughs; absent after"},
       "flora.turf":{"kind":"channel","for":"engines","holds":["cover asked for, share of the ground seen from above","height, m","dry, 0 green .. 1 straw","flowers, share seen from above"],"range":[0,2],"when":"flora.turf, reset, erase and burning"},
       "flora.climbers":{"kind":"rows","for":"engines","holds":["kind: 0 ivy, 1 boston_ivy, 2 virginia_creeper","x of the root, m","z, m","metres its runners have come","density of shoots and leaves, 0..2","seed","what it climbs: 0 building, 1 bare rock, 2 stone"],"when":"flora.climb, grow, reset, erase and burning"},
       "flora.moss":{"kind":"channel","for":"engines","holds":["how far moss and lichens have come on rock and buildings there","kind, 0 a mix, else 1 + index: cushion_moss, feather_moss, star_moss, silver_lichen, golden_lichen, reindeer_lichen","damp","shade","side the midday sun does not reach, along x","along z"],"range":[-1,6],"when":"flora.moss, grow, reset and erase"}})J");
@@ -203,6 +206,7 @@ class Flora : public Engine {
     o["erase"] = op_spec("Remove plants in an area, and climbers, turf and moss unless only one species is asked for.", Json::parse(R"({"circle":"{x,z,r}","path":"area","filter":"species only"})"));
     o["grow"] = op_spec("Advance plant growth over years using shore wetness and temperature, let moss spread or dry up and climbers come farther, and remove fire-scorched plants.", Json::parse(R"({"years":"0..200, default 1"})"));
     o["stats"] = op_spec("Counts per species, the cells and mean cover of turf, and how much of it is trodden down: cells with any, and m2 as if it lay flat; the cells and mean cover of moss; the number of climbers.", Json());
+    o["shake"] = op_spec("Knock on trees: the snow on their boughs slides off in a handful of falls, the top first, and the boughs swing up. New snow loads them again. What runs into a stem does the same.", Json::parse(R"J({"x":"m","z":"m","reach":"m about it, default 3"})J"));
     o["look"] = op_spec("Read or change how a species looks: any plant design (broadleaf, conifer, palm, shrub, herb, succulent). Returns every look and the archetype catalogue.",
                         Json::parse(R"J({"kind":"species to change, optional","plant":"preset name or {preset|archetype, params, colors}","reset":"bool: back to the default look"})J"));
     return d;
@@ -211,7 +215,18 @@ class Flora : public Engine {
   Json call(Context& ctx, const std::string& op, const Json& a) override {
     ctx.ensure_size();
     std::vector<Tree> trees = read(ctx);
+    if (op == "shake") {
+      const double x = a.num("x", (ctx.n - 1) / 2.), z = a.num("z", (ctx.n - 1) / 2.), reach = a.num("reach", 3);
+      if (!(reach > 0 && reach <= 1e4)) throw Error("reach is out of range");
+      int count = 0;
+      for (const Tree& t : trees)
+        if (std::hypot(t.x - x, t.z - z) <= reach) count += knock(ctx, t);
+      Json r = Json::object();
+      r["count"] = count;
+      return r;
+    }
     if (op == "reset") {
+      shaken_.clear();
       write(ctx, {});
       if (Channel* turf = ctx.find("flora.turf")) std::fill(turf->data.begin(), turf->data.end(), 0.f), ctx.touch("flora.turf");
       turf_.trodden.clear();
@@ -318,6 +333,7 @@ class Flora : public Engine {
 
   bool tick(Context& ctx, double dt) override {
     const bool rising = turf_.trodden.tick(ctx, dt);
+    shed(ctx, dt);
     fire_clock_ += dt;
     if (fire_clock_ < 1.0) return rising;
     fire_clock_ = 0;
@@ -348,24 +364,16 @@ class Flora : public Engine {
       double height = 0;
       std::shared_ptr<const Skin> skin;
     };
-    std::map<int, Grown> grown;
+    std::map<int, Grown> grown, white;  // white: under snow, with what lies on the boughs
     const double fine = detail(trees.size());
-    auto form = [&](const Tree& t) {
-      uint32_t v = uint32_t(std::fabs(std::sin(t.x * 12.9898 + t.z * 78.233) * 43758.5453)) % kVariants;
-      double share = t.size / std::max(.01, typical(t.kind));
-      int stage = !plant::ages(looks_[size_t(t.kind)]) ? 1 : share < .55 ? 0 : share > 1.22 ? 2 : 1;
-      return (t.kind * int(kVariants) + int(v)) * 3 + stage;
-    };
+    auto form = [&](const Tree& t) { return form_of(t); };
     for (const Tree& t : trees) {
       int f = form(t);
       Grown& g = grown[f];
       if (g.height > 0) continue;
-      Design look = looks_[size_t(t.kind)];
+      const Design look = aged(t);
       const int stage = f % 3;
-      if (stage != 1) look.values["age"] = stage ? std::max(.9, look.get("age")) : std::min(.12, look.get("age"));
-      plant::Form how;
-      how.detail = stage ? fine : fine * .5;  // small plants need less
-      if (plant::seasonal(look)) how.bare = season == "winter", how.autumn = season == "autumn";
+      const plant::Form how = drawn(look, stage, fine, season);
       Mesh m = *plant::cached(look, uint32_t(f / 3 % int(kVariants)), how);
       static const char* const kStage[] = {".young", "", ".old"};
       m.name = g.name = std::string("flora.") + kIds[t.kind] + "." + std::to_string(f / 3 % int(kVariants)) + kStage[stage];
@@ -378,12 +386,29 @@ class Flora : public Engine {
     const double seconds = ctx.clock.t / std::max(1e-6, ctx.clock.scale);
     const Gusts gusts(ws != ctx.records.end() ? ws->second : Json());
     const Channel *snow = ctx.find("weather.snow"), *flow = ctx.find("weather.wind");
+    // Boughs hold more than the ground shows: they are full at a hand's breadth.
+    auto snow_on = [&](const Tree& t) { return snow && snow->n == ctx.n ? clamp((snow->data[size_t(ctx.index(t.x, t.z))] - .01) / .1, 0, 1) : 0; };
+    size_t loaded = 0;
+    for (const Tree& t : trees) loaded += snow_on(t) > 0 && plant::bears_snow(aged(t));
     for (const Tree& t : trees) {
       if (ctx.depth(t.x, t.z) > .2) continue;
       double seed = std::sin(t.x * 32.67 + t.z * 91.33 + t.kind) * 4709.22;
       double frac = [](double v) { return v - std::floor(v); }(seed);
       double width = .89 + .22 * std::fabs(std::fmod(seed * 31, 1.0)), tint = .92 + .15 * std::fabs(std::fmod(seed * 13, 1.0));
-      const Grown& g = grown[form(t)];
+      // Far off, or in a great wood without an eye, the colour has to do.
+      const double full = snow_on(t);
+      const bool laden = full > 0 && grown[form(t)].skin && plant::bears_snow(aged(t)) && (scene.has_eye ? std::hypot(t.x - scene.eye[0], t.z - scene.eye[2]) < kNear : loaded <= 60);
+      if (laden && !white.count(form(t))) {
+        const int f = form(t);
+        const Design look = aged(t);
+        const auto made = plant::laden(look, uint32_t(f / 3 % int(kVariants)), drawn(look, f % 3, fine, season));
+        Grown& w = white[f];
+        w = grown[f], w.name += ".laden", w.skin = made->plant->skin;
+        Mesh m = *made->plant, load = *made->snow;
+        m.name = w.name, m.material = {.72f, 0, .18f, .28f}, load.name = w.name + ".snow";
+        scene.add(std::move(m)), scene.add(std::move(load));
+      }
+      const Grown& g = laden ? white[form(t)] : grown[form(t)];
       double s = t.size / std::max(.01, g.height);
       Instance in;
       in.x = float(t.x), in.y = float(ctx.height(t.x, t.z)), in.z = float(t.z);
@@ -400,8 +425,18 @@ class Flora : public Engine {
         in.lean_x = float(v[0] * aside), in.lean_z = float(v[1] * aside);
       }
       if (snow && snow->n == ctx.n) {
-        float w = float(clamp(snow->data[size_t(ctx.index(t.x, t.z))] * 20, 0, .7));
+        const float w = float(clamp(snow->data[size_t(ctx.index(t.x, t.z))] * 20, 0, laden ? .25 : .7));
         in.r += (1.5f - in.r) * w, in.g += (1.5f - in.g) * w, in.b += (1.6f - in.b) * w;
+      }
+      if (laden) {
+        auto mix = std::make_shared<std::vector<float>>(size_t(plant::kFalls), float(1 - full));
+        const auto at = shaken_.find(key(t));
+        if (at != shaken_.end())
+          for (int k = 0; k < plant::kFalls; ++k) (*mix)[size_t(k)] = float(1 - full * (1 - at->second.off(k)));
+        in.mix = mix;
+        Instance load = in;
+        load.r = load.g = load.b = 1;
+        scene.instances[g.name + ".snow"].push_back(load);
       }
       scene.instances[g.name].push_back(in);
     }
@@ -415,10 +450,16 @@ class Flora : public Engine {
     s["detail"] = detail_;
     s["turf_reach"] = turf_.reach;
     s["trodden"] = turf_.trodden.save();
+    Json shaken = Json::array();
+    for (const auto& [k, e] : shaken_) shaken.push(Json::list(std::vector<double>{double(k.first), double(k.second), e.age, e.bare, double(e.seed)}));
+    s["shaken"] = shaken, s["shed"] = shed_, s["game"] = game_;
     return s;
   }
   void load(Context& ctx, const Json& s) override {
     turf_.trodden.load(s.get("trodden"), ctx.n);
+    shaken_.clear(), shed_ = s.num("shed", 0), game_ = s.num("game", -1);
+    for (const Json& e : s.get("shaken").items())
+      if (e.size() == 5) shaken_[{int(e[0].number()), int(e[1].number())}] = {e[2].number(), e[3].number(), uint32_t(e[4].number())};
     detail_ = clamp(s.num("detail", 0), 0, 1);
     turf_.reach = clamp(s.num("turf_reach", 1), .25, 4);
     for (int k = 0; k < kKinds; ++k) {
@@ -436,6 +477,109 @@ class Flora : public Engine {
     return v;
   }();
   double detail_ = 0;  // 0: by the number of plants
+
+  static constexpr double kNear = 70;  // metres to which snow on boughs is modelled
+  // A tree that lost the snow on its boughs, by its place in centimetres.
+  struct Shaken {
+    double age = 0;   // seconds since the knock
+    double bare = 1;  // 1 just now .. 0 loaded anew
+    uint32_t seed = 0;
+    double off(int fall) const { return plant::slid(age - plant::fall_begins(fall, seed)) * bare; }
+  };
+  std::map<std::pair<int, int>, Shaken> shaken_;
+  double shed_ = 0, game_ = -1;
+  static std::pair<int, int> key(const Tree& t) { return {int(std::lround(t.x * 100)), int(std::lround(t.z * 100))}; }
+  int form_of(const Tree& t) const {
+    const uint32_t v = uint32_t(std::fabs(std::sin(t.x * 12.9898 + t.z * 78.233) * 43758.5453)) % kVariants;
+    const double share = t.size / std::max(.01, typical(t.kind));
+    const int stage = !plant::ages(looks_[size_t(t.kind)]) ? 1 : share < .55 ? 0 : share > 1.22 ? 2 : 1;
+    return (t.kind * int(kVariants) + int(v)) * 3 + stage;
+  }
+  Design aged(const Tree& t) const {
+    Design look = looks_[size_t(t.kind)];
+    const int stage = form_of(t) % 3;
+    if (stage != 1) look.values["age"] = stage ? std::max(.9, look.get("age")) : std::min(.12, look.get("age"));
+    return look;
+  }
+  static plant::Form drawn(const Design& look, int stage, double fine, const std::string& season) {
+    plant::Form how;
+    how.detail = stage ? fine : fine * .5;  // small plants need less
+    if (plant::seasonal(look)) how.bare = season == "winter", how.autumn = season == "autumn";
+    return how;
+  }
+  static double turn_of(const Tree& t) {
+    const double seed = std::sin(t.x * 32.67 + t.z * 91.33 + t.kind) * 4709.22;
+    return (seed - std::floor(seed)) * 2 * M_PI;
+  }
+  // True when there was snow to come down.
+  bool knock(const Context& ctx, const Tree& t) {
+    const Channel* snow = ctx.find("weather.snow");
+    if (!snow || snow->data[size_t(ctx.index(t.x, t.z))] < .02f || !plant::bears_snow(aged(t))) return false;
+    const auto at = shaken_.find(key(t));
+    if (at != shaken_.end() && at->second.bare > .5) return false;
+    shaken_[key(t)] = {0, 1, stir(uint32_t(key(t).first) * 31u + uint32_t(key(t).second))};
+    return true;
+  }
+  // Knocks from what runs into a stem, what falls meanwhile, and new snow.
+  void shed(Context& ctx, double dt) {
+    ctx.records.erase("flora.shed");
+    const double hours = game_ < 0 ? 0 : clamp((ctx.clock.t - game_) / 3600, 0, 240);
+    game_ = ctx.clock.t;
+    const Channel* snow = ctx.find("weather.snow");
+    if (!snow || std::none_of(snow->data.begin(), snow->data.end(), [](float v) { return v > .02f; })) {
+      shaken_.clear();
+      return;
+    }
+    const auto poses = ctx.tables.find("physics.poses");
+    std::vector<Tree> trees;
+    if (poses != ctx.tables.end() && poses->second.comps == 15) {
+      const auto& p = poses->second.data;
+      for (size_t i = 0; i + 14 < p.size(); i += 15) {
+        if (std::hypot(p[i + 8], p[i + 10]) < 1.5) continue;
+        if (trees.empty()) trees = read(ctx);
+        for (const Tree& t : trees)
+          if (std::hypot(p[i + 1] - t.x, p[i + 3] - t.z) < .5 + .02 * t.size && p[i + 2] < ctx.height(t.x, t.z) + .4 * t.size) knock(ctx, t);
+      }
+    }
+    if (shaken_.empty()) return;
+    const Json& air = ctx.record("weather.state");
+    const double laid = air.flag("snowing", false) ? air.num("mm_per_hour", 0) * hours / 8 : 0;  // 8 mm of water load a bough anew
+    Json rows = Json::array();
+    for (auto it = shaken_.begin(); it != shaken_.end();) {
+      Shaken& e = it->second;
+      const double was = e.age;
+      e.age += dt;
+      if (e.age > 3) e.bare -= laid;
+      bool begins = false;
+      for (int k = 0; k < plant::kFalls; ++k) begins |= was < plant::fall_begins(k, e.seed) && e.age >= plant::fall_begins(k, e.seed);
+      if (begins) {
+        if (trees.empty()) trees = read(ctx);
+        const auto t = std::find_if(trees.begin(), trees.end(), [&](const Tree& q) { return key(q) == it->first; });
+        if (t != trees.end()) {
+          const Design look = aged(*t);
+          const int f = form_of(*t);
+          const auto made = plant::laden(look, uint32_t(f / 3 % int(kVariants)), drawn(look, f % 3, detail(trees.size()), air.text("season", "")));
+          const double s = t->size / std::max(.01, look.get("height")), yaw = turn_of(*t), full = clamp((snow->data[size_t(ctx.index(t->x, t->z))] - .01) / .1, 0, 1);
+          for (int k = 0; k < plant::kFalls; ++k) {
+            if (!(was < plant::fall_begins(k, e.seed) && e.age >= plant::fall_begins(k, e.seed))) continue;
+            // The largest of them stand for all that let go together.
+            std::vector<const plant::Laden::Load*> all;
+            for (const auto& l : made->loads)
+              if (l.fall == k && l.load >= .3) all.push_back(&l);
+            std::sort(all.begin(), all.end(), [](const auto* p, const auto* q) { return p->length * p->load > q->length * q->load; });
+            for (size_t i = 0; i < std::min<size_t>(4, all.size()); ++i) {
+              const auto& l = *all[i];
+              const double c = std::cos(yaw), n = std::sin(yaw), way = l.way + yaw;
+              rows.push(Json::list(std::vector<double>{++shed_, t->x + (l.at.x * c + l.at.z * n) * s, ctx.height(t->x, t->z) + l.at.y * s, t->z + (l.at.z * c - l.at.x * n) * s, std::atan2(std::cos(way), std::sin(way)), l.length * s, l.load * full}));
+            }
+          }
+        }
+      }
+      if (e.bare <= 0) it = shaken_.erase(it);
+      else ++it;
+    }
+    if (rows.size()) ctx.records["flora.shed"] = rows;
+  }
   double fire_clock_ = 0;
   static int scorch(Context& ctx, std::vector<Tree>& trees) {
     auto it = ctx.records.find("fire.fires");

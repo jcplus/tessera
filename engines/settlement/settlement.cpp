@@ -5,7 +5,7 @@
 #include <map>
 #include <tuple>
 
-#include "settlement.hpp"
+#include "rooms.hpp"
 
 namespace tessera::settlement {
 
@@ -19,8 +19,14 @@ Json Settlement::describe() const {
     "settlement.sites":{"kind":"list","for":"engines","holds":{"type":"id from types","x":"middle, m","z":"m","yaw":"radians","w":"width, m","d":"depth, m",
         "floors":"count","group":"settlement it belongs to","shape?":"L | T | U | court; without it a rectangle","mirror?":"1 for an L the other way round",
         "style?":"id from styles","theme?":"look of a fortification","door?":"[x,z] in front of the door","facade?":"{rows, bays, door_bay, height m, door_gap m}",
-        "wings?":"[[middle across, middle along, width, depth, height of the walls, of the ridge, 1 if the ridge runs across, 1 if its ends slope too],...] in m, in the axes of the building"},
+        "wings?":"[[middle across, middle along, width, depth, height of the walls, of the ridge, 1 if the ridge runs across, 1 if its ends slope too],...] in m, in the axes of the building",
+        "rooms?":"1 when it is fitted out inside: see settlement.rooms"},
         "when":"every operation that builds or clears"},
+    "settlement.rooms":{"kind":"list","for":"engines","holds":{"site":"index into settlement.sites","plan":"id; the same for buildings that are alike",
+        "rooms":"[{use, floor, wing, y of the floor, high, area [x0,z0,x1,z1]},...]","ways":"[{kind: front | inner | window | glass, floor, y, h, area},...]: holes through walls",
+        "pieces":"[{what, room, at [x,y,z], yaw, size [across, deep, high]},...]","spots":"[{for: sit | lie | stand | work, room, at, yaw, path [[x,y,z],...] from in front of the door},...]",
+        "solid":"[[x,y,z,half sizes],...]: boxes that stop things","stair?":"[x0,z0,x1,z1,floors it joins]; it climbs towards x0"},
+        "when":"with settlement.sites, for those with rooms; metres and radians in the axes of the building, y from the ground it stands on"},
     "settlement.roads":{"kind":"list","for":"engines","holds":{"class":"id","width":"m","group":"settlement it belongs to","surface":"id","age":"years",
         "path":"[[x,z],...]"},"when":"with settlement.sites"},
     "settlement.bridges":{"kind":"list","for":"engines","holds":{"road":"index into settlement.roads","class":"class of the road","width":"m","span":"m",
@@ -69,7 +75,7 @@ Json Settlement::describe() const {
     "circle":"{x,z,r} area, default the whole map","path":"or a closed area [[x,z],...]",
     "angle":"street grid direction in degrees (town, city)","seed":"int","clear":"remove plants in the way, default true",
     "level":"level road beds and building platforms, default true",
-    "age":"years since the roads were built or repaired, 0..200, default 8"})J"));
+    "age":"years since the roads were built or repaired, 0..200, default 8","rooms":"fit the buildings out inside, as settlement.furnish does, up to its limit; default false"})J"));
   o["road"] = op_spec("Add one road.", Json::parse(R"J({"class":"arterial|street|road|lane|alley|track|path, default street",
     "path":"[[x,z],...]","from":"or [x,z], routed over the land","to":"[x,z]","width":"metres, default by class",
     "level":"default true","surface":"asphalt|concrete|stone|gravel|earth|mud, default by class",
@@ -82,7 +88,9 @@ Json Settlement::describe() const {
     "w":"width","d":"depth","floors":"1..40",
     "yaw":"degrees; without it a single building turns its door to the nearest road","theme":"castle colours 0..2",
     "extent":"castle radius, default 16","seed":"castle variant","clear":"remove plants in the footprint",
-    "fortify":"castle walls, default true","strict":"reject if any piece fails"})J"));
+    "fortify":"castle walls, default true","strict":"reject if any piece fails","rooms":"fit it out inside, as settlement.furnish does; default false"})J"));
+  o["furnish"] = op_spec("Fit buildings out inside: rooms by what the building is for, furniture, a stair, open doors and windows. What stands behind a window is the room one walks into. Nearer than 60 m to the eye they are drawn with their rooms, else closed. Residents then live and work indoors. At most 300.", Json::parse(R"J({
+    "index":"zero-based settlement.sites index","group":"or every building of a group","type":"only of this type","off":"take the rooms away again, default false"})J"));
   o["flag"] = op_spec("Put up a pole with a flag, or with a banner that hangs from an arm. The cloth flies in the wind and gusts of the weather. At most 12.", Json::parse(R"J({
     "x":"metres","z":"metres","height":"of the pole, 1.5..20 m, default 6","length":"of the cloth away from what holds it, 0.3..4 m, default 1.5","width":"0.2..3 m, default 1",
     "fabric":"from people.fabrics, default nylon","color":"sRGB","hangs":"bool: a banner, default false","yaw":"degrees, the way the arm of a banner points, default 0","group":"group id, default a new one"})J"));
@@ -171,6 +179,7 @@ Json Settlement::call(Context& ctx, const std::string& op, const Json& a) {
   if (auto it = ctx.records.find("settlement.flags"); it != ctx.records.end())
     for (const Json& f : it->second.items()) group = std::max(group, f.integer("group", 0) + 1);
   if (op == "flag") return raise(ctx, a, group);
+  if (op == "furnish") return furnish(ctx, a, sites, roads);
   if (op == "develop") return develop(ctx, a, sites, roads, group);
   if (op == "road") {
     const Json out = add_road(ctx, a, sites, roads, group);
@@ -211,12 +220,12 @@ void Settlement::build_colliders(Context& ctx) {
   if (bodies == ctx.records.end() || !bodies->second.size() ||
       sites == ctx.records.end() || !sites->second.size() ||
       ctx.records.count("settlement.colliders")) return;
-  using Key = std::tuple<std::string,std::string,std::string,double,double,int,int,int>;
+  using Key = std::tuple<std::string,std::string,std::string,double,double,int,int,int,bool>;
   std::map<Key,size_t> variants;
   Json meshes = Json::array(), refs = Json::array();
   for (const auto& item : sites->second.items()) {
     auto b = site_from(item);
-    auto [it,added] = variants.emplace(Key{b.type,b.style,b.shape,b.w,b.d,b.floors,b.theme,b.mirror},meshes.size());
+    auto [it,added] = variants.emplace(Key{b.type,b.style,b.shape,b.w,b.d,b.floors,b.theme,b.mirror,b.rooms},meshes.size());
     if (added) meshes.push(collision_mesh(b));
     refs.push(it->second);
   }
@@ -279,8 +288,8 @@ void mark_roofs(Context& ctx, const std::vector<Site>& sites) {
 }
 
 // The mesh of a building where it stands.
-Mesh standing(const Context& ctx, const Site& b, double snow) {
-  Mesh m = is_fort(b.type) ? fortification(b) : building(b, nullptr, snow);
+Mesh standing(const Context& ctx, const Site& b, double snow, bool inside = false) {
+  Mesh m = is_fort(b.type) ? fortification(b) : building(b, nullptr, snow, inside);
   const float x = float(b.x), y = float(ctx.height(b.x, b.z)), z = float(b.z), c = std::cos(float(b.yaw)), s = std::sin(float(b.yaw));
   for (size_t i = 0; i + 2 < m.positions.size(); i += 3) {
     float *p = &m.positions[i], *q = &m.normals[i];
@@ -340,11 +349,12 @@ void Settlement::present(Context& ctx, Scene& scene) {
   for (const Site& b : sites) {
     const double snow_m = rsnow ? rsnow->data[size_t(ctx.index(b.x, b.z))] : 0.0;
     const int snow_bin = int(std::lround(clamp(snow_m / .12, 0.0, 1.0) * 10));
-    const std::string key = snow_bin > 0 ? mesh_key(b) + "_s" + std::to_string(snow_bin) : mesh_key(b);
+    const bool inside = seen_inside(b, scene);
+    const std::string key = mesh_key(b) + (inside ? "_in" : "") + (snow_bin > 0 ? "_s" + std::to_string(snow_bin) : "");
     ++number;
     const bool mossy = plant::mossy(moss, b.x, b.z, std::hypot(b.w, b.d) / 2);
     if (!mossy && !made.count(key)) {
-      Mesh m = is_fort(b.type) ? fortification(b) : building(b, nullptr, snow_bin * .012);
+      Mesh m = is_fort(b.type) ? fortification(b) : building(b, nullptr, snow_bin * .012, inside);
       m.name = key;
       scene.add(std::move(m));
       made[key] = true;
@@ -363,7 +373,7 @@ void Settlement::present(Context& ctx, Scene& scene) {
     }
     in.r = float(shade * (.95 + .1 * tint)), in.g = float(shade * (.96 + .08 * tint)), in.b = float(shade * (.97 + .06 * (1 - tint)));
     if (mossy) {  // no two bear the same moss
-      Mesh m = standing(ctx, b, snow_bin * .012);
+      Mesh m = standing(ctx, b, snow_bin * .012, inside);
       m.name = "settlement.mossy." + std::to_string(number);
       const float tone[3] = {in.r, in.g, in.b};
       for (size_t i = 0; i < m.colors.size(); ++i) m.colors[i] *= tone[i % 3];
@@ -375,7 +385,8 @@ void Settlement::present(Context& ctx, Scene& scene) {
       // None on glass and metal, nor where snow lies on the roof. It stays
       // flat, for panes and frames stand out from the walls by little.
       moss_.add(scene, m, *moss, ctx.seed, {
-        [&](size_t i, V3, V3 n) {
+        [&](size_t i, V3 p, V3 n) {
+          if (inside && occupies(b, p.x, p.z, -.05)) return 0.;
           const float rough = m.materials.empty() ? m.material.roughness : m.materials[i * 4], metal = m.materials.empty() ? m.material.metal : m.materials[i * 4 + 1];
           return rough < .4f || metal > .3f || (snow_bin > 0 && n.y > .3) ? 0. : 1.;
         },
@@ -506,6 +517,16 @@ void Settlement::write(Context& ctx, const std::vector<Site>& sites, const std::
   for (const auto& r : roads) rl.push(to_json(r));
   if (ctx.records.erase("settlement.colliders")) ctx.touch("settlement.colliders");
   ctx.records["settlement.sites"] = list;
+  Json rooms = Json::array();
+  for (size_t i = 0; i < sites.size(); ++i) {
+    if (!sites[i].rooms || !has_rooms(sites[i])) continue;
+    const Site b = site_from(list[i]);
+    Json o = to_json(interior_of(b));
+    o["site"] = i, o["plan"] = mesh_key(b);
+    rooms.push(std::move(o));
+  }
+  if (rooms.size()) ctx.records["settlement.rooms"] = std::move(rooms), ctx.touch("settlement.rooms");
+  else if (ctx.records.erase("settlement.rooms")) ctx.touch("settlement.rooms");
   ctx.records["settlement.roads"] = rl;
   auto saved_roads = read_roads(ctx);
   auto saved_sites = read_sites(ctx);
@@ -617,6 +638,31 @@ double Settlement::door_reach(const Site& b, const std::vector<Road>& roads, siz
   return best;
 }
 
+// Fits buildings out inside, or takes their rooms away.
+Json Settlement::furnish(Context& ctx, const Json& a, std::vector<Site>& sites, const std::vector<Road>& roads) {
+  const bool off = a.flag("off", false);
+  const std::string type = a.text("type", "");
+  if (!type.empty() && !kind_of(type) && !is_fort(type)) throw Error("unknown building type '" + type + "'");
+  if (a.has("index")) {
+    const int i = a.integer("index", 0);
+    if (i < 0 || size_t(i) >= sites.size()) throw Error("no building of that index");
+    if (!off && !has_rooms(sites[size_t(i)])) throw Error("a " + sites[size_t(i)].type + " of this size has no rooms");
+  }
+  int changed = 0, without = 0, all = 0;
+  for (size_t i = 0; i < sites.size(); ++i) {
+    Site& b = sites[i];
+    const bool asked = a.has("index") ? int(i) == a.integer("index", 0) : (!a.has("group") || b.group == a.integer("group", 0)) && (type.empty() || b.type == type);
+    if (asked && !off && !has_rooms(b)) ++without;
+    else if (asked && b.rooms == off) b.rooms = !off, ++changed;
+    all += b.rooms;
+  }
+  if (all > kMostRooms) throw Error("at most " + std::to_string(kMostRooms) + " buildings with rooms");
+  if (changed) write(ctx, sites, roads);
+  Json out = Json::object();
+  out["changed"] = changed, out["with_rooms"] = all, out["without"] = without;
+  return out;
+}
+
 // ------------------------------------------------------------ stats
 Json Settlement::stats(Context& ctx) {
   auto sites = read_sites(ctx);
@@ -630,6 +676,7 @@ Json Settlement::stats(Context& ctx) {
   for (auto& [k, v] : types) r["types"][k] = v;
   r["groups"] = groups.size();
   r["roads"] = roads.size();
+  r["with_rooms"] = std::count_if(sites.begin(), sites.end(), [](const Site& b) { return b.rooms; });
   auto lots = ctx.records.find("settlement.lots");
   r["lots"] = lots == ctx.records.end() ? size_t(0) : lots->second.size();
   auto bridges = ctx.records.find("settlement.bridges");

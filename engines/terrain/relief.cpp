@@ -201,6 +201,27 @@ void fill_hollows(std::vector<float>& h, const Flow& flow, int n, double cell) {
   }
 }
 
+void cut_ribs(std::vector<float>& h, int n, double size, double share, uint32_t seed) {
+  const std::vector<float> was = h;
+  const int gap = std::max(1, int(std::lround(size / 7)));
+  const double off = (seed % 977) * 13.7;
+  const auto at = [&](int x, int z) { return double(was[size_t(std::clamp(z, 0, n - 1)) * n + std::clamp(x, 0, n - 1)]); };
+  for (int z = 0; z < n; ++z)
+    for (int x = 0; x < n; ++x) {
+      const double steep = std::hypot(at(x + gap, z) - at(x - gap, z), at(x, z + gap) - at(x, z - gap)) / (2 * gap), much = eased((steep - .15) / .75);
+      if (much <= 0) continue;
+      const double bend = .7 * layers(x / (size * 2.14) + off, z / (size * 2.14), 2);
+      double qx = x / size + bend + off, qz = z / size + bend, ribs = 0, mean = 0, part = 1, crest = 1;
+      for (double wide = size; wide >= 2.5; wide /= 2, part *= .47) {
+        double v = 1 - std::fabs(swells(qx, qz)) * 1.7;
+        v *= v, ribs += part * v * crest, mean += part * .3, crest = clamp(v * 1.4, 0, 1);
+        const double a = 1.62 * qx - 1.18 * qz + 7.7, b = 1.18 * qx + 1.62 * qz + 7.7;
+        qx = a, qz = b;
+      }
+      h[size_t(z) * n + x] += float(share * size * .148 * much * (ribs - mean));
+    }
+}
+
 std::vector<float> river_relief(int n, const Landform& form, const ReliefOptions& o, std::vector<float>& inflow) {
   Rng rng(o.seed);
   const Noise noise(rng);
@@ -335,6 +356,7 @@ std::vector<float> river_relief(int n, const Landform& form, const ReliefOptions
   widen_valleys(m.h, flow, n, 1, form.valley, edge);
   creep(m.h, n, .4, std::vector<uint8_t>(m.h.size(), 0));
   collapse(m.h, n, 1, f.stand);
+  if (o.ribs > 0) cut_ribs(m.h, n, std::max(8., o.scale * .3), o.ribs, o.seed);
   double lo = 1e30, hi = -1e30;
   for (float v : m.h) lo = std::min<double>(lo, v), hi = std::max<double>(hi, v);
   // Never scaled up: slopes would stand too steep.

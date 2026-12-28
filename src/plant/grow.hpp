@@ -43,7 +43,13 @@ struct Ribbon {
   std::string region = "leaves";
 };
 
+// A bough that can carry snow: its limb, and the sprays that grow from it.
+struct Bough {
+  size_t limb = 0, first = 0, last = 0;  // blades first .. last - 1
+};
+
 struct Growth {
+  std::vector<Bough> boughs;
   std::vector<Limb> limbs;
   std::vector<Blade> blades;
   std::vector<Ribbon> ribbons;
@@ -54,6 +60,10 @@ struct Growth {
   // ribbons still move with the crown they hang from.
   double flex = 1, sway_floor = 0;
 };
+
+// Joints and looping sway for a plant of that flex; `at_height`: see below.
+void rig(Mesh& m, double flex, const std::vector<float>& at_height, double tall);
+Growth grow(const Design& d, uint32_t variant);
 
 Mesh assemble(const Design& d, const Growth& g, uint32_t seed, const std::string& name, Form form);
 

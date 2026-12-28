@@ -88,6 +88,13 @@ Air air_of(const Context& ctx) {
   return air;
 }
 
+void strive(Body& b, double dt) {
+  if (std::abs(b.velocity.y) > 1.5) return;  // it falls
+  const double x = b.go.x-b.velocity.x, z = b.go.z-b.velocity.z, more = std::hypot(x,z), share = more > 1e-9 ? std::min(1.,5*dt/more) : 0;
+  b.velocity.x += x*share, b.velocity.z += z*share;
+  b.spin = b.spin+(b.turn-b.spin)*(1-std::exp(-12*dt));
+}
+
 bool push(const Context& ctx, const WaterSurface& top, const Air& air, Body& b, double gravity, double dt) {
   const bool at_rest = b.sleeping();
   const Afloat in = water(ctx, top, b, gravity, dt);

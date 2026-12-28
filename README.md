@@ -16,21 +16,23 @@ Licence: Apache License 2.0.
 | --- | --- | --- |
 | `world` | Loads, orders and drives the branch engines; runs recipes; realtime / bake / hybrid modes; loads external engines | `libtessera` |
 | `planet` | The planet under the map (virtual mode): latitude, longitude and heading, sun and moon directions, day length, tides and sea level, gravity, climate band, curvature of the ground. Defaults to a 1:1 Earth; radius, gravity, day length, year length and axial tilt can be changed | Loaded with `world` |
-| `terrain` | Height field and ground cover: brushes, area shaping, routes (ridges, canyons, river channels, ramps, dirt tracks), procedural generation, import | `libtessera_terrain` |
+| `terrain` | Height field and ground cover: brushes, area shaping, routes (ridges, canyons, river channels, ramps, dirt tracks), procedural generation, import. Snow bears a body only once it is packed: people and animals leave footprints, `press` adds one for feet the host moves, bodies plough furrows with banks, and wind blows loose snow into hollows and drifts; new snow fills all of it, thaw removes it. `ribs` of `generate` cuts steep faces into ribs and gullies | `libtessera_terrain` |
 | `weather` | Weather that follows the climate of the place: monthly means for ten climates, wet and dry spells, drizzle, steady rain, showers, snow, fog, gales. The land shapes wind, rain and snow cover. `forecast` shows what will happen. Sunlight scattered in the air gives the colours of day, dusk and night; thunderstorms bring lightning, with the time its thunder arrives. Showers move with their clouds, roofs keep the rain off, and the ground gets wet and dries. Outputs lighting, clouds for `render`, and rain and meltwater for `hydro` | `libtessera_weather` |
 | `hydro` | Shallow-water flow: pour, rain, sources, drains, emptying. Water with momentum and bed friction. Map edges are open: water runs on beyond them, rivers come in from outside, and the sea and lakes go on outside; `hydro.rivers` waters every valley of a landscape. Outputs sea areas and a current field; rains with the weather, and the wind raises a sea on open water. `hydro.swell` sends in swell that breaks with foam and runs up the beach. Steps in real time or bakes to rest; Metal GPU | `libtessera_hydro` |
 | `sand` | Loose sand on the ground: dry sand runs down to its slope of rest, damp sand stands. Currents and surf carry it, water soaks in and wells out, and digging and pouring move real volumes. No sand is made or lost | `libtessera_sand` |
 | `stone` | Loose stones cut along joints and bedding: boulders, blocks, slabs, shards and pebbles in granite, sandstone or limestone. Scree rolls down steep faces and gathers at the foot, streams sort and round what they move, and every stone rests on the ground or on others. Cliffs, outcrops and steep slopes are bare rock with beds, cracks and overhangs, joined to the ground without a seam | `libtessera_stone` |
 | `flora` | Vegetation: 27 species in six archetypes (broadleaf, conifer, palm, shrub, herb, succulent), grown from branch skeletons with ages, seasons and detail levels; layered woodland by climate; scattering by style, density and site rules; avenues, thinning, replacing, clearing. `turf` lays grass to a cover you ask for and reports what it reached; it is trodden down and rises again. `moss` settles on stones, rock and walls; `climb` sends ivy and creepers up them, clear of windows. Plants bend with the gusts | `libtessera_flora` |
-| `settlement` | Roads and buildings: `develop` grows a farmstead, village, town or city from the population density and climate at the planet location (graded road network with bridges, the land between the roads cut into plots that all front a road, front doors facing the road, levelled road beds and foundations, mills, docks and fields). Buildings are rectangles, L, T, U or courtyards with windows by floor; walls and sills hold back water; windows and street lamps are lit at night. Single buildings, added roads, castles, flags | `libtessera_settlement` |
+| `settlement` | Roads and buildings: `develop` grows a farmstead, village, town or city from the population density and climate at the planet location (graded road network with bridges, the land between the roads cut into plots that all front a road, front doors facing the road, levelled road beds and foundations, mills, docks and fields). Buildings are rectangles, L, T, U or courtyards with windows by floor; walls and sills hold back water; windows and street lamps are lit at night. Single buildings, added roads, castles, flags. `settlement.furnish`, or `rooms` in `develop` and `place`, fits buildings out inside: rooms by what the building is for, furniture and a stair, and what stands behind a window is the room one walks into; residents sleep, sit and work there, bodies pass through the doorway, and each room has a lamp whose light stays between its walls. The record `settlement.rooms` lists rooms, openings, furniture, places to be and boxes to collide with. | `libtessera_settlement` |
 | `fire` | Flames and smoke as a flow of hot gas: campfires, bonfires, burning houses, chimneys that smoke when homes cook or heat. The wind carries the smoke, land and roofs turn it aside. Hosts that draw smoke themselves can read it | `libtessera_fire` |
 | `navigation` | What it costs to walk where, for feet, hooves, paws and waders: slopes, water, roads, bridges, resting bodies, drops. A* paths, shared flow fields, reachability; people and animals keep out of each other’s way | `libtessera_navigation` |
 | `flight` | Aircraft: take-off run, climb by spare thrust, banked turns, crabbing in wind, path following clear of terrain | `libtessera_flight` |
 | `effects` | Light, fire and smoke to look at: bursts with flash, fireball, smoke and sparks; models that run along a given line with a jet and a trail | `libtessera_effects` |
-| `fauna` | Animals: deer, sheep, foxes, horses, flocks of birds, shoals of fish and sea fish; further species are data. They are placed by habitat, roam in groups, drink, graze, rest and flee; sea fish drift with the current. Gaits follow the speed. Six horse breeds can be ridden along a route, on hooves that stay where they are set down. `look` changes how a species looks | `libtessera_fauna` |
-| `people` | Residents in households, with work, daily hours and shelter from rain. Bodies are fitted to sex, age, height, weight and other measures, with faces that move and blink. They walk in four gaits and run in three without sliding feet; `pose` puts a person into a pose from plain numbers, with hands that grip. `wear` dresses them in capes, scarves, skirts or sashes in nine fabrics; the body itself can have a knitted cap with hanging ears, a rucksack, wide striped sleeves and boots | `libtessera_people` |
-| `physics` | Boxes, spheres, capsules and convex shapes; collision, buoyancy, wind drag, sails, rudders, lasting forces, lamps on bodies, blasts that cover weakens, upright bodies that walk, bodies pinned in place, joints, and ropes that hang, trail in the wind and hold what is tied to them. Contacts, splashes and hits are told as events. Built-in solver, or Jolt | `libtessera_physics` |
-| `render` | Shared renderer: draws the render packets of every engine into an image, with cascaded sun shadows, volumetric clouds, stars, lamps, wet ground, valley mist, smoke and fire, and the view under water; CPU software rasteriser, Metal or Vulkan | `libtessera_render` |
+| `sound` | Sound without recordings, worked out as it is needed: footsteps by ground, blows by material, weight and speed, splashes, thunder that arrives when the weather says, wind, rain, running water and fires. `listen` puts the ears somewhere and switches it on; each tick then leaves its stereo samples in `sound.block`. `play` adds one, such as a door; `sample` and `take` write WAV | `libtessera_sound` |
+| `grime` | What gathers on things left alone: cobwebs in corners, and fans of thread that moor a creature to its surroundings and part when they are drawn out fast; a breath of wind or whoever passes stirs them, a strong gust tears them. `dense` lays finer threads between the main ones; whoever walks through tears them and carries them off. Slime is a thick fluid: it creeps down the skin, gathers below, goes into strings that thin, part and drip, spreads on the ground and dries, and none of it is lost; whoever treads or crawls through it smears it about, is held by the feet, slow and unable to run, and draws it up in strings where `feet` tells of the soles. `acid` spreads where it falls and eats pits, with bubbles and fumes, until it is used up, and none of it is lost. `wear` lets a wall, a floor or a table top grow old step by step, each step from what the last one left. Dust is swept aside by feet and by what is dragged. `web`, `slime`, `age` (dust and cobwebs of some years), `wear`, `spill`, `acid`, `feet`, `window` | `libtessera_grime` |
+| `fauna` | Animals: deer, sheep, foxes, horses, flocks of birds, shoals of fish and sea fish; further species are data. They are placed by habitat, roam in groups, drink, graze, rest and flee; sea fish drift with the current. Gaits follow the speed. Six horse breeds can be ridden along a route, on hooves that stay where they are set down. `look` changes how a species looks. `embody` gives a grub that writhes in its cocoon or a jellyfish that strokes its bell, at any size, a body of its own, put in place or carried by a body of `physics`; `pace` sets how fast it stirs, `slime` coats a grub, and `firm` says how soft it is, so that its own weight flattens it where it lies and lets it sag where it hangs; with `roam` the body that carries a grub now and then crawls a little way or rolls over, within `range`; `provoke` lets grubs that somebody comes near to draw themselves together a few times and spit acid at them, the great ones downward, and more the greater they are | `libtessera_fauna` |
+| `people` | Residents in households, with work, daily hours and shelter from rain. Bodies are fitted to sex, age, height, weight and other measures, with faces that move and blink. They walk in four gaits and run in three without sliding feet, and sink into snow; `people.steps` tells where each foot comes down, how fast and on what ground; `pose` puts a person into a pose from plain numbers, with hands that grip; `hold` can play a clip once, among them rolls to either side and ahead and a step back. `wear` dresses them in capes, scarves, skirts or sashes in nine fabrics; the body itself can have a knitted cap with hanging ears, a rucksack, wide striped sleeves, boots or laced shoes, a dress in one piece, patches and dirt, and `drawn` takes the face from a measured one to one as it is drawn | `libtessera_people` |
+| `physics` | Boxes, spheres, capsules and convex shapes; collision, buoyancy, wind drag, sails, rudders, lasting forces, lamps on bodies, blasts that cover weakens, upright bodies that walk, bodies pinned in place, joints, and ropes that hang, trail in the wind and in the wake of what goes by, and hold what is tied to them; `gale` is the wind that parts a frail one, `firm` makes a body look as soft as it is. Contacts, splashes and hits are told as events. Built-in solver, or Jolt | `libtessera_physics` |
+| `render` | Shared renderer: draws the render packets of every engine into an image, with cascaded sun shadows, volumetric clouds, stars, lamps, wet ground, valley mist, smoke and fire, and the view under water; CPU software rasteriser, Metal or Vulkan. `render.texture` makes nine seamless materials: concrete, the stones under its skin, floor, steel, rust, silk, knit, varnished and bare boards, and lays on them what `grime.wear` has worked out; web pages also have a [live renderer](#live-renderer) | `libtessera_render` |
 
 `terrain`, `hydro`, `settlement`, `flora`, `weather`, `fauna` and `people` are the core engines of a world. Every world stands on a planet: `world` loads `planet` automatically. The planet only supplies parameters and boundaries and produces no mesh, so all computation stays inside the map. All engines share one game clock (host op `clock`). Host op `record` reads any record directly, for example `fauna.animals`, `people.agents` or `weather.state`.
 
@@ -90,9 +92,64 @@ w.call("physics.rope", anchor=[4, 8, 12], anchor_b=[10, 8, 12], length=7)   # a 
 w.call("physics.rope", a=lamp["id"], anchor=[12, 5.85, 12], length=1.5)     # a loose end
 ```
 
-The points of all ropes are in the table `physics.strands` (id, x, y, z, radius), renewed every step; `present` gives them a skin in the mesh `physics.ropes`.
+The points of all ropes are in the table `physics.strands` (id, x, y, z, radius), renewed every step; `present` gives them a skin in the mesh `physics.ropes`, fine near by and coarse far off.
 
-With both Jolt and Manifold enabled, `engine.branches.physics.building_collision` in `describe` reads `mesh`. Bodies of a suitable size can pass through door and window openings and collide with walls and floors indoors. Doors and glass are for display only, and no building export is needed first. Other configurations read `box`, and buildings are solid bodies, one for each wing and one for its pitched roof.
+A rope can have a look and a nature: `laid=3` shows three strands wound about each other; `taper` thins it towards its end, `frill` gives it a ruffled edge, `curl` is the bow it grew with, `stiff` how hard it keeps it, `lift` how much of its weight is borne, `swirl` the strength of slow eddies about it. Ropes that float or have a frill come in the mesh `physics.feelers`:
+
+```python
+w.call("physics.rope", anchor=[12, 20, 12], length=8, segments=48, radius=.02, taper=.8, lift=.97, stiff=.4, curl=.2, swirl=.35)
+```
+
+#### Steps in water, and hair
+
+`hydro.ripples` works out fine waves in a window that follows a body: feet and bodies that enter shallow water raise ripples and throw drops, and the waves turn back from the shore and die down. The amount of water stays as it was. What falls in raises a crown: its sheet `hydro.film` spreads, thins and tears into drops, and leaves foam. `hydro.gleam` tells how much sunlight the waves gather on each spot of the bed, and the foam on it.
+
+```python
+w.call("hydro.ripples", follow=girl["id"], size=16, cell=.0625)
+```
+
+#### Snow in the air and on trees
+
+`effects` starts with its first call. From then on bodies, feet and boughs throw up snow by themselves: tongues, clods that lie where they fall, and dust that sinks and rolls. Without a call to `effects` nothing flies. Falling flakes fill the air about the eye, and `weather.state` tells `ice`, crystals in cold clear air that draw a halo and sun dogs.
+
+```python
+w.call("effects.reset")
+w.call("effects.snow", x=32, z=32, size=.3, power=1)
+w.call("flora.shake", x=20, z=24)
+```
+
+`flora.shake` knocks the snow off conifers, the top first; a body that runs into the stem does the same, and new snow loads the boughs again.
+
+`people.groom` dresses a person's hair: `style` is `strands` (hair by hair), `cards` or `tufts` (locks), and `tie` binds it up. `look` is `natural` or `drawn`; tufts are drawn unless told otherwise. Roots are spread over the scalp; the hair swings with its guides, hangs still when nothing moves it and keeps out of the head and shoulders:
+
+```python
+w.call("people.groom", person=0, style="strands", length=.42, density=.9, wave=.3, fringe=.75, part=.25)
+```
+
+Natural hair comes as the mesh `people.hair`, drawn hair as `people.hair_drawn`. The live renderer shades the first by how fibres mirror and pass light, and thins strands finer than a pixel by coverage; the second gets two tones, a ring of light round the head, a rim, ink lines and the shadow of the fringe on the face. Try seven cuts, wind and sudden turns on the [hair stand](demo/hair-1.html).
+
+Drawn locks come from `tessera/body/locks.hpp`. Each is closed and thin as a lens, and painted along its strands: root to tip, fine strands, the shadow of the next lock, the edge. A wider layer beneath fills the gaps, the outer one gives the outline, and finer and loose locks go over it. For a head whose hair need not swing, `lay_locks` lays all of it: fringe, temples, top, back and nape, with roots spread over the scalp. `cut_lock` shortens a lock along its length and leaves its way as it was, and the toothed ring of light is painted on too. The explorer of Mistborne Depths wears hair made this way.
+
+With both Jolt and Manifold enabled, `engine.branches.physics.building_collision` in `describe` reads `mesh`. Bodies of a suitable size can pass through door and window openings and collide with walls and floors indoors. Doors and glass are for display only, and no building export is needed first. Other configurations read `box`, and buildings are solid bodies, one for each wing and one for its pitched roof; those with rooms are boxes for walls, floors, stairs and furniture instead, so bodies can come in by the front door.
+
+#### Years, weight and air
+
+`grime.wear` does not paint a picture of age. It starts from a new surface and works it out step by step: damp gets in, water runs down and carries dirt, rust and lime along, cracks go on, skin comes off, what is bare is eaten. An hour goes by in minutes, a hundred years in years, a thousand in steps of ten, or in as many `steps` as you ask for. With its `id` a surface goes on from where it was, in another room if need be:
+
+```python
+table = w.call("grime.wear", material="wood", face="floor", size=1.5, years=60, damp=.7, open=.1)
+w.call("grime.wear", id=table["id"], years=40, damp=.2)      # forty dry years after sixty damp ones
+w.call("render.texture", kind="wood", worn=True, size=1024)  # the surface as it is now
+```
+
+What is soft gives under its own weight, by its density, its thickness and `firm`, the stress in Pa at which it gives: it lies flat below and bulges at its foot, sags between two ends, or fills out below when it hangs. This is how it looks; what it collides with keeps its shape:
+
+```python
+w.call("physics.add", shape="sphere", size=1, position=[8, .5, 8], density=1000, firm=4000)
+w.call("fauna.embody", position=[8, 1, 8], body={"preset": "giant_grub", "params": {"length": 6}}, firm=12000, rest="floor", floor=1)
+```
+
+Whoever passes leaves air moving behind them, which stirs webs, ropes, hair and loose clothes near by. What is frail has a `gale`, the wind in m/s at which it parts.
 
 #### Watertight buildings and terrain booleans
 
@@ -224,20 +281,25 @@ There is one water surface, used alike for drawing, buoyancy and queries.
 
 | Engine | Limits |
 | --- | --- |
-| `terrain` | On 257 m maps of mountains, valleys are less concave than real ones. `terrain.region` informs hosts only |
+| `terrain` | On 257 m maps of mountains, valleys are less concave than real ones. `terrain.region` informs hosts only. Footprints and furrows form only in snow on open ground, none in mud, sand or on roads; 12000 prints at most, drawn within 50 m of the eye. An animal leaves the same round print whatever its hoof or paw. Hosts that draw the ground themselves must present `terrain` again to see new ones |
 | `hydro` | One sample a metre: hulls narrower than about 2.5 m hardly part the water. Rivers that only graze the border are left out. Spray is told as events, not drawn |
 | `sand` | One sample a metre, no ripples or footprints; no suspended sand; rivers bring none in from outside |
 | `stone` | Contacts between stones are a few centimetres off; talus only shows where stones come to rest |
-| `weather` | No sound. Steady rain and snow fall alike over the whole map; lightning does no damage |
-| `settlement` | On slopes many lots stay empty: about a third to two fifths in hills, seven tenths in mountains. Water does not push walls over. No interiors or tunnels |
-| `flora` | Moss and climbers do not grow on trees or bridges; climbers and moss do not sway; blades of grass are drawn to about 40 m and are not exported |
+| `weather` | Steady rain and snow fall alike over the whole map; lightning does no damage |
+| `settlement` | On slopes many lots stay empty: about a third to two fifths in hills, seven tenths in mountains. Water does not push walls over. No tunnels. Interiors are made on request, for at most 300 buildings; castles, docks and wings narrower than 3 m have none; near windows have no glass (the renderer has no transparency), yet bodies do not pass through them; front doors always stand open; people indoors do not make way for each other or for loose bodies; for a city of 40 buildings `settlement.rooms` takes about 13 MB and the first picture takes about three times as long; collision indoors together with Manifold or Jolt is untested |
+| `flora` | Only conifers carry snow of their own on their boughs, full-grown pines do not. Moss and climbers do not grow on trees or bridges; climbers and moss do not sway; blades of grass are drawn to about 40 m and are not exported |
 | `fire` | Does not spread, does not burn bodies, and rain does not put it out |
 | `navigation` | Dense crowds queue in narrow places |
 | `flight` | No sideslip, spin or landing, and aircraft do not avoid each other |
-| `effects` | For the eye only: no thrust, damage or guidance. Smoke does not drift with the wind |
-| `people`, `fauna` | Poses are not checked for balance; feet do not tilt with a slope; the ball of the foot sinks up to 2.5 cm in a run. Folds of cloth can pass through each other, most in seated skirts. Loose clothes do not meet a cap or a rucksack, so a scarf or cape goes through them. Bodies that hit people are stopped as by a wall; there is no injury |
-| `physics` | Nothing breaks. The built-in solver has discrete collision. A rope holds two ends by the straight line between them, also where it runs over an edge; bodies do not feel its weight, and ropes do not meet each other |
-| `render` | Water does not refract, and hills and houses are a single dark tone in reflections. Mist ends at the map border |
+| `effects` | For the eye only: no thrust, damage or guidance. Smoke does not drift with the wind. The dust of snow lives in one box about 2.4 m high that follows the strongest blow; the live renderer does not draw it, nor any other volume |
+| `sound` | Walls do not muffle and rooms do not echo; one listener; nothing shifts in pitch as it passes. Animals, voices, explosions, aircraft, rolling and sliding are silent. Levels are set by judgement, not measured. Sounds under way are not saved. No binding plays `sound.block` yet: the host hands it to its audio device |
+| `grime` | Threads neither pull bodies nor bar the way. Slime does not make anyone slip, and lies on the terrain only, not on floors and steps of buildings. Acid eats terrain only, and its pits are for drawing: the ground one walks on keeps its height. It hurts nobody; `grime.burns` tells whom it hit. Dust has one thickness for the whole map; how it looks is up to the live renderer, `render.image` shows webs and slime only. `wear` works out one square that repeats, not each wall by itself; its rates are chosen to look right, not measured |
+| `people` hair | Hair does not meet loose clothes, and hairs do not push each other apart. Thin strands can cross the face when the head turns fast. A long drawn cut falls mostly to the front of the shoulders. Fibre and drawn shading exist in the live renderer only; `render.image` draws hair as plain surfaces. |
+| `people`, `fauna` | Poses are not checked for balance; feet do not tilt with a slope; the ball of the foot sinks up to 2.5 cm in a run. Folds of cloth can pass through each other, most in seated skirts. Loose clothes do not meet a cap or a rucksack, so a scarf or cape goes through them. Of the bodies made by `embody`, a jellyfish is not driven by its strokes; a grub crawls and rolls on level ground and does not go round obstacles; neither changes the shape of the body that carries it. A soft one flattens on level ground only. A dress has its seam at the waist, where its skirt is held; patches do not wrinkle by themselves. Bodies that hit people are stopped as by a wall; there is no injury |
+| `physics` | Nothing breaks. The built-in solver has discrete collision. A rope holds two ends by the straight line between them, also where it runs over an edge; bodies do not feel its weight, and ropes do not meet each other. `firm` changes how a body looks, not how it collides |
+| `render` | In `render.image` water does not refract, hills and houses are a single dark tone in reflections, mist ends at the map border, and `render.texture` is not used. The live renderer has one path, WebGL 2, and no CPU path to match; its reflections come from the screen and one cube of the surroundings, so near things out of view are missing from them; its surrounding light is taken from the scene itself and HDRI files cannot be loaded |
+
+The Caligo offline motion study opts into indexed panels and swept vertex–face and edge–edge contacts in the body cloth solver. The body drives the cloth, not vice versa. Iterative contact response cannot guarantee separation; ordinary grid sheets keep their previous defaults.
 
 ## Editors and platforms
 
@@ -283,7 +345,7 @@ cmake --build build/wasm -j
 ctest --test-dir build/wasm --output-on-failure
 ```
 
-Keep `host.mjs`, `three.mjs`, `tessera.mjs` and `tessera.wasm` in one directory. `three.mjs` turns meshes and instances into three.js geometry, updates only what changed and blends between steps; see `examples/three/main.mjs`.
+Keep `host.mjs`, `three.mjs`, `live/`, `tessera.mjs` and `tessera.wasm` in one directory. `three.mjs` turns meshes and instances into three.js geometry, updates only what changed and blends between steps; see `examples/three/main.mjs`.
 
 ```js
 import { createTessera } from "./host.mjs";
@@ -291,6 +353,62 @@ const world = (await createTessera()).open("world", { size: 65 });
 world.call("physics.add", { position: [16, 4, 16] });
 world.tick(0.05);
 ```
+
+#### Colossus
+
+Open [Mistborne Depths](demo/mistborne-depths.html), a standalone offline demo. Recover three echoes and light the beacon on the original Mistborne walkway. Once the lower access opens, press G to descend, then cross the Colossus floor to the observation relay and press E to send the signal back. The lower floor opens in manual mode; Esc restores the guided tour. A direction key with space rolls to a side or ahead, or steps back, out of the way of the acid that the cocoons spit. The flat clip-on shoulder torch uses a 4.5 m cone and intermittent contact. Both floors share the female base and separate jacket, trousers, gloves and boots. The cloth solver relaxes the panels offline. Press Q to draw or return the weapon to the right thigh holster on either floor. Firing is not implemented. Other gear stays hidden; the torch beam remains active.
+
+Tufted bangs on the portrait rig follow the forehead in head space. The nearest visible hair mesh casts a local shadow along the key light, softening with separation. This extra sky occlusion fades from 8 to 12 m.
+
+The portrait rig lowers the head pivot and widens the neck towards the shoulders; the standing mesh may be shorter than the nominal collider. Painted faces use soft environmental fill that fades towards the collar.
+
+The loading screen shows weighted stage progress, item counts, elapsed time and worker status. Ambient occlusion advances after the GPU confirms each batch of three directions. The cover fades after the first frame.
+
+The live demo adds view-dependent portrait paint, lip clipping and outlines. This is a display correction, not a change to the neutral face. Depth and colour passes use the same outline and lip clipping. The head and torso share a neck profile and joint weights.
+
+Female bipeds (sex=1, including woman and old_woman) start from the new neutral head, body and hands. Existing hair, garments and collision proxies stay separate. Only eyelid closure is mapped; use female_base=0 for the legacy face sliders and speech shapes. Beyond 4 m it is drawn with about a quarter of the triangles, beyond 13 m with a thirtieth. Pleated skirts (pleated=true) share motion between folds and limit stretch; plain skirts keep the previous solver path.
+
+Wool remembers deep folds temporarily; other fabrics retain their original bending response. Opposite corners resist compression without adding tension to the weave. This does not prevent all self-intersections. See the [measurement notes](demo/colossus.md).
+
+#### Live renderer
+
+`piecesOf()` in `live/sheets.mjs` cuts a great still mesh into pieces by where they lie and adds coarser sets of indices; `coarserOf()` does the latter for skins that bend. Given to `live.mesh()` with their `pieces`, only what is in sight is drawn, and what is left out is smaller than half a pixel. Vertices stay as they are; at hard edges a gap of less than half a pixel can open.
+
+Give `present` an `eye` and `pixel`, the radians a pixel spans (`2 * tan(fov / 2) / height of the picture`), and ropes that have moved by less than half a pixel keep the mesh they had. Without `pixel` only ropes that lie still keep theirs.
+
+`live/live.mjs` draws the meshes, lamps, water and materials of the engines with WebGL 2 and no other library. Everything in a scene goes through the same steps: physically based materials with normal and roughness maps, high-range light from the scene's own surroundings, cascaded soft shadows and contact shadows, ambient occlusion, screen-space reflections, light in the air, water that refracts and absorbs, temporal antialiasing, motion blur by velocity, depth of field, bloom, automatic exposure and film tone mapping. Hair, soft bodies that let light through, silk and slime have laws of their own; dust lies on what is marked `dusty`, save where it is wet or swept. See `demo/colossus/main.mjs`.
+
+**Shadows of lamps.** Each lamp that stays where it is has a table, 1024 directions by 128 distances, of how high its light must pass to clear what stands nearer. `render.image` makes them by itself for the 32 lamps nearest to the eye and the target, and keeps them until something near a lamp changes; 24 lamps take about 0.14 s on an M2 Pro. The edges of the shadows lie within 10 cm of traced rays, and CPU and GPU share the same laws. A host that draws for itself asks `render.lampshades` and reads the table `render.lampshade`; after `live.shades(result, table)`, a lamp given to `frame()` with `shade`, its place in the list, throws shadows, up to 24 at once. When a door or anything else has moved, ask again and give the answer in the same way: only the lamps near it are worked out anew, `changed` in the answer tells which tables are others than the last time, and only those are sent to the graphics card. The glow of a lamp in the air is looked up in the same table, so that it no longer goes through walls and cars; of lamps without a table the nearest four use their own shadow maps, and the rest glow through as before.
+
+Limits: what hangs more than 0.5 m above the ground and is not joined to something below it, such as an awning, a bridge deck or the underside of a crown, throws no shadow from lamps; people, animals, aircraft and effects are left out of the tables; a thing less than 2.5 m wide right at a lamp counts as its mount and does not stand in its light. Lamps that move are treated as before: `render.image` takes a coarse look at the map from above, and the live renderer gives shadows to the nearest four of them.
+
+**Snow.** A thing added with `snow: 0..1` is snow where its colour is white, as the ground of `terrain` is where snow lies. Shadows, light that soaks through the rim of a print, and the blue at the bottom of a hollow are worked out on maps of heights, 6 m across at 8 mm and 96 m at 12.5 cm; beyond that snow is lit plainly. Up close it is a heap of crystals, and glints flash as the eye moves. `live.style = { grain, sparkle, soak }` tells how much of each. After changing such a thing in place, call `live.next`, `live.stand` or add it anew, so that the maps follow.
+
+**Water.** `live.waves(window, ripples, gleam)` with `hydro.gleam` puts the light the waves gather on the bed and foam on the water; `live.sheetsInAir(film)` draws `hydro.film`.
+
+**Styles.** `live.style = LOOKS.cel` from `live/styles.mjs` turns water, sky, ground, spray and finish into another picture: `plain`, `clear`, `cel`, `woodblock`, `pixel`, `seaglow`, `synthwave`, `lava`, `ice`, `swamp`. Every number of `PLAIN` can be set by itself, such as `{ ...LOOKS.lava, net: 1 }`; unknown names and broken values are refused. Styles change the picture only; people and buildings keep their materials unless `flatLight` is set. Check snow, water and styles with `node tests/looks.mjs`.
+
+Limits: the maps of snow see one height for each spot, so snow under a roof counts as the roof if both are marked `snow`; snow throws no light onto other things. Painted water covers all pools alike.
+
+**Figures made of points.** `live.cast({ pixels, relief, w, h, cell, dot, foot, deep })` loads a sheet of figures; `reliefOf()` in `live/sheets.mjs` works `relief` out from outlines and drawn lines, or give normals of your own with the height in alpha. `live.figures` lists who is there: `{ cast, cell, at, flip, color, glow, casts, hidden, girth, owner }`. Figures stand upright and face the eye, are drawn taller when seen from above so that they keep the shape of their picture, stay square and sharp, and go through the same light, occlusion and air as the scene. The 32 nearest to what is looked at throw the outline of the pose they are in, from the great light and from every lamp, on the ground, on walls and on each other, starting at the feet that are seen; none shades itself. A lamp whose `id` is a figure's `owner` is not blocked by who carries it.
+
+**A tilted lens in layers.** `live.look.lens = [0, strength, most pixels]` blurs by distance; `live.look.tilt = [middle, half that is sharp, half where it is full, how full]` adds blur above and below a band, as shares of the picture's height from its lower edge. What is before and what is behind are blurred apart: the near spreads over what is sharp, the far does not run into its edges. `focus` of `frame()` is a distance or a place, to which it moves smoothly.
+
+Limits: the shadow of a figure is one outline turned to the light, without real thickness; with light from the side it is still the outline of the front. Figures throw no shadows in the picture of the surroundings or in beams of light; water, slime and other clear things take their shadows from lamps but not from the great light, and silk and fine threads take neither. Seen from more than about 51° above they are stretched no further and look shorter. Check with `node tests/figures.mjs`, which needs Playwright and Chrome.
+
+**Keeping pace.** Call `live.keepUp(ms)` before each picture with the milliseconds since the last one, and the renderer goes down and up seven steps to hold 60 pictures a second:
+
+| Step | Resolution | Lamps | Places looked up for the lens |
+| --- | --- | --- | --- |
+| 0 | 100% | 24 | 48 |
+| 1 | 100% | 20 | 32 |
+| 2 | 90% | 20 | 32 |
+| 3 | 80% | 16 | 24 |
+| 4 | 70% | 12 | 20 |
+| 5 | 60% | 10 | 16 |
+| 6 | 50% | 8 | 12 |
+
+Lamps go dim one after the other, the farthest first. A stumble now and then changes nothing; a step up that proves too much is taken back and tried again only after a longer wait. If even the lowest step is no quicker, it is not the drawing that is slow, or the screen shows only 30 pictures a second: the picture goes back to what it was and stays so for a minute. For another aim, other steps or a finest step, put a `new Pace({ want, stair, at, top })` of `live/pace.mjs` into `live.pace`; without `keepUp` the finest step stays. The time between pictures does not tell a slow graphics card from a slow processor: with the latter, quality drops for some seconds before it comes back. Check with `node tests/pace.mjs`.
 
 **Vulkan.** Off by default. Needs Vulkan headers, a loader, glslc and Python 3. Tested on one device only, an Apple M2 Pro through MoltenVK.
 
@@ -300,12 +418,16 @@ cmake --build build/vulkan -j
 python3 tests/run.py --bin build/vulkan --gpu-check vulkan
 ```
 
+[A1 village integration exam](demo/village.md): the native measurements, offline WebAssembly preview build, and rain-night and bridge-gauge verification. The [A2 swarm retest](demo/swarm-a2-retest.md) retains the previous 300/300 arrival result. Route reopening, the covered impulse ratio, and foreground frame rate on the test machine passed; the web engine tick at 300+ live bugs still exceeds its budget.
+
+[A3 naval retest](demo/sea-battle.md#a3-剩余指标复测): the retained fixtures passed the turning, pitch, deck wash, seven-ship browser tick, and wave-front thresholds. The original 72-second interactive scenario was not available for an end-to-end rerun.
+
 ## Layout
 
 ```
 include/tessera/   C ABI (tessera.h), kernel headers (kernel/, gathered in kernel.hpp), body module (body/), plant module (plant/)
 src/kernel/        JSON, context, host, skinning, device layer; io/ holds the file formats
-src/body/          Creature archetypes: standard skeletons, bodies and motion for bipeds, quadrupeds, winged and finned
+src/body/          Creature archetypes: standard skeletons, bodies and motion for bipeds, quadrupeds, winged, finned, larvae and medusae
 src/plant/         Plant archetypes: standard growth for broadleaf, conifer, palm, shrub, herb and succulent
 src/rock/          Stone archetypes: boulders, blocks, slabs, shards and pebbles, cut and weathered; rock faces
 src/craft/         Craft archetypes: fighter, flying wing and missile, skinned over sections and trimmed where parts meet

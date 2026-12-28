@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <cmath>
 
-#include "settlement.hpp"
+#include "rooms.hpp"
 #ifdef TESSERA_WITH_MANIFOLD
 #include "solid.hpp"
 #endif
@@ -94,7 +94,7 @@ Json wings_of(const Site& b) {
   return out;
 }
 
-Mesh building(const Site& b, SolidParts* solid, double roof_snow) {
+Mesh building(const Site& b, SolidParts* solid, double roof_snow, bool inside) {
   const Kind& k = *kind_of(b.type);
   const Style& s = kStyles[std::max(0, style_index(b.style))];
   const std::string id = k.id;
@@ -177,6 +177,14 @@ Mesh building(const Site& b, SolidParts* solid, double roof_snow) {
       for (size_t i = 0; i + 2 < v->size(); i += 3) (*v)[i] = -(*v)[i], (*v)[i + 2] = -(*v)[i + 2];
     return m;
   }
+  if (inside) hollow(kit, b, k, s, masses, interior_of(b));
+#ifdef TESSERA_WITH_MANIFOLD
+  const bool furnished = collision && b.rooms;  // what stands inside stops things too
+  if (furnished)
+    for (const auto& q : interior_of(b).solid) solid_box(*solid, {q[0], q[1], q[2]}, {2 * q[3], 2 * q[4], 2 * q[5]});
+#else
+  constexpr bool furnished = false;
+#endif
   for (size_t mi = 0; mi < masses.size(); ++mi) {
     const Mass& m = masses[mi];
     const double w = m.w, d = m.d;
@@ -184,6 +192,7 @@ Mesh building(const Site& b, SolidParts* solid, double roof_snow) {
     if (mi == 0) primary_plan = p;
     const double H = p.height;
     Faces fc{m.cx, m.cz, w, d};
+    if (!inside && !furnished) {
     kit.mat = m_stone;
     kit.box(m.cx, -1.5, m.cz, w + .24, 1.8, d + .24, s.base, MeshBuilder::kNoBottom);  // foundation, its top 0.3 above the ground
     kit.mat = m_wall;
@@ -248,6 +257,7 @@ Mesh building(const Site& b, SolidParts* solid, double roof_snow) {
           }
       }
     }
+    }
     kit.mat = m_roof;
     const Frame frame = frame_of(m, k, s, compound);
     const Roof roof = (compound && b.shape == "courtyard" && frame.roof == kGable && (m.role == 0 || m.role == 2)) ? kHip : frame.roof;
@@ -299,20 +309,21 @@ Mesh building(const Site& b, SolidParts* solid, double roof_snow) {
       }
     } else {
       uint32_t parapet = std::string(s.id) == "desert" ? s.wall : s.trim;
+      const double foot = collision ? H : H + .15, rim = H + .8 - foot;  // on the slab
       kit.box(m.cx, H - .05, m.cz, w, .2, d, roof_col, MeshBuilder::kNoBottom);
       if (!compound) {
         for (int sd : {-1, 1}) {
-          kit.box(m.cx, H, m.cz + sd * (d / 2 - .12), w, .8, .24, parapet, MeshBuilder::kNoBottom);
-          kit.box(m.cx + sd * (w / 2 - .12), H, m.cz, .24, .8, d, parapet, MeshBuilder::kNoBottom);
+          kit.box(m.cx, foot, m.cz + sd * (d / 2 - .12), w, rim, .24, parapet, MeshBuilder::kNoBottom);
+          kit.box(m.cx + sd * (w / 2 - .12), foot, m.cz, .24, rim, collision ? d : d - .48, parapet, MeshBuilder::kNoBottom);
         }
       } else {
         for (int face = 0; face < 4; ++face)
           for (auto [r0, r1] : outer_runs(masses, mi, face)) {
             double mid = (r0 + r1) / 2, span = r1 - r0;
-            if (face == 0) kit.box(mid, H, m.cz + d / 2 - .12, span, .8, .24, parapet, MeshBuilder::kNoBottom);
-            else if (face == 1) kit.box(mid, H, m.cz - d / 2 + .12, span, .8, .24, parapet, MeshBuilder::kNoBottom);
-            else if (face == 2) kit.box(m.cx + w / 2 - .12, H, mid, .24, .8, span, parapet, MeshBuilder::kNoBottom);
-            else kit.box(m.cx - w / 2 + .12, H, mid, .24, .8, span, parapet, MeshBuilder::kNoBottom);
+            if (face == 0) kit.box(mid, foot, m.cz + d / 2 - .12, span, rim, .24, parapet, MeshBuilder::kNoBottom);
+            else if (face == 1) kit.box(mid, foot, m.cz - d / 2 + .12, span, rim, .24, parapet, MeshBuilder::kNoBottom);
+            else if (face == 2) kit.box(m.cx + w / 2 - .12, foot, mid, .24, rim, span, parapet, MeshBuilder::kNoBottom);
+            else kit.box(m.cx - w / 2 + .12, foot, mid, .24, rim, span, parapet, MeshBuilder::kNoBottom);
           }
       }
       if (k.flat && mi == 0) kit.box(m.cx + w * .12, H + .15, m.cz - d * .1, w * .3, office ? 2.6 : 1.8, d * .3, 0x9a9a9a, MeshBuilder::kNoBottom);

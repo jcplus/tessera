@@ -47,7 +47,12 @@ class Cloth {
   // round: its last column joins its first, and the x of `flat` is how far the next
   // column is from this one there, which need not add up to a flat piece.
   // Without `arms` it takes no notice of the arms of what it lies on.
-  int lay(int rows, int cols, const Flat& flat, const Place& place, const Fabric& f, bool closed = false, bool arms = true);
+  int lay(int rows, int cols, const Flat& flat, const Place& place, const Fabric& f, bool closed = false, bool arms = true, int period = 0);
+	// Indexed sewn panels. Rest triangles are unfolded in metres.
+	int lay_mesh(const std::vector<V3>& xyz, const std::vector<uint32_t>& faces, const Fabric& f);
+	double sweep_gap = 0; // metres; zero leaves legacy sheets unchanged
+	size_t sweep_contacts = 0;
+
   void near(int point, double off) { off_[size_t(point)] = off; }  // kept off a body by this and not kSkin
   void hold(int point);  // it goes where step() is told, in the order of these calls
 
@@ -55,6 +60,8 @@ class Cloth {
   // `air` the velocity of the air at a place.
   void step(double dt, const std::vector<V3>& held, const Shell& shell, const std::function<V3(V3)>& air);
   void place(const std::function<V3(V3)>& to);  // set down elsewhere, at rest
+	// Relax velocities toward local carrier motion without moving any point.
+	void entrain(const V3* flow, double rate, double limit);
   void go(V3 v);                                // all of it is under way at that speed
   void carry(const std::function<V3(V3)>& to, const std::function<V3(V3)>& turn);  // elsewhere, as it moves now
 
@@ -70,6 +77,12 @@ class Cloth {
   int parts = 4, sweeps = 4;  // steps in one call and times round in each
 
  private:
+	int assemble(int rows, int cols, const Flat&, const Place&, const Fabric&, bool closed,
+		bool arms, int period, const std::vector<uint32_t>* faces);
+	void sweep(const std::vector<V3>& old, const Shell&, int part);
+	struct Limit { int a, b; double length; };
+	std::vector<Limit> limits_;
+	std::vector<std::vector<int>> neighbors_;
   struct Tri {
     int v[3];
     double w[3], f[3];  // how the threads along and across move with each point
@@ -78,6 +91,7 @@ class Cloth {
   struct Hinge {
     int v[4];
     double w[4], k, creak;
+		double cut, rest;  // distance across the fold, flat and remembered (m)
   };
   struct Ref { int at, corner; };
   struct Touch {         // what a point is kept off
@@ -96,6 +110,8 @@ class Cloth {
     bool closed;
     int tri_from, tri_to;
     int wide = 0;              // how far apart the numbers of two of the few that meet can be
+		int period = 0;  // samples in a pleat, zero for plain fabric
+		std::vector<double> limits;  // squared warp and weft extension limits
     std::vector<double> mass;  // over pairs of the few, `wide` + 1 a row
   };
   struct Strung {
@@ -104,6 +120,7 @@ class Cloth {
   };
   struct Few { int to[4]; double w[4], f[4], p[4]; };  // what a triangle takes from the few
   bool beside(int a, int b) const;
+	void carry_folds(const Sheet& s, const std::vector<V3>& old);
   void finish();
   void swing(const Sheet& s, double ih, const std::vector<V3>& aim, const std::vector<V3>& old, double at);
   double cost(const Sheet& s, double ih, const std::vector<V3>& aim, const std::vector<V3>& old, double at) const;

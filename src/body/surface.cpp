@@ -11,6 +11,17 @@
 
 namespace tessera::body {
 
+std::vector<Joint> joints_of(const Rig& rig) {
+  std::vector<Joint> out;
+  for (const Bone& b : rig.bones) {
+    Joint j;
+    j.name = b.name, j.parent = b.parent;
+    V3 off = b.parent >= 0 ? b.head - rig.bones[size_t(b.parent)].head : b.head;
+    j.offset[0] = float(off.x), j.offset[1] = float(off.y), j.offset[2] = float(off.z);
+    out.push_back(j);
+  }
+  return out;
+}
 
 Mesh grow(const Design& d, const Rig& rig) {
   const double h = rig.cell, k = std::max(rig.blend, 1e-4);
@@ -98,13 +109,7 @@ Mesh grow(const Design& d, const Rig& rig) {
       skin->weights.insert(skin->weights.end(), &jw[src * 4], &jw[src * 4] + 4);
     }
   }
-  for (const Bone& b : rig.bones) {
-    Joint j;
-    j.name = b.name, j.parent = b.parent;
-    V3 off = b.parent >= 0 ? b.head - rig.bones[size_t(b.parent)].head : b.head;
-    j.offset[0] = float(off.x), j.offset[1] = float(off.y), j.offset[2] = float(off.z);
-    skin->joints.push_back(j);
-  }
+  skin->joints = joints_of(rig);
   m.skin = skin;
   return m;
 }

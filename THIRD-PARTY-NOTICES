@@ -5,6 +5,26 @@ Tessera contains portions derived from the works below. Unless noted otherwise
 each is under the MIT License, whose text is at the end of this file and applies
 to each with its own copyright line. Keep this file with every copy of Tessera, in source or binary form.
 
+- ThreadFit
+  Copyright (c) 2026 ThreadFit contributors
+  MIT applies to code only. Character assets are separately licensed.
+
+- Frostbitten Hair WebGPU
+  https://github.com/Scthe/frostbitten-hair-webgpu
+  Copyright (c) 2024 Marcin Matuszczyk
+
+- TressFX
+  https://github.com/GPUOpen-Effects/TressFX
+  Copyright (c) 2019 Advanced Micro Devices, Inc. All rights reserved.
+
+- three-vrm
+  https://github.com/pixiv/three-vrm
+  Copyright (c) 2019-2026 pixiv Inc.
+
+- URPSimpleGenshinShaders
+  https://github.com/NoiRC256/URPSimpleGenshinShaders
+  Copyright (c) 2020 ColinLeung-NiloCat
+
 - swash
   https://github.com/Zicore/swash
   Copyright (c) 2026 Zicore
@@ -53,6 +73,10 @@ to each with its own copyright line. Keep this file with every copy of Tessera, 
   https://github.com/opopina/fashioncraft
   Copyright (c) 2026 erythrofr and ClothCraft contributors
   Copyright (c) 2026 Ricardo Rivadeneira and FashionCraft contributors
+
+- wobble-fx
+  https://github.com/dxu/wobble-fx
+  Copyright (c) 2026 dxu
 
 - three.js, in demo/ride/vendor, demo/run/vendor and demo/caligo-tempestas
   https://github.com/mrdoob/three.js

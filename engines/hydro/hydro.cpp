@@ -26,6 +26,7 @@
 #include <map>
 #include <queue>
 
+#include "ripples.hpp"
 #include "deep.hpp"
 #include "sea.hpp"
 #include "spray.hpp"
@@ -163,7 +164,7 @@ class Hydro : public Engine {
     d["name"] = "hydro";
     d["version"] = kVersion;
     d["summary"] = "Shallow-water flow with momentum and bed friction: rivers from beyond the map, springs, pouring, outlets; the border is open. Swell that breaks on the shore, steep fronts whose crests curl over, foam, hulls that press the water aside, and a wind sea on open water. Realtime ticks or baked to rest.";
-    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "terrain.inflow", "stone.instances", "stone.face", "settlement.solid", "settlement.roof", "weather.state", "weather.rain", "planet.state", "physics.hull", "physics.splash", "physics.bodies (display only)", "sand.depth (display only)"});
+    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "terrain.inflow", "stone.instances", "stone.face", "settlement.solid", "settlement.roof", "weather.state", "weather.rain", "planet.state", "physics.hull", "physics.splash", "physics.poses", "physics.bodies", "sand.depth (display only)"});
     declare(d, R"J({
       "hydro.depth":{"kind":"channel","for":"engines","holds":["depth of water over the ground, m; its surface is terrain.height plus this"],"range":[0,null],
         "when":"every tick while water moves"},
@@ -178,6 +179,13 @@ class Hydro : public Engine {
         "when":"with hydro.depth"},
       "hydro.surface":{"kind":"channel","for":"engines","holds":["shift of the surface along x, m","up, m, from terrain.height plus hydro.depth","along z, m","white of whitecaps, 0..1"],
         "when":"with hydro.depth and with the wind; only while something shifts it: crests that go over, the wind sea, hulls, over which it closes"},
+      "hydro.still":{"kind":"channel","for":"host","holds":["height of the water at rest, m, carried on past its rim, where it sinks below the bed; -1e6 where there is none near"],"when":"twice a second while hydro.ripples is on"},
+      "hydro.ripples":{"kind":"table","for":"host","holds":["shift of the surface up, m","depth of the water at rest, m"],"when":"each tick while hydro.ripples is on, x running fastest"},
+      "hydro.window":{"kind":"table","for":"host","holds":["least x of hydro.ripples, m","least z, m","size of its cells, m","cells to a side"],"when":"with hydro.ripples"},
+      "hydro.drops":{"kind":"table","for":"host","holds":["x, m","y, m","z, m","speed along x, m/s","up, m/s","along z, m/s","radius, m"],"when":"with hydro.ripples; the drops in the air"},
+      "hydro.gleam":{"kind":"table","for":"host","holds":["sunlight that the waves of the cell gather on the bed, 1 under flat water; it falls where the sun through flat water would","foam, 1 covers the cell"],"range":[0,null],"when":"with hydro.ripples, cell by cell"},
+      "hydro.film":{"kind":"table","for":"host","holds":["x of a sheet of water in the air, m","y, m","z, m","normal along x","up","along z","what is left of its strength; torn where it is 0 or less"],
+        "when":"with hydro.ripples; at most 6 sheets of 17 rows of 192, a row closed to a ring, the lip first"},
       "hydro.breakers":{"kind":"rows","for":"host","holds":["x of a lip that goes over, m","y, m","z, m","speed along x, m/s","up, m/s","along z, m/s","water it throws, m3/s"],
         "when":"with hydro.surface; only while waves break"},
       "hydro.washes":{"kind":"list","for":"engines","holds":{"body":"id in physics.bodies","x":"middle of the water on top of it, m","z":"m","volume":"m3 that stand over its deck; water beside a leaning side is not counted","depth":"the most, m"},
@@ -208,6 +216,8 @@ class Hydro : public Engine {
                          Json::parse(R"({"x":"start, metres","z":"start, metres","rate":"cubic metres per second, 0.1..1000, default 5","width":"half width of the bed, 0.5..30, default by rate","depth":"bed depth, 0..10, default by rate and slope","lakes":"fill the hollows on the way, default true"})"));
     o["rivers"] = op_spec("The rivers the land itself calls for: every valley that drains enough land gets water by its share, rivers from beyond the map (terrain.inflow) come in over the border, and all leave at the edge or in the sea. Replaces earlier springs and inflows.",
                           Json::parse(R"({"rate":"cubic metres per second of the largest river, 0.1..1000, default by the land it drains","min_rate":"smallest stream drawn, default a 25th of rate","carve":"cut beds that fit the water, default true","lakes":"fill the hollows on the way, default true"})"));
+    o["ripples"] = op_spec("Work out shallow water finely about a place or a body: whoever walks through it raises waves by every step that run over the true depth and turn back at the rim, and throws up drops. What falls in raises a crown whose sheet spreads, thins and tears into drops, and leaves foam; the waves gather sunlight on the bed. The rim follows the small unevenness of the ground and not the grid. One window at a time; set anew it starts calm.",
+                           Json::parse(R"({"follow":"body of physics.poses to stay with","x":"middle, metres; required without follow","z":"metres","size":"metres to a side, 2..64, default 14","cell":"metres, 0.03..0.5, default 0.08; at most 512 to a side","remove":"true to stop"})"));
     o["bed"] = op_spec("Roughness of the bed, Manning's n: about 0.03 for a clean stream, 0.1 for dense growth, 0 for none.", Json::parse(R"({"roughness":"0..0.3, default 0.035"})"));
     o["swell"] = op_spec("Swell that comes in over the sea border, steepens over the shallows, breaks and runs up the shore: a long groundswell crossed by a weaker, shorter one, so that waves come in sets. Baking to rest leaves it out.",
                          Json::parse(R"({"height":"significant height at the border, metres, 0..6; 0 for a calm sea","period":"seconds between crests, 4..25, default 8","direction":"way the waves travel, radians in map axes, default straight in over the sea border","regular":"share of the energy in the groundswell, 0.5..1, default 0.9","crossing":"angle between the two, radians, 0..1.2, default 0.785"})"));
@@ -226,6 +236,7 @@ class Hydro : public Engine {
     const int n = ctx.n;
     auto& d = ctx.channel("hydro.depth").data;
     if (op == "reset") {
+      ripples_.clear(ctx);
       std::fill(d.begin(), d.end(), 0.f);
       ctx.records["hydro.ports"] = Json::array();
       ctx.records["hydro.edges"] = Json::array();
@@ -292,6 +303,15 @@ class Hydro : public Engine {
     }
     if (op == "swell") return swell(ctx, a);
     if (op == "fall") return fall(ctx, a);
+    if (op == "ripples") {
+      if (a.flag("remove", false)) {
+        ripples_.clear(ctx);
+        Json r = Json::object();
+        r["removed"] = true;
+        return r;
+      }
+      return ripples_.set(ctx, a);
+    }
     if (op == "drain") {
       const std::vector<Pair> walls = barriers(ctx);
       const Channel* ground = ctx.find("terrain.height");
@@ -341,7 +361,13 @@ class Hydro : public Engine {
     throw Error("hydro has no op '" + op + "'");
   }
 
+  hydro::Ripples ripples_;
   bool tick(Context& ctx, double dt) override {
+    const bool on = flow(ctx, dt);
+    ripples_.step(ctx, dt);
+    return on || ripples_.on();
+  }
+  bool flow(Context& ctx, double dt) {
     if (!ctx.find("terrain.height")) return false;
     // Rain and melting snow from the weather engine feed and wake the water.
     auto w = ctx.records.find("weather.state");
@@ -384,6 +410,7 @@ class Hydro : public Engine {
     const Channel* dc = ctx.find("hydro.depth");
     if (!dc) return;
     for (size_t i = 0; i < sprays_.size(); ++i) sprays_[i]->draw(scene, "water.fall" + std::to_string(i));
+    ripples_.draw(scene);
     const int n = ctx.n;
     const auto& d = dc->data;
     const Channel* hc = ctx.find("terrain.height");
@@ -397,12 +424,12 @@ class Hydro : public Engine {
       hydro::lace(suds, n, h.data(), *shore, d.data(), scene.has_eye ? scene.eye : nullptr);
       if (!suds.indices.empty()) scene.add(std::move(suds));
     }
+    if (!scene.wants("water")) return;
     const WaterSurface top = water_surface(ctx);
     if (!top.any()) return;
     const Channel *foam = ctx.find("hydro.foam"), *lay = ctx.find("hydro.surface"), *cover = ctx.find("terrain.cover"), *sand = ctx.find("sand.depth");
     Mesh m;
     m.name = "water";
-    if (!scene.wants(m.name)) return;
     m.double_sided = true;
     std::vector<int> remap(d.size(), -1);
     auto vertex = [&](int i) {
@@ -467,11 +494,13 @@ class Hydro : public Engine {
     s["motion"] = Json::list(pairs);
     s["sea_time"] = sea_time_;
     if (deep_.on()) s["easing"] = Json::list(deep_.state());
+    if (ripples_.on()) s["ripples"] = ripples_.save();
     return s;
   }
   void load(Context& ctx, const Json& s) override {
     awake_ = s.flag("awake", false);
     sea_time_ = s.num("sea_time", 0);
+    ripples_.load(ctx, s.get("ripples"));
     drops_.clear();
     for (const auto& p : s.get("drops").items()) drops_.push_back({p[0].number(), p[1].number(), p[2].number(), p[3].number(), p[4].number()});
     momentum(ctx, true);
@@ -491,7 +520,25 @@ class Hydro : public Engine {
 
  private:
   hydro::Deep deep_;
-  std::vector<Pair> speed_, flow_, next_;  // velocity, discharge per metre of edge, velocity being worked out
+  std::vector<Pair> speed_, flow_;  // velocity, discharge per metre of edge
+  // Both parts by themselves, as whole rows are worked.
+  struct Apart {
+    std::vector<float> x, z;
+    void take(const std::vector<Pair>& from) {
+      x.resize(from.size()), z.resize(from.size());
+      float *a = x.data(), *b = z.data();
+      const Pair* p = from.data();
+      ALL_AT_ONCE for (size_t i = 0; i < from.size(); ++i) a[i] = p[i].x, b[i] = p[i].z;
+    }
+    void give(std::vector<Pair>& to) const {
+      const float *a = x.data(), *b = z.data();
+      Pair* p = to.data();
+      ALL_AT_ONCE for (size_t i = 0; i < to.size(); ++i) p[i].x = a[i], p[i].z = b[i];
+    }
+  };
+  Apart speeds_, flows_, nexts_, stops_;  // speed_, flow_, what comes next and the walls, while they are worked on
+  Apart lie_;                   // see lay()
+  std::vector<float> lie_of_;  // the bed it was worked out for
   std::vector<Drop> drops_;
   bool awake_ = false;
   int rest_ = 0;
@@ -528,7 +575,7 @@ class Hydro : public Engine {
   }
   void momentum(Context& ctx, bool clear) {
     size_t cells = size_t(ctx.n) * ctx.n;
-    if (clear || speed_.size() != cells) speed_.assign(cells, {}), flow_ = next_ = speed_, deep_.clear();
+    if (clear || speed_.size() != cells) speed_.assign(cells, {}), flow_ = speed_, deep_.clear();
   }
   struct Port {
     int k;
@@ -1149,32 +1196,50 @@ class Hydro : public Engine {
   // the GPU kernels. `before` and `after` are the neighbouring edges along the
   // flow, `left` and `right` those beside it, with the discharge that crosses
   // from each.
+  // `lie` is 1 on level ground and less the steeper the bed runs along the edge.
   INLINE_ALWAYS float edge_speed(float hi, float di, float hj, float dj, float u, float before, float after, float in, float out, float left, float right,
-                   float from_left, float to_right, float rough, float wall, float ease, float dt, float cap, float g) {
+                   float from_left, float to_right, float rough, float wall, float ease, float lie, float dt, float cap, float g) {
     float zi = hi + di, zj = hj + dj, deep = std::max(zi, zj) - std::max({hi, hj, wall});
-    const float mean = std::max(.5f * (di + dj), .001f), most = .90f / dt, bed = hj - hi;
+    const float each = 1 / std::max(.5f * (di + dj), .001f), most = .90f / dt;
+    constexpr float kShare = 1 / .18f;
     float u0 = u;
-    u0 += ((dj < .18f) & (zi > zj) & (before > u0)) ? (before - u0) * (1.f - dj / .18f) : 0.f;
-    u0 += ((di < .18f) & (zj > zi) & (after < u0)) ? (after - u0) * (1.f - di / .18f) : 0.f;
-    float adv_in = std::min(std::max(in, 0.f) / mean, most);
+    u0 += ((dj < .18f) & (zi > zj) & (before > u0)) ? (before - u0) * (1.f - dj * kShare) : 0.f;
+    u0 += ((di < .18f) & (zj > zi) & (after < u0)) ? (after - u0) * (1.f - di * kShare) : 0.f;
+    float adv_in = std::min(std::max(in, 0.f) * each, most);
     adv_in = u0 > before ? std::min(adv_in, std::max(u0, 0.f)) : adv_in;
-    float adv_out = std::max(std::min(out, 0.f) / mean, -most);
+    float adv_out = std::max(std::min(out, 0.f) * each, -most);
     adv_out = u0 < after ? std::max(adv_out, std::min(u0, 0.f)) : adv_out;
     float carried = adv_in * (u0 - before) + adv_out * (after - u0) +
-                    std::min(std::max(from_left, 0.f) / mean, most) * (u0 - left) + std::max(std::min(to_right, 0.f) / mean, -most) * (right - u0);
-    float v = u0 - dt * (carried + g * (std::max(zj, wall) - std::max(zi, wall) + ease) / std::sqrt(1 + bed * bed));
+                    std::min(std::max(from_left, 0.f) * each, most) * (u0 - left) + std::max(std::min(to_right, 0.f) * each, -most) * (right - u0);
+    float v = u0 - dt * (carried + g * (std::max(zj, wall) - std::max(zi, wall) + ease) * lie);
     // Manning's law, solved for the new speed.
-    const float over = std::max(deep, .001f), drag = dt * g * rough * rough / (over * cube_root(over));
+    const float root = over_cube_root(std::max(deep, .001f)), drag = dt * g * rough * rough * (root * root) * (root * root);
     v = 2 * v / (1 + std::sqrt(1 + 4 * drag * std::fabs(v)));
-    v /= 1 + dt * .3f / (1 + .25f * deep * deep) * std::max(0.f, 1 - std::fabs(v) / .1f);  // slow water comes to rest, the sooner the thinner
+    // Slow water comes to rest, the sooner the thinner.
+    const float thick = 1 + .25f * deep * deep;
+    v *= thick / (thick + dt * .3f * std::max(0.f, 1 - std::fabs(v) * 10));
     v = std::max(-cap, std::min(v, cap));
     return ((deep < kThin) | (std::fabs(v) < 1e-5f)) ? 0.f : v;
   }
-  // Written out so that a whole row can be worked at once.
-  INLINE_ALWAYS float cube_root(float v) {
-    float r = std::bit_cast<float>(std::bit_cast<int32_t>(v) / 3 + 0x2a514067);
-    for (int i = 0; i < 3; ++i) r = (2 * r + v / (r * r)) / 3;
+  // One over the cube root, without a division, so that a whole row can be worked at once.
+  INLINE_ALWAYS float over_cube_root(float v) {
+    float r = std::bit_cast<float>(0x54a2fa8c - int32_t(float(std::bit_cast<int32_t>(v)) * (1 / 3.f)));
+    for (int i = 0; i < 2; ++i) {
+      const float off = 1 - v * r * r * r;
+      r += r * off * (1 / 3.f + off * (2 / 9.f));
+    }
     return r;
+  }
+  // How the bed lies along the edges to the east and the south; kept while it stays as it is.
+  void lay(const std::vector<float>& h, int n) {
+    if (lie_of_ == h) return;
+    lie_of_ = h, lie_.x.assign(h.size(), 1), lie_.z.assign(h.size(), 1);
+    const auto lie = [&](size_t i, size_t j) { return 1 / std::sqrt(1 + (h[j] - h[i]) * (h[j] - h[i])); };
+    for (size_t z = 0, i = 0; z < size_t(n); ++z)
+      for (size_t x = 0; x < size_t(n); ++x, ++i) {
+        if (x + 1 < size_t(n)) lie_.x[i] = lie(i, i + 1);
+        if (z + 1 < size_t(n)) lie_.z[i] = lie(i, i + size_t(n));
+      }
   }
   INLINE_ALWAYS float minmod(float a, float b) {
     return std::max(0.f, std::min(a, b)) + std::min(0.f, std::max(a, b));
@@ -1182,8 +1247,9 @@ class Hydro : public Engine {
   INLINE_ALWAYS float moved(float hi, float di, float hj, float dj, float z_prev, float z_next, float u, float wall) {
     const float zi = hi + di, zj = hj + dj;
     const float w = std::max(0.f, std::min((std::min(di, dj) - 0.04f) * 25.f, 1.f));
-    const float slope = u > 0 ? minmod(zi - z_prev, zj - zi) : minmod(zj - z_next, zi - zj);
-    return u * std::max(0.f, (u > 0 ? zi : zj) + .5f * w * slope - std::max(std::max(hi, hj), wall));
+    // Both ways, and then the one it runs: so a whole row can be worked at once.
+    const float on = zi + .5f * w * minmod(zi - z_prev, zj - zi), back = zj + .5f * w * minmod(zj - z_next, zi - zj);
+    return u * std::max(0.f, (u > 0 ? on : back) - std::max(std::max(hi, hj), wall));
   }
 
   // Passes per step so that the fastest wave crosses a third of a cell.
@@ -1336,62 +1402,64 @@ class Hydro : public Engine {
     deep_.solve(h.data(), d.data(), &walls[0].x);
     const float* deep = deep_.on() ? deep_.told() : nullptr;
     // The inside of the map in whole rows, then its rim with what is missing there.
-    const Pair *v = speed_.data(), *q = flow_.data(), *wall = walls.data();
-    Pair* next = next_.data();
+    using At = std::ptrdiff_t;
+    const float *vx = speeds_.x.data(), *vz = speeds_.z.data(), *qx = flows_.x.data(), *qz = flows_.z.data(), *wx = stops_.x.data(), *wz = stops_.z.data(), *lx = lie_.x.data(), *lz = lie_.z.data();
+    float *nx = nexts_.x.data(), *nz = nexts_.z.data();
     const float *hh = h.data(), *dd = d.data(), *rr = rm.data();
-    auto east = [=](int i, bool w, bool a, bool b) INLINE_THIS {
-      const int j = i + 1, up = a ? n : 0, down = b ? n : 0, back = w ? 1 : 0;
-      return edge_speed(hh[i], dd[i], hh[j], dd[j], v[i].x, w ? v[i - back].x : 0, v[j].x, .5f * ((w ? q[i - back].x : 0) + q[i].x), .5f * (q[i].x + q[j].x),
-                        a ? v[i - up].x : 0, b ? v[i + down].x : 0, a ? .5f * (q[i - up].z + q[j - up].z) : 0, .5f * (q[i].z + q[j].z),
-                        .5f * (rr[i] + rr[j]), wall[i].x, deep ? deep[i * 4] : 0, dt, cap, g);
+    auto east = [=]<bool Deep>(At i, bool w, bool a, bool b) INLINE_THIS {
+      const At j = i + 1, up = a ? n : 0, down = b ? n : 0, back = w ? 1 : 0;
+      return edge_speed(hh[i], dd[i], hh[j], dd[j], vx[i], w ? vx[i - back] : 0, vx[j], .5f * ((w ? qx[i - back] : 0) + qx[i]), .5f * (qx[i] + qx[j]),
+                        a ? vx[i - up] : 0, b ? vx[i + down] : 0, a ? .5f * (qz[i - up] + qz[j - up]) : 0, .5f * (qz[i] + qz[j]),
+                        .5f * (rr[i] + rr[j]), wx[i], Deep ? deep[i * 4] : 0, lx[i], dt, cap, g);
     };
-    auto south = [=](int i, bool w, bool a, bool e) INLINE_THIS {
-      const int j = i + n, up = a ? n : 0, back = w ? 1 : 0, on = e ? 1 : 0;
-      return edge_speed(hh[i], dd[i], hh[j], dd[j], v[i].z, a ? v[i - up].z : 0, v[j].z, .5f * ((a ? q[i - up].z : 0) + q[i].z), .5f * (q[i].z + q[j].z),
-                        w ? v[i - back].z : 0, e ? v[i + on].z : 0, w ? .5f * (q[i - back].x + q[j - back].x) : 0, .5f * (q[i].x + q[j].x),
-                        .5f * (rr[i] + rr[j]), wall[i].z, deep ? deep[i * 4 + 1] : 0, dt, cap, g);
+    auto south = [=]<bool Deep>(At i, bool w, bool a, bool e) INLINE_THIS {
+      const At j = i + n, up = a ? n : 0, back = w ? 1 : 0, on = e ? 1 : 0;
+      return edge_speed(hh[i], dd[i], hh[j], dd[j], vz[i], a ? vz[i - up] : 0, vz[j], .5f * ((a ? qz[i - up] : 0) + qz[i]), .5f * (qz[i] + qz[j]),
+                        w ? vz[i - back] : 0, e ? vz[i + on] : 0, w ? .5f * (qx[i - back] + qx[j - back]) : 0, .5f * (qx[i] + qx[j]),
+                        .5f * (rr[i] + rr[j]), wz[i], Deep ? deep[i * 4 + 1] : 0, lz[i], dt, cap, g);
     };
-    auto rim = [&](int x, int z) {
-      const int i = z * n + x;
+    auto rim = [&]<bool Deep>(int x, int z) {
+      const At i = At(z) * n + x;
       const bool w = x > 0, a = z > 0, e = x < n - 1, b = z < n - 1;
-      next[i] = {e ? east(i, w, a, b) : 0, b ? south(i, w, a, e) : 0};
+      nx[i] = e ? east.template operator()<Deep>(i, w, a, b) : 0, nz[i] = b ? south.template operator()<Deep>(i, w, a, e) : 0;
     };
-    share_out(n, kRows, [&](int z0, int z1) {
+    auto fresh = [&]<bool Deep>(int z0, int z1) {
       for (int z = z0; z < z1; ++z) {
         if (z == 0 || z == n - 1) {
-          for (int x = 0; x < n; ++x) rim(x, z);
+          for (int x = 0; x < n; ++x) rim.template operator()<Deep>(x, z);
           continue;
         }
-        const int from = z * n + 1, to = (z + 1) * n - 1;
+        const At from = At(z) * n + 1, to = At(z + 1) * n - 1;
         if (std::all_of(dd + from - 1 - n, dd + to + 1 + n, [](float v) { return v <= 0; })) {
-          std::fill(next + from - 1, next + to + 1, Pair());
+          std::fill(nx + from - 1, nx + to + 1, 0.f), std::fill(nz + from - 1, nz + to + 1, 0.f);
           continue;
         }
-        ALL_AT_ONCE for (int i = from; i < to; ++i) next[i].x = east(i, true, true, true);
-        ALL_AT_ONCE for (int i = from; i < to; ++i) next[i].z = south(i, true, true, true);
-        rim(0, z), rim(n - 1, z);
+        ALL_AT_ONCE for (At i = from; i < to; ++i) nx[i] = east.template operator()<Deep>(i, true, true, true);
+        ALL_AT_ONCE for (At i = from; i < to; ++i) nz[i] = south.template operator()<Deep>(i, true, true, true);
+        rim.template operator()<Deep>(0, z), rim.template operator()<Deep>(n - 1, z);
       }
-    });
-    speed_.swap(next_);
+    };
+    share_out(n, kRows, [&](int z0, int z1) { deep ? fresh.template operator()<true>(z0, z1) : fresh.template operator()<false>(z0, z1); });
+    speeds_.x.swap(nexts_.x), speeds_.z.swap(nexts_.z);
     // What goes over the edges; near the rim there is no cell farther on to tell the slope by.
-    v = speed_.data();
-    Pair* out = flow_.data();
-    auto level = [=](int i) INLINE_THIS { return hh[i] + dd[i]; };
+    vx = speeds_.x.data(), vz = speeds_.z.data();
+    float *ox = flows_.x.data(), *oz = flows_.z.data();
+    auto level = [=](At i) INLINE_THIS { return hh[i] + dd[i]; };
     auto row = [&]<bool Deep>(int z) {
-      const int from = z * n, up = z > 0 ? n : 0, down = z + 2 < n ? 2 * n : n;
+      const At from = At(z) * n, up = z > 0 ? n : 0, down = z + 2 < n ? 2 * n : n;
       if (z + 1 < n) {
-        ALL_AT_ONCE for (int i = from; i < from + n; ++i)
-          out[i].z = moved(hh[i], dd[i], hh[i + n], dd[i + n], level(i - up), level(i + down), v[i].z, wall[i].z) + (Deep ? deep[i * 4 + 3] : 0);
+        ALL_AT_ONCE for (At i = from; i < from + n; ++i)
+          oz[i] = moved(hh[i], dd[i], hh[i + n], dd[i + n], level(i - up), level(i + down), vz[i], wz[i]) + (Deep ? deep[i * 4 + 3] : 0);
       } else
-        for (int i = from; i < from + n; ++i) out[i].z = Deep ? deep[i * 4 + 3] : 0;
-      auto east = [=](int i, int back, int on) INLINE_THIS {
-        return moved(hh[i], dd[i], hh[i + 1], dd[i + 1], level(i - back), level(i + on), v[i].x, wall[i].x) + (Deep ? deep[i * 4 + 2] : 0);
+        for (At i = from; i < from + n; ++i) oz[i] = Deep ? deep[i * 4 + 3] : 0;
+      auto east = [=](At i, At back, At on) INLINE_THIS {
+        return moved(hh[i], dd[i], hh[i + 1], dd[i + 1], level(i - back), level(i + on), vx[i], wx[i]) + (Deep ? deep[i * 4 + 2] : 0);
       };
-      const int last = from + n - 1;
-      out[from].x = east(from, 0, n > 2 ? 2 : 1);
-      ALL_AT_ONCE for (int i = from + 1; i < last - 1; ++i) out[i].x = east(i, 1, 2);
-      if (n > 2) out[last - 1].x = east(last - 1, 1, 1);
-      out[last].x = Deep ? deep[last * 4 + 2] : 0;
+      const At last = from + n - 1;
+      ox[from] = east(from, 0, n > 2 ? 2 : 1);
+      ALL_AT_ONCE for (At i = from + 1; i < last - 1; ++i) ox[i] = east(i, 1, 2);
+      if (n > 2) ox[last - 1] = east(last - 1, 1, 1);
+      ox[last] = Deep ? deep[last * 4 + 2] : 0;
     };
     share_out(n, kRows, [&](int z0, int z1) {
       for (int z = z0; z < z1; ++z) deep ? row.template operator()<true>(z) : row.template operator()<false>(z);
@@ -1401,21 +1469,21 @@ class Hydro : public Engine {
     share_out(n, kRows, [&](int z0, int z1) {
       float peaks[8] = {};
       for (int z = z0; z < z1; ++z) {
-        const int from = z * n;
-        auto apply = [=](int i, float west, float north) INLINE_THIS {
-          const float change = (-out[i].x - out[i].z + west + north) * dt;
+        const At from = At(z) * n;
+        auto apply = [=](At i, float west, float north) INLINE_THIS {
+          const float change = (-ox[i] - oz[i] + west + north) * dt;
           to[i] = std::max(0.f, to[i] + change);
           return std::fabs(change);
         };
-        const Pair* above = z ? out - n : nullptr;
-        peaks[0] = std::max(peaks[0], apply(from, 0, z ? above[from].z : 0));
-        int i = from + 1;
+        const float* above = z ? oz - n : nullptr;
+        peaks[0] = std::max(peaks[0], apply(from, 0, z ? above[from] : 0));
+        At i = from + 1;
         for (; i + 8 <= from + n; i += 8)
           ALL_AT_ONCE for (int k = 0; k < 8; ++k) {
-            const float change = apply(i + k, out[i + k - 1].x, above ? above[i + k].z : 0);
+            const float change = apply(i + k, ox[i + k - 1], above ? above[i + k] : 0);
             peaks[k] = peaks[k] < change ? change : peaks[k];
           }
-        for (; i < from + n; ++i) peaks[0] = std::max(peaks[0], apply(i, out[i - 1].x, above ? above[i].z : 0));
+        for (; i < from + n; ++i) peaks[0] = std::max(peaks[0], apply(i, ox[i - 1], above ? above[i] : 0));
       }
       const float own = *std::max_element(peaks, peaks + 8);
       for (float was = highest; was < own && !highest.compare_exchange_weak(was, own);) {}
@@ -1468,6 +1536,8 @@ class Hydro : public Engine {
       }
     }
     if (!gpu_used) {
+      lay(h, n);
+      speeds_.take(speed_), flows_.take(flow_), stops_.take(walls), nexts_ = speeds_;
       for (int each = 1; done < steps && awake_; ++done) {
         if (!drops_.empty()) fall(h, d.data(), n);
         if (done % kWatch == 0 || !drops_.empty()) each = passes(d.data(), speed_.data(), n * n);
@@ -1479,9 +1549,11 @@ class Hydro : public Engine {
         bool still = peak < kStill && drops_.empty();
         rest_ = !feeding && still ? rest_ + 1 : 0;
         if (settle && feeding && still) rest_ = 25;  // steady state with sources
+        const bool look = done % kWatch == kWatch - 1 || done + 1 == steps;
+        if (look || rest_ > 24 || !drops_.empty()) speeds_.give(speed_), flows_.give(flow_);
         if (rest_ > 24) sleep();
         foam_time_ += kStep;
-        if (done % kWatch == kWatch - 1 || done + 1 == steps) whiten(ctx, h.data(), d.data(), flow_.data());
+        if (look) whiten(ctx, h.data(), d.data(), flow_.data());
       }
     }
     churn(ctx, hull, done * kStep);
@@ -1560,11 +1632,13 @@ class Hydro : public Engine {
     }
     hull_ = hull;
   }
-  // Bodies with at least so many square metres seen from above.
-  static std::vector<Solid> afloat(const Context& ctx, double least, std::vector<int>* ids = nullptr) {
+  // Bodies with at least so many square metres seen from above; `loose`: without
+  // those that are pinned and so never float.
+  static std::vector<Solid> afloat(const Context& ctx, double least, std::vector<int>* ids = nullptr, bool loose = false) {
     std::vector<Solid> out;
     if (auto it = ctx.records.find("physics.bodies"); it != ctx.records.end())
       for (const Json& b : it->second.items()) {
+        if (loose && b.flag("pinned", false)) continue;
         Solid s = solid_of(b);
         if (4 * s.extent({1, 0, 0}) * s.extent({0, 0, 1}) < least) continue;
         if (ids) ids->push_back(b.integer("id", 0));
@@ -1694,32 +1768,52 @@ class Hydro : public Engine {
   void wash(Context& ctx, const std::vector<float>& d, const std::vector<double>& level) {
     const int n = ctx.n;
     std::vector<int> ids;
-    const std::vector<Solid> hulls = afloat(ctx, 6, &ids);
+    const std::vector<Solid> hulls = afloat(ctx, 6, &ids, true);
     Json washes = Json::array();
+    // The highest that water stands anywhere in a cell with some in it.
+    std::vector<double> stands;
+    if (!hulls.empty()) {
+      stands.assign(level.size(), -1e9);
+      for (int z = 0; z + 1 < n; ++z)
+        for (size_t k = size_t(z) * n, end = k + n - 1; k < end; ++k)
+          if (d[k] >= .02f) stands[k] = std::max({level[k], level[k + 1], level[k + n], level[k + n + 1]});
+    }
     for (size_t i = 0; i < hulls.size(); ++i) {
       // Closer than the grid, or a corner of the deck would be missed. Water
       // beside a wall that leans is not aboard: it lies over no deck.
       constexpr double step = .25;
       const Solid& s = hulls[i];
       const V3 lo = s.least(), hi = s.most();
+      const double from = std::max(0., std::ceil(lo.x / step) * step), to = std::min(n - 1., hi.x);
+      const double front = std::max(0., std::ceil(lo.z / step) * step), back = std::min(n - 1., hi.z);
+      // No water about it stands as high as it hangs, as mostly: no need to look closer.
+      double highest = -1e9;
+      if (from <= to && front <= back)
+        for (int b = std::min(int(front), n - 2); b <= std::min(int(back), n - 2); ++b)
+          for (int a = std::min(int(from), n - 2); a <= std::min(int(to), n - 2); ++a) highest = std::max(highest, stands[size_t(b) * n + a]);
+      if (lo.y >= highest) continue;
       const Columns through(s);
-      double volume = 0, most = 0, x = 0, z = 0;
-      double least = 1e9;
-      for (double v = std::max(0., std::ceil(lo.z / step) * step); v <= std::min(n - 1., hi.z); v += step)
-        for (double u = std::max(0., std::ceil(lo.x / step) * step); u <= std::min(n - 1., hi.x); u += step) {
-          const int a = std::min(int(u), n - 2), b = std::min(int(v), n - 2);
-          const size_t k = size_t(b) * n + a;
-          // As it is drawn: two triangles to a cell.
-          const double fx = u - a, fz = v - b, across = fx + fz;
-          const double top = across <= 1 ? level[k] * (1 - across) + level[k + 1] * fx + level[k + n] * fz
-                                         : level[k + n + 1] * (across - 1) + level[k + 1] * (1 - fz) + level[k + n] * (1 - fx);
-          double low, high, up;
-          if (!through.at(u, v, low, high, &up)) continue;
-          const double over = top - high;
-          least = std::min(least, over);
-          if (over <= 0 || d[k] < .02f || up < .6) continue;
-          volume += over * step * step, most = std::max(most, over), x += over * step * step * u, z += over * step * step * v;
-        }
+      double volume = 0, most = 0, x = 0, z = 0, least = 1e9;
+      // Where it may stand over the deck first; how deep all of it lies only if some does.
+      for (const bool rest : {false, true}) {
+        if (rest && (volume <= 0 || least <= hi.y - lo.y)) break;
+        for (double v = front; v <= back; v += step)
+          for (double u = from; u <= to; u += step) {
+            const int a = std::min(int(u), n - 2), b = std::min(int(v), n - 2);
+            const size_t k = size_t(b) * n + a;
+            if ((stands[k] <= lo.y) != rest) continue;
+            // As it is drawn: two triangles to a cell.
+            const double fx = u - a, fz = v - b, across = fx + fz;
+            const double top = across <= 1 ? level[k] * (1 - across) + level[k + 1] * fx + level[k + n] * fz
+                                           : level[k + n + 1] * (across - 1) + level[k + 1] * (1 - fz) + level[k + n] * (1 - fx);
+            double low, high, up;
+            if (!through.at(u, v, low, high, &up)) continue;
+            const double over = top - high;
+            least = std::min(least, over);
+            if (over <= 0 || d[k] < .02f || up < .6) continue;
+            volume += over * step * step, most = std::max(most, over), x += over * step * step * u, z += over * step * step * v;
+          }
+      }
       if (volume <= 0 || least > hi.y - lo.y) continue;
       Json w = Json::object();
       w["body"] = ids[i], w["x"] = x / volume, w["z"] = z / volume, w["volume"] = volume, w["depth"] = most;

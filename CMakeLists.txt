@@ -18,7 +18,7 @@ endif()
 include(cmake/Backends.cmake)
 
 # Every builtin engine: one directory each under engines/.
-set(TESSERA_ENGINES world planet terrain weather hydro sand stone flora settlement fire navigation fauna people physics flight effects render)
+set(TESSERA_ENGINES world planet terrain weather hydro sand stone flora settlement fire navigation fauna people physics flight grime fittings effects sound render)
 
 # Kernel: protocol, JSON, host, C ABI, file formats, device layer, bodies.
 file(GLOB KERNEL_SOURCES CONFIGURE_DEPENDS src/kernel/*.cpp src/kernel/io/*.cpp src/body/*.cpp src/body/motion/*.cpp src/plant/*.cpp src/rock/*.cpp src/craft/*.cpp)
@@ -62,7 +62,7 @@ configure_file("${joint_tables}.new" "${joint_tables}" COPYONLY)
 target_include_directories(tessera_kernel PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 
 # The standard human, how its face moves, and the standard horse: compiled in as byte arrays.
-foreach(who human face horse)
+foreach(who human face horse female)
   set(base_out "${CMAKE_CURRENT_BINARY_DIR}/${who}_base.inc")
   set(base_file "${CMAKE_CURRENT_SOURCE_DIR}/src/body/${who}.bin")
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${base_file}")
@@ -146,6 +146,9 @@ if(EMSCRIPTEN)
     -sEXPORTED_RUNTIME_METHODS=ccall,UTF8ToString,getValue,setValue,stringToNewUTF8,HEAPF32,HEAPU32)
   configure_file(bindings/wasm/host.mjs host.mjs COPYONLY)
   configure_file(bindings/wasm/three.mjs three.mjs COPYONLY)
+  foreach(part live laws styles snow draw post math sheets pace grime)
+    configure_file(engines/render/live/${part}.mjs live/${part}.mjs COPYONLY)
+  endforeach()
   find_program(TESSERA_NODE node NO_CMAKE_FIND_ROOT_PATH)
   if(TESSERA_NODE)
     enable_testing()
@@ -197,6 +200,12 @@ add_executable(tessera_query_test tests/query.cpp $<TARGET_OBJECTS:tessera_kerne
 target_include_directories(tessera_query_test PRIVATE engines/world)
 tessera_link(tessera_query_test)
 add_test(NAME query COMMAND tessera_query_test)
+
+# Locks of drawn hair by themselves.
+add_executable(tessera_locks_test tests/locks.cpp src/body/locks.cpp)
+target_include_directories(tessera_locks_test PRIVATE include)
+target_compile_features(tessera_locks_test PRIVATE cxx_std_20)
+add_test(NAME locks COMMAND tessera_locks_test)
 
 if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
   if(APPLE)

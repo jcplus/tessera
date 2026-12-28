@@ -14,10 +14,12 @@
 // view.lamps holds LAMP numbers for each lamp that shines, blended like the
 // rest: place x y z, colour, the way it faces, half its width and height,
 // cast, reach, number of the body that carries it. A PointLight of that colour
-// with an intensity of cast and a decay of 2 throws the same light.
+// with an intensity of cast and a decay of 2 throws the same light. Then, for a
+// beam, the way it points and the half angles, in radians, of its bright middle
+// and of the weak light about it, 0 for a lamp that shines all round.
 
 const NEW = 0xffffffff, ROW = 21;  // numbers of a place: x y z yaw, scale, tint, clip, time, film, lean x z, feet, slope x z, pitch, roll
-export const LAMP = 14;
+export const LAMP = 19;
 const FIXED = { colors: "color", film: "film", materials: "surface" };
 const MOVING = { positions: "position", normals: "normal" };
 const POSED = { posed: "position", posed_normals: "normal" };
@@ -78,7 +80,7 @@ export function createView(THREE, world, { material, jump = 4 } = {}) {
     const rows = world.view("", "lamps")?.values.slice() ?? new Float32Array(0), was = new Map(lit.map(l => [l.key, l.to])), nth = {};
     lit = [];
     for (let i = 0; i < rows.length; i += LAMP) {
-      const body = rows[i + LAMP - 1], key = body + ":" + (nth[body] = (nth[body] ?? -1) + 1), to = rows.slice(i, i + 3), from = body ? was.get(key) : null;
+      const body = rows[i + 13], key = body + ":" + (nth[body] = (nth[body] ?? -1) + 1), to = rows.slice(i, i + 3), from = body ? was.get(key) : null;
       lit.push({ key, to, from: from && Math.hypot(...to.map((v, k) => v - from[k])) <= jump ? from : to });
     }
     return rows;

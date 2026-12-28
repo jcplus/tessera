@@ -9,30 +9,12 @@
 
 namespace tessera::body {
 
+void female_skin(Painter&, const Design&, const Human&, int level);
+
 namespace {
 
 // Places on the standard body, metres.
 constexpr V3 kEye{.0308, 1.604, .1125};
-
-// How far a place on the head lies above the hairline.
-double hairline(const V3& r, double recede) {
-  const double round = std::atan2(std::fabs(r.x), r.z - .012) * 57.29578;
-  static const double at[] = {0, 28, 48, 62, 78, 96, 118, 150, 180}, line[] = {1.670, 1.671, 1.662, 1.632, 1.596, 1.590, 1.566, 1.545, 1.540};
-  double y = line[8];
-  for (int i = 1; i < 9; ++i)
-    if (round < at[i]) {
-      y = line[i - 1] + (line[i] - line[i - 1]) * (round - at[i - 1]) / (at[i] - at[i - 1]);
-      break;
-    }
-  // Going bald from the brow and the crown.
-  y += recede * .06 * (1 - ramp(round, 55, 85));
-  double f = r.y - y;
-  if (recede > 0) {
-    const V3 top{0, 1.705, -.01};
-    f = std::min(f, len(r - top) - .085 * recede);
-  }
-  return f;
-}
 
 // Creases of an old face: how near a place is to one, 0..1, and which way the
 // skin falls into it.
@@ -113,8 +95,10 @@ void grow_hair(Painter& out, const Design& d, const Human& h, const Shell& all, 
   Shell cap = cut(all, [&](const Point& p) { return p.ear > .2 ? -.001 : hairline(p.rest, bald); });
   out.add(cap, [&](const Point& p) {
     const double rise = std::pow(ramp(hairline(p.rest, bald), -.002, .03), .6);
-    return p.p + p.n * (full * rise * (.55 + .4 * grain(p.rest, 6)) + .0008 * s);
+    return p.p + p.n * ((d.get("groomed") > .5 ? .0002 * s : full) * rise * (.55 + .4 * grain(p.rest, 6)) + (d.get("groomed") > .5 ? .0004 : .0008) * s);
   }, [&](const Point& p, const V3&) { return locks * (.35 + .5 * grain(p.rest, 30)); }, strand, true);
+
+  if (d.get("groomed") > .5) return;  // the rest of it is worked out hair by hair
 
   // Roots, spread evenly over the cap.
   const int count = level == 0 ? (flows ? 380 : 480 + int(320 * hair)) : level == 1 ? 130 : flows ? 30 : 0;
@@ -309,99 +293,112 @@ Mesh dress(const Design& d, const Human& h, int level) {
   const double cuff = sleeves > .5 ? 1.93 : .55;
   const double boots = d.get("boots"), wide = d.get("sleeve_width"), shaft = boots > 0 ? 1.84 - .62 * boots : 1.88, tucked = boots > 0 ? shaft + .05 : 1.93;
   auto collar = [](const Point& p) { const double x = std::max(0.0, std::fabs(p.rest.x) - .03); return 1.432 - p.rest.y - .5 * p.rest.z + 9 * x * x; };
-  auto in_shirt = [&](const Point& p) { return std::min({collar(p) * 3, p.rest.y - .895 + p.arm * 2.0, double(cuff - p.arm) * .26}); };
-  auto in_trousers = [&](const Point& p) { return std::min(.905 - p.rest.y - p.arm * 4.0, double(tucked - p.leg) * .39); };
+  // A dress has its seam where its skirt is held.
+  const bool one_piece = d.get("dress") > .5;
+  const double seam = h.rig.bones[size_t(h.rig.find("spine"))].head.y - .01 * s;
+  const Mending mend{d.get("patches"), d.get("soiled")};
+  auto in_shirt = [&](const Point& p) { return std::min({collar(p) * 3, (one_piece ? (p.p.y - seam) / s + .004 : p.rest.y - .895) + p.arm * 2.0, double(cuff - p.arm) * .26}); };
+  auto in_trousers = [&](const Point& p) { return std::min((one_piece ? (seam - p.p.y) / s + .010 : .905 - p.rest.y) - p.arm * 4.0, double(tucked - p.leg) * .39); };
   auto in_shoes = [&](const Point& p) { return double(p.leg - shaft) * .39; };
   auto bare = [&](const Point& p) { return std::max(.012 - collar(p), double(p.arm - cuff + .05) * .26); };
 
-  const Shell eyes{all.p, [&] {
-                     std::vector<Tri> t;
-                     for (const Tri& f : all.t)
-                       if (all.p[f[0]].eye > .5 && all.p[f[1]].eye > .5 && all.p[f[2]].eye > .5) t.push_back(f);
-                     return t;
-                   }()};
-  std::erase_if(all.t, [&](const Tri& f) { return all.p[f[0]].eye > .5 || all.p[f[1]].eye > .5 || all.p[f[2]].eye > .5; });
+	const bool female = d.get("sex") == 1 && d.get("female_base") >= .5;
+	if (female) {
+		female_skin(out,d,h,level);
+	} else {
+	  const Shell eyes{all.p, [&] {
+	                     std::vector<Tri> t;
+	                     for (const Tri& f : all.t)
+	                       if (all.p[f[0]].eye > .5 && all.p[f[1]].eye > .5 && all.p[f[2]].eye > .5) t.push_back(f);
+	                     return t;
+	                   }()};
+	  std::erase_if(all.t, [&](const Tri& f) { return all.p[f[0]].eye > .5 || all.p[f[1]].eye > .5 || all.p[f[2]].eye > .5; });
 
-  // Undressed: plain underwear, painted on.
-  auto brief = [&](const Point& p) { return std::min({.955 - p.rest.y, p.rest.y - .7 + p.arm * 0.0, double(.16 - p.leg) * .4, double(.02 - p.arm)}); };
-  auto band = [&](const Point& p) { return sex > .5 && age > 11 ? std::min({1.315 - p.rest.y, p.rest.y - 1.185, double(.02 - p.arm)}) : -1.0; };
-  auto worn = [&](const Point& p) { return std::max(brief(p), band(p)); };
-  Shell body = dressed ? cut(all, bare) : cut(all, [&](const Point& p) { return -worn(p); });
-  if (!dressed) out.add(cut(all, worn), [](const Point& p) { return p.p; }, [&](const Point&, const V3&) { return trousers; }, cloth, false);
-  if (level == 0 && wrinkle > .12) refine(body, .0022 * s, [](const Point& p) { return p.rest.z > .02 && p.rest.y > 1.515 && p.rest.y < 1.672 && std::fabs(p.rest.x) < .078; });
+	  // Undressed: plain underwear, painted on.
+	  auto brief = [&](const Point& p) { return std::min({.955 - p.rest.y, p.rest.y - .7 + p.arm * 0.0, double(.16 - p.leg) * .4, double(.02 - p.arm)}); };
+	  auto band = [&](const Point& p) { return sex > .5 && age > 11 ? std::min({1.315 - p.rest.y, p.rest.y - 1.185, double(.02 - p.arm)}) : -1.0; };
+	  auto worn = [&](const Point& p) { return std::max(brief(p), band(p)); };
+	  Shell body = dressed ? cut(all, bare) : cut(all, [&](const Point& p) { return -worn(p); });
+	  if (!dressed) out.add(cut(all, worn), [](const Point& p) { return p.p; }, [&](const Point&, const V3&) { return trousers; }, cloth, false);
+	  if (level == 0 && wrinkle > .12) refine(body, .0022 * s, [](const Point& p) { return p.rest.z > .02 && p.rest.y > 1.515 && p.rest.y < 1.672 && std::fabs(p.rest.x) < .078; });
 
-  // Skin: redder where blood is near, paler where it is thin, mottled with age.
-  const double old = smooth(ramp(age, 45, 90)), child = 1 - ramp(age, 5, 16);
-  auto shade = [&](const Point& p, const V3&) {
-    const V3& r = p.rest;
-    Colour c = skin;
-    auto blush = [&](V3 at, double wide) {
-      const V3 o{std::fabs(r.x) - at.x, r.y - at.y, r.z - at.z};
-      return std::exp(-dot(o, o) / (wide * wide));
-    };
-    double red = .55 * blush({.043, 1.578, .10}, .024) * (1 + child) + .5 * blush({0, 1.578, .148}, .015) + .5 * p.ear;
-    red += .35 * ramp(p.arm, 1.98, 2.0);
-    red += .22 * cloud(r * 40);
-    c.g *= 1 - .22 * red, c.b *= 1 - .26 * red;
-    c = c * (1 + .10 * cloud(r * 14));
-    if (old > 0) {
-      const double spot = smooth(ramp(noise3(r * 160) * .6 + noise3(r * 75) * .4, .66, .74)) * old * std::max({ramp(r.y, 1.50, 1.56) * .7, double(ramp(p.arm, 1.6, 2.0))});
-      c = mix(c, {c.r * .62, c.g * .5, c.b * .42}, spot * .45);
-      const double grey = old * .10, y = (c.r + c.g + c.b) / 3;
-      c = mix(c, {y, y, y}, grey);
-    }
-    // Lips.
-    const double lip = p.lip * (r.z > .1 ? 1 : 0);
-    c = mix(c, {c.r * (.86 - .04 * sex), c.g * (.62 - .10 * sex), c.b * (.64 - .06 * sex)}, lip * (1 - .4 * old));
-    // A shaven chin.
-    if (sex < .5 && age > 16) {
-      const double beard = ramp(1.566 - r.y, 0, .012) * ramp(r.y, 1.478, 1.50) * ramp(r.z, .015, .05) * (1 - lip) * (1 - 2 * sex);
-      c = mix(c, mix(c * .82, locks, .12), beard * .4);
-    }
-    // Close hair under the hair, so that no skin shines through.
-    if (hair > .04) c = mix(c, locks, smooth(ramp(hairline(r, d.get("bald")), -.003, .004)) * .9 * (1 - p.ear));
-    if (level == 0 && wrinkle > 0) c = c * (1 - .42 * wrinkle * creases(r));
-    return c;
-  };
-  out.add(body, [&](const Point& p) {
-    V3 q = p.p;
-    if (level == 0 && wrinkle > 0) q = q - p.n * (.0011 * s * wrinkle * creases(p.rest));
-    return q;
-  }, shade, flesh, level == 0 && wrinkle > .12);
+	  // Skin: redder where blood is near, paler where it is thin, mottled with age.
+	  const double old = smooth(ramp(age, 45, 90)), child = 1 - ramp(age, 5, 16);
+	  auto shade = [&](const Point& p, const V3&) {
+	    const V3& r = p.rest;
+	    Colour c = skin;
+	    auto blush = [&](V3 at, double wide) {
+	      const V3 o{std::fabs(r.x) - at.x, r.y - at.y, r.z - at.z};
+	      return std::exp(-dot(o, o) / (wide * wide));
+	    };
+	    double red = .55 * blush({.043, 1.578, .10}, .024) * (1 + child) + .5 * blush({0, 1.578, .148}, .015) + .5 * p.ear;
+	    red += .35 * ramp(p.arm, 1.98, 2.0);
+	    red += .22 * cloud(r * 40);
+	    c = skin, c.g *= 1 - .22 * red, c.b *= 1 - .26 * red;
+	    c = c * (1 + .10 * cloud(r * 14));
+	    if (old > 0) {
+	      const double spot = smooth(ramp(noise3(r * 160) * .6 + noise3(r * 75) * .4, .66, .74)) * old * std::max({ramp(r.y, 1.50, 1.56) * .7, double(ramp(p.arm, 1.6, 2.0))});
+	      c = mix(c, {c.r * .62, c.g * .5, c.b * .42}, spot * .45);
+	      const double grey = old * .10, y = (c.r + c.g + c.b) / 3;
+	      c = mix(c, {y, y, y}, grey);
+	    }
+	    // Lips.
+	    const double lip = p.lip * (r.z > .1 ? 1 : 0);
+	    c = mix(c, {c.r * (.86 - .04 * sex), c.g * (.62 - .10 * sex), c.b * (.64 - .06 * sex)}, lip * (1 - .4 * old));
+	    // A shaven chin.
+	    if (sex < .5 && age > 16) {
+	      const double beard = ramp(1.566 - r.y, 0, .012) * ramp(r.y, 1.478, 1.50) * ramp(r.z, .015, .05) * (1 - lip) * (1 - 2 * sex);
+	      c = mix(c, mix(c * .82, locks, .12), beard * .4);
+	    }
+	    // Close hair under the hair, so that no skin shines through.
+	    if (hair > .04) c = mix(c, locks, smooth(ramp(hairline(r, d.get("bald")), -.003, .004)) * .9 * (1 - p.ear));
+	    if (level == 0 && wrinkle > 0) c = c * (1 - .42 * wrinkle * creases(r));
+	    return c;
+	  };
+	  out.add(body, [&](const Point& p) {
+	    V3 q = p.p;
+	    if (level == 0 && wrinkle > 0) q = q - p.n * (.0011 * s * wrinkle * creases(p.rest));
+	    return q;
+	  }, shade, flesh, level == 0 && wrinkle > .12);
 
-  // Eyes: white, iris and pupil.
-  {
-    auto off = [](const Point& p) { return p.rest.z > kEye.z - .002 ? std::hypot(std::fabs(p.rest.x) - kEye.x, p.rest.y - kEye.y) : .02; };
-    const auto stay = [](const Point& p) { return p.p; };
-    const Shell white = cut(eyes, [&](const Point& p) { return off(p) - .0060; }), colour = cut(cut(eyes, [&](const Point& p) { return .0060 - off(p); }), [&](const Point& p) { return off(p) - .0026; }),
-                dark = cut(eyes, [&](const Point& p) { return .0026 - off(p); });
-    out.add(white, stay, [&](const Point& p, const V3&) { return Colour{.70, .66, .62} * (1 - .25 * ramp(off(p), .010, .013)); }, wet, false);
-    out.add(colour, stay, [&](const Point& p, const V3&) { return iris * (.7 + .8 * (1 - ramp(off(p), .0032, .0058))); }, wet, false);
-    out.add(dark, stay, [&](const Point&, const V3&) { return Colour{.006, .005, .005}; }, wet, false);
-  }
+	  {  // Eyes: white, iris and pupil.
+	    auto off = [](const Point& p) { return p.rest.z > kEye.z - .002 ? std::hypot(std::fabs(p.rest.x) - kEye.x, p.rest.y - kEye.y) : .02; };
+	    const auto stay = [](const Point& p) { return p.p; };
+	    const Shell white = cut(eyes, [&](const Point& p) { return off(p) - .0060; }), colour = cut(cut(eyes, [&](const Point& p) { return .0060 - off(p); }), [&](const Point& p) { return off(p) - .0026; }),
+	                dark = cut(eyes, [&](const Point& p) { return .0026 - off(p); });
+	    out.add(white, stay, [&](const Point& p, const V3&) { return Colour{.70, .66, .62} * (1 - .25 * ramp(off(p), .010, .013)); }, wet, false);
+	    out.add(colour, stay, [&](const Point& p, const V3&) { return iris * (.7 + .8 * (1 - ramp(off(p), .0032, .0058))); }, wet, false);
+	    out.add(dark, stay, [&](const Point&, const V3&) { return Colour{.006, .005, .005}; }, wet, false);
+	  }
 
-  // Brows: a thin patch of hair.
-  {
-    Shell zone = cut(all, [](const Point& p) { return std::min({p.rest.z - .06, std::fabs(p.rest.x) - .008, .058 - std::fabs(p.rest.x), p.rest.y - 1.608, 1.636 - p.rest.y}); });
-    if (level == 0) refine(zone, .004 * s, [](const Point&) { return true; });
-    const Shell brows = cut(zone, [&](const Point& p) {
-      const double x = std::clamp((std::fabs(p.rest.x) - .0125) / .040, -.2, 1.2), arch = 1.6195 + .0050 * std::sin(std::clamp(x, 0.0, 1.0) * 2.5) + .0012 + .0012 * sex + .002 * child;
-      const double thick = (.0034 - .0011 * sex - .001 * child) * std::min(1.0, 2.2 * std::sqrt(std::max(0.0, x + .06))) * (1 - .75 * ramp(x, .45, 1.02));
-      return x < -.06 || x > 1.03 ? -.001 : thick - std::fabs(p.rest.y - arch);
-    });
-    out.add(brows, [&](const Point& p) { return p.p + p.n * (.0008 * s); }, [&](const Point& p, const V3&) { return mix(locks, skin, .18 + .25 * child) * (.75 + .4 * noise3(p.rest * 420)); }, strand, false);
-  }
+	  // Brows: a thin patch of hair.
+	  {
+	    Shell zone = cut(all, [](const Point& p) { return std::min({p.rest.z - .06, std::fabs(p.rest.x) - .008, .058 - std::fabs(p.rest.x), p.rest.y - 1.608, 1.636 - p.rest.y}); });
+	    if (level == 0) refine(zone, .004 * s, [](const Point&) { return true; });
+	    const Shell brows = cut(zone, [&](const Point& p) {
+	      const double x = std::clamp((std::fabs(p.rest.x) - .0125) / .040, -.2, 1.2), arch = 1.6195 + .0050 * std::sin(std::clamp(x, 0.0, 1.0) * 2.5) + .0012 + .0012 * sex + .002 * child;
+	      const double thick = (.0034 - .0011 * sex - .001 * child) * std::min(1.0, 2.2 * std::sqrt(std::max(0.0, x + .06))) * (1 - .75 * ramp(x, .45, 1.02));
+	      return x < -.06 || x > 1.03 ? -.001 : thick - std::fabs(p.rest.y - arch);
+	    });
+	    out.add(brows, [&](const Point& p) { return p.p + p.n * ((.0008 * s)); }, [&](const Point& p, const V3&) { return mix(locks, skin, .18 + .25 * child) * (.75 + .4 * noise3(p.rest * 420)); }, strand, false);
+	  }
 
+	}
   if (dressed) {
     auto outer = [](const Point& p) { return p.outer; };
     auto inner = [](const Point& p) { return p.inner; };
     auto near_skin = [&](const Point& p) { return p.p + p.n * (.001 * s); };
     auto weave = [&](Colour c, double k) {
-      return [=](const Point& p, const V3&) { return c * (1 + k * cloud(p.rest * 22)); };
+      return [=](const Point& p, const V3&) { return mend.soil(p, c * (1 + k * cloud(p.rest * 22))); };
     };
     const Shell top = cut(all, in_shirt), legs = cut(all, in_trousers), feet = cut(all, in_shoes);
     // Wide sleeves stand off the arm in soft rings and are gathered at the wrist.
     auto around = [&](const Point& p) {
+      if (one_piece && p.arm < .3) {
+        // Taken in to the seam, where the skirt goes on from it.
+        const double in = 1 - smooth(ramp(p.p.y - seam, 0, .075 * s));
+        return p.outer + (p.p + p.n * (.0045 * s) - p.outer) * in;
+      }
       if (wide <= 0 || p.arm < .3) return p.outer;
       const double full = smooth(ramp(p.arm, .3, 1.0)) * (1 - .92 * smooth(ramp(p.arm, 1.66, cuff - .02))) * (1 + .45 * ramp(p.arm, 1.1, 1.6));
       const double rings = 1 + .05 * std::sin(p.arm * 27 + 9 * noise3(p.rest * 11)) + .55 * (noise3(p.rest * 17) - .5) + .3 * (noise3(p.rest * 38) - .5);
@@ -413,8 +410,17 @@ Mesh dress(const Design& d, const Human& h, int level) {
       for (size_t i = 0; i < 5; ++i)
         out.add(cut(top, [&](const Point& p) { return std::min(p.arm - edges[i], edges[i + 1] - p.arm); }), around, weave(bands[i], .16), cloth, true);
     } else
-      out.add(top, around, [&](const Point& p, const V3&) { return (p.arm > .5 ? sleeve : shirt) * (1 + .16 * cloud(p.rest * 22)); }, cloth, true);
+      out.add(top, around, [&](const Point& p, const V3&) { return mend.soil(p, (p.arm > .5 ? sleeve : shirt) * (1 + .16 * cloud(p.rest * 22))); }, cloth, true);
     out.add(legs, inner, weave(trousers, .16), cloth, true);
+    if (one_piece) {
+      // The band over the seam.
+      const auto high = [&](const Point& p) { return .017 * s - std::fabs(p.p.y - seam + .005 * s); };
+      const auto over = [&](const Point& p) { return p.p + p.n * ((.0125 + .0022 * std::sqrt(std::max(0., high(p) / (.017 * s)))) * s); };
+      const Shell band_ = cut(all, [&](const Point& p) { return std::min(high(p), (.02 - p.arm) * s); });
+      out.add(band_, over, weave(shirt * .72, .10), cloth, true);
+      if (level < 2) out.hem(band_, over, near_skin, shirt * .4, cloth);
+    }
+    if (level < 2) mend.sew(out, top, around, shirt, 0, s, cloth, level), mend.sew(out, legs, inner, trousers, 1, s, cloth, level);
     // Boots are thicker than the foot, round over the toes, wider at the sole and creased at the ankle.
     auto shoe = [&](const Point& p) {
       if (boots <= 0) return p.outer;
@@ -425,20 +431,24 @@ Mesh dress(const Design& d, const Human& h, int level) {
       const V3 side = V3{p.n.x, 0, p.n.z};
       return q + (len(side) > .2 ? unit(side) * (.005 * s * sole) : V3{});
     };
-    out.add(feet, shoe, [&](const Point& p, const V3& n) { return (boots > 0 ? shoe(p).y < .021 * s : p.outer.y < .012 * s) || n.y < -.5 ? shoes * (boots > 0 ? .22 : .45) : shoes * (boots > 0 ? 1 + .3 * cloud(p.rest * 30) : 1); }, leather, true);
+    const bool laced = d.get("laced") > .5 && level < 2;
+    if (laced) add_shoes(out, h, feet, shoe, shoes, shaft, mend, level);
+    else out.add(feet, shoe, [&](const Point& p, const V3& n) { return (boots > 0 ? shoe(p).y < .021 * s : p.outer.y < .012 * s) || n.y < -.5 ? shoes * (boots > 0 ? .22 : .45) : shoes * (boots > 0 ? 1 + .3 * cloud(p.rest * 30) : 1); }, leather, true);
     if (level < 2) {
       out.hem(top, around, near_skin, shirt * .6, cloth);
       out.hem(legs, inner, near_skin, trousers * .6, cloth);
-      out.hem(feet, shoe, near_skin, shoes * .6, leather);
+      if (!laced) out.hem(feet, shoe, near_skin, shoes * .6, leather);
     }
     add_pack(out, d, h, all, level);
   }
 
   const size_t hair_from = out.m.positions.size() / 3;
+	if (female && hair > .04)
+		fit_scalp(all,h);
   if (hair > .04) grow_hair(out, d, h, all, level, locks, strand);
   if (d.get("clothes") > .5) add_hat(out, d, h, hair > .04 ? lift_of(d, s) : 0, hair_from, level);
-  if (level < 2) fill_mouth(out, h, age, level);
-  if (level < 2) move_face(out, h, level);
+  if (!female && level < 2) fill_mouth(out, h, age, level);
+  if (!female && level < 2) move_face(out, h, level);
   Mesh& m = out.m;
   for (const Bone& b : h.rig.bones) {
     Joint j;

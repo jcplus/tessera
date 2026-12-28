@@ -35,7 +35,6 @@ class Stage {
     int comps = 0;
     std::vector<float> floats;
     std::vector<uint32_t> whole;
-    uint64_t mark = 0;
     uint32_t version = 0;
   };
   struct Prop {

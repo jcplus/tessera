@@ -3,12 +3,13 @@
 // that runs along a line it is given, with a jet and a trail of smoke. All of
 // it is drawn from the age alone: nothing here pushes, breaks or steers.
 //
-// Reads terrain.height, weather.state. Writes effects.active, effects.puffs.
+// Snow that bodies, feet and boughs throw up is told from what they did.
 #include <algorithm>
 #include <cmath>
 #include <memory>
 #include <vector>
 
+#include "powder.hpp"
 #include "tessera/craft/craft.hpp"
 #include "tessera/kernel.hpp"
 
@@ -233,17 +234,19 @@ class Effects : public Engine {
     Json d = Json::object();
     d["name"] = "effects";
     d["version"] = kVersion;
-    d["summary"] = "Light, fire and smoke to look at: bursts with a flash, a ball of fire, smoke and sparks; shots that run along a given line with a jet and a trail. Pictures only: what they do to others is the game's to say.";
-    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "weather.state"});
+    d["summary"] = "Light, fire and smoke to look at: bursts with a flash, a ball of fire, smoke and sparks; shots that run along a given line with a jet and a trail; snow thrown up by what lands in it, ploughs through it or falls off trees. Pictures only: what they do to others is the game's to say.";
+    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.drifts", "hydro.depth", "settlement.edge", "stone.face", "weather.state", "weather.snow", "physics.poses", "physics.bodies", "physics.contacts", "people.steps", "flora.shed"});
     declare(d, R"J({
       "effects.active":{"kind":"list","for":"host","holds":{"id":"from the op that began it","kind":"burst | shot","age":"s","position":"[x,y,z] m, of the burst or of the model","arrived":"a shot is at the end of its line; always so for a burst","seconds":"at which it is over"},
         "when":"each tick and after every op"},
-      "effects.puffs":{"kind":"table","for":"host","holds":["x, m","y, m","z, m","radius, m","smoke 0..1","glow of fire 0..1"],"when":"with effects.active; for hosts that draw smoke on their own"}})J");
+      "effects.puffs":{"kind":"table","for":"host","holds":["x, m","y, m","z, m","radius, m","smoke 0..1","glow of fire 0..1"],"when":"with effects.active; for hosts that draw smoke on their own"},
+      "effects.snow":{"kind":"object","for":"host","holds":{"flying":"grains and clods about","dust":"fine snow in the air, m3 of the thickest"},"when":"each tick while snow is in the air"}})J");
     d["presents"] = true;
     Json& o = d["ops"];
     o["burst"] = op_spec("A flash, a ball of fire that turns to smoke, and sparks.", Json::parse(R"J({"x":"m","z":"m","y":"m, default on the ground","size":"m, how far the fire reaches, .3..60, default 6","smoke":"share of the usual, 0..2, default 1"})J"));
     o["shot"] = op_spec("Run a model along a smooth line through points; at the end it is gone, with a burst if asked for. The game chooses the line.", Json::parse(R"J({
       "path":"[[x,y,z],...], 2..200 points","speed":"m/s, 1..1000, default 120","craft":"as in render.crafts, default missile","trail":"smoke behind it, default true","burst":"size of the burst at the end, m, default 6; 0 for none","smoke":"of the burst, 0..2, default 1"})J"));
+    o["snow"] = op_spec("Throw snow up as if something landed in it: a crown of tongues, clods and a cloud of dust that sinks and rolls. Once this engine is in use, as after effects.reset, bodies, feet and boughs do so by themselves where snow lies.", Json::parse(R"J({"x":"m","z":"m","y":"m, default on the ground","size":"m, radius of what lands, .05..2, default .3","power":"how hard, .1..2, default 1","amount":"share of the usual snow, 0..1, default 1"})J"));
     o["remove"] = op_spec("End an effect at once.", Json::parse(R"({"id":"number"})"));
     o["reset"] = op_spec("End all effects.", Json::object());
     return d;
@@ -273,17 +276,25 @@ class Effects : public Engine {
       e.id = next_++;
       all_.push_back(e);
       r["id"] = e.id, r["arrives"] = e.arrives(), r["seconds"] = e.ends();
+    } else if (op == "snow") {
+      V3 at{within(a, "x", (ctx.n - 1) / 2., -1e6, 1e6), 0, within(a, "z", (ctx.n - 1) / 2., -1e6, 1e6)};
+      at.y = within(a, "y", ctx.height(at.x, at.z), -1e6, 1e6);
+      const double size = within(a, "size", .3, .05, 2), power = within(a, "power", 1, .1, 2), amount = within(a, "amount", 1, 0, 1);
+      powder_.splash(at, size, power, amount);
+      r["flying"] = powder_.flying();
     } else if (op == "remove") {
       const int id = a.integer("id", 0);
       if (!std::erase_if(all_, [&](const Effect& e) { return e.id == id; })) throw Error("no effect " + std::to_string(id));
       r["count"] = all_.size();
-    } else if (op == "reset") all_.clear(), next_ = 1, r["count"] = 0;
+    } else if (op == "reset") all_.clear(), powder_.clear(), next_ = 1, r["count"] = 0;
     else throw Error("effects has no op '" + op + "'");
-    publish(ctx);
+    publish(ctx), tell(ctx);
     return r;
   }
 
   bool tick(Context& ctx, double dt) override {
+    powder_.tick(ctx, dt);
+    tell(ctx);
     if (all_.empty()) return false;
     for (Effect& e : all_) e.age += dt;
     std::erase_if(all_, [](const Effect& e) { return e.age >= e.ends(); });
@@ -292,6 +303,7 @@ class Effects : public Engine {
   }
 
   void present(Context& ctx, Scene& scene) override {
+    powder_.present(ctx, scene);
     if (all_.empty()) return;
     const double dark = darkness(ctx);
     MeshBuilder streaks;
@@ -319,7 +331,7 @@ class Effects : public Engine {
       }
       all.push(o);
     }
-    s["all"] = all, s["next"] = next_;
+    s["all"] = all, s["next"] = next_, s["snow"] = powder_.save();
     return s;
   }
   void load(Context& ctx, const Json& s) override {
@@ -334,13 +346,24 @@ class Effects : public Engine {
       }
       all_.push_back(e);
     }
-    next_ = s.integer("next", 1);
-    publish(ctx);
+    next_ = s.integer("next", 1), powder_.load(s.get("snow"));
+    publish(ctx), tell(ctx);
   }
 
  private:
   std::vector<Effect> all_;
   int next_ = 1;
+  effects::Powder powder_;
+
+  void tell(Context& ctx) const {
+    if (!powder_.busy()) {
+      ctx.records.erase("effects.snow");
+      return;
+    }
+    Json o = Json::object();
+    o["flying"] = powder_.flying(), o["dust"] = powder_.dust().total();
+    ctx.records["effects.snow"] = o;
+  }
 
   static void finish(Effect& e) { e.line = std::make_shared<Line>(e.path); }
   static V3 end_of(const Effect& e) { return e.shot ? e.path.back() : e.at; }

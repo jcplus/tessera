@@ -6,7 +6,6 @@ import zlib
 
 from stage import KEEL, SHIP, Measure, open_sea, record, turned
 
-ROW = 14
 BOW, STERN = [1.5, 3.2, 8], [0, 4, -8]
 
 
@@ -15,7 +14,8 @@ def told(w, **which):
     w.call("present", **which)
     got = w.view("", "lamps")
     flat = list(got[0]) if got else []
-    return [flat[i:i + ROW] for i in range(0, len(flat), ROW)]
+    width = got[1][1] if got else 1
+    return [flat[i:i + width] for i in range(0, len(flat), width)]
 
 
 def night(n=97):
