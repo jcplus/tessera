@@ -1,23 +1,96 @@
 // Clothes laid over a body of the people engine (tools/bake-soldier.py): points,
 // faces and how each point hangs on the bones. Every soldier shares them.
-let SOLDIER = null;
-function soldierParts(T) {
-  if (SOLDIER) return SOLDIER;
-  const {bones, parts} = REGISTRY.soldierData;
-  const open = (text, Kind) => new Kind(Uint8Array.from(atob(text), c => c.charCodeAt(0)).buffer);
-  SOLDIER = {bones, parts: {}};
-  for (const [name, part] of Object.entries(parts)) {
-    const at = open(part.at, Int16Array), share = open(part.share, Uint8Array);
-    const geo = new T.BufferGeometry();
-    geo.setAttribute('position', new T.Float32BufferAttribute(Float32Array.from(at, v => v / 16000), 3));
-    geo.setAttribute('skinWeight', new T.Float32BufferAttribute(Float32Array.from(share, v => v / 255), 4));
-    geo.setIndex(new T.BufferAttribute(open(part.faces, Uint16Array), 1));
-    geo.computeVertexNormals();
-    geo.computeBoundingSphere();
-    SOLDIER.parts[name] = {geo, bone: open(part.bone, Uint8Array)};
-  }
-  return SOLDIER;
+const SOLDIER_LAYERS = Object.freeze([
+	['body', 'Base body'],
+	['trousers', 'Trousers'],
+	['parka', 'Parka & collar'],
+	['boots', 'Boots'],
+	['gloves', 'Gloves'],
+	['face', 'Face covering & goggles'],
+	['helmet', 'Helmet & optics'],
+	['carrier', 'Carrier & pouches'],
+	['belt', 'Belt & canteen'],
+	['pads', 'Knee pads'],
+	['pack', 'Pack & radio'],
+	['rifle', 'Rifle prop'],
+]);
+REGISTRY.soldierLayers = SOLDIER_LAYERS;
+
+const soldierGeometries = new Map();
+const COVERED_BY = ['trousers', 'parka', 'boots', 'gloves', 'face', 'helmet'];
+let coverage;
+
+function maskSoldierBody(mesh, equipped) {
+	const mask = COVERED_BY.reduce((bits, id, i) => bits | (equipped.has(id) ? 1 << i : 0), 0);
+	const {geometry, userData} = mesh;
+	if (mask === userData.coverageMask)
+		return;
+
+	const source = userData.bodyIndex;
+	const visible = [];
+	for (let i = 0; i < coverage.length; i++) {
+		if (!(coverage[i] & mask))
+			visible.push(source.getX(i*3), source.getX(i*3 + 1), source.getX(i*3 + 2));
+	}
+	geometry.setIndex(mask ? visible : source);
+	userData.coverageMask = mask;
 }
+function soldierGeometry(T, part, bones, joints) {
+	if (soldierGeometries.has(part))
+		return soldierGeometries.get(part);
+
+	const open = (data, Kind) => new Kind(Uint8Array.from(atob(data), c => c.charCodeAt(0)).buffer);
+	const map  = bones.map(name => joints.findIndex(j => j.name === name));
+	const geo  = new T.BufferGeometry();
+	geo.setAttribute('position', new T.Float32BufferAttribute(Float32Array.from(open(part.at, Int16Array), v => v / 16000), 3));
+	geo.setAttribute('skinIndex', new T.Uint16BufferAttribute(Uint16Array.from(open(part.bone, Uint8Array), i => map[i]), 4));
+	geo.setAttribute('skinWeight', new T.Float32BufferAttribute(Float32Array.from(open(part.share, Uint8Array), v => v / 255), 4));
+	geo.setIndex(new T.BufferAttribute(open(part.faces, Uint16Array), 1));
+	if (part.normal)
+		geo.setAttribute('normal', new T.BufferAttribute(open(part.normal, Int8Array), 3, true));
+	else
+		geo.computeVertexNormals();
+	if (part.color)
+		geo.setAttribute('color', new T.BufferAttribute(open(part.color, Uint8Array), 3, true));
+	geo.computeBoundingSphere();
+	soldierGeometries.set(part, geo);
+	return geo;
+}
+
+function snowCloth(T, geo, phase) {
+	if (geo.hasAttribute('color'))
+		return;
+
+	// Object-space mottling stays on the cloth when the skeleton bends.
+	const p      = geo.attributes.position;
+	const colors = new Uint8Array(p.count * 3);
+	for (let i = 0; i < p.count; i++) {
+		const x = p.getX(i), y = p.getY(i), z = p.getZ(i);
+		const a = Math.sin(31*x + 17*y + phase + 1.5*Math.sin(24*z - 9*y));
+		const b = Math.sin(23*z - 29*y - 17*x + phase + Math.sin(36*x + 14*z));
+		const k = a + .86*b + .33*Math.sin(73*x + 61*y + 22*z);
+		const v = 221 + 28*Math.tanh((k + .29)*2.1);
+		colors.set([v - 5, v - 1, v], 3*i);
+	}
+	geo.setAttribute('color', new T.BufferAttribute(colors, 3, true));
+}
+
+REGISTRY.configureInfantry = function configureInfantry(root, equipped) {
+	const parts = root.userData.soldierLayers;
+	const active = new Set(equipped);
+	if (!parts || [...active].some(id => !Object.hasOwn(parts, id) || !parts[id].length))
+		throw new RangeError('Expected an infantry model and valid equipment layers');
+
+	for (const [id, meshes] of Object.entries(parts)) {
+		for (const mesh of meshes)
+			mesh.visible = active.has(id);
+	}
+	const rig = root.userData.rig;
+	rig.rifle.userData.equipped = active.has('rifle');
+	rig.faceBacking.visible = active.has('face') && !active.has('body');
+	if (active.has('body'))
+		maskSoldierBody(parts.body[0], active);
+};
 
 // A pad laid on the front of the knee. It takes the shape of the cloth under it
 // and hangs on the bones as that cloth does, so it stays on when the leg bends.
@@ -55,6 +128,12 @@ REGISTRY.makeInfantry = function makeInfantry(T, M, greatcoat=false) {
   const mat = {...all, coatGrey:all.parka, quilt:all.canvas, gearDark:all.webbing};
   const root = new T.Group();
   root.name = 'winter_infantry';
+  const layers = Object.fromEntries(SOLDIER_LAYERS.map(([name]) => [name, []]));
+  root.userData.soldierLayers = layers;
+  const layer = (name, part) => {
+    layers[name].push(part);
+    return part;
+  };
 
   const joints = [
     { name: 'pelvis',    parent: -1, offset: [0, 0.88, 0] },      // 0
@@ -103,16 +182,23 @@ REGISTRY.makeInfantry = function makeInfantry(T, M, greatcoat=false) {
   joints.forEach(({parent}, i) => (parent < 0 ? root : bones[parent]).add(bones[i]));
   root.updateMatrixWorld(true);
   const skeleton = new T.Skeleton(bones);
-  const clothes = soldierParts(T);
-  const index = clothes.bones.map(name => joints.findIndex(j => j.name === name));
-  for (const [name, material] of [['parka', mat.coatGrey], ['belt', mat.gearDark], ['trousers', mat.quilt], ['boots', mat.rubber]]) {
-    const part = clothes.parts[name];
-    if (!part.geo.attributes.skinIndex)
-      part.geo.setAttribute('skinIndex', new T.Uint16BufferAttribute(Uint16Array.from(part.bone, i => index[i]), 4));
-    const mesh = new T.SkinnedMesh(part.geo, material);
+  function addSkin(name, part, bones, material, group) {
+    const geo = soldierGeometry(T, part, bones, joints);
+    const mesh = new T.SkinnedMesh(geo, material);
     mesh.name = 'soldier_' + name;
-    root.add(mesh);
+    root.add(layer(group, mesh));
     mesh.bind(skeleton);
+    return mesh;
+  }
+
+  const clothes = REGISTRY.soldierData;
+  for (const [name, material, group] of [
+    ['parka', mat.coatGrey, 'parka'], ['belt', mat.gearDark, 'belt'],
+    ['trousers', mat.quilt, 'trousers'], ['boots', mat.rubber, 'boots']
+  ]) {
+    const mesh = addSkin(name, clothes.parts[name], clothes.bones, material, group);
+    if (name === 'parka' || name === 'trousers')
+      snowCloth(T, mesh.geometry, name === 'parka' ? 0 : 2.3);
   }
 
   const B = {};
@@ -124,7 +210,7 @@ REGISTRY.makeInfantry = function makeInfantry(T, M, greatcoat=false) {
     pad.position.y = -.011;
     pad.scale.x = d===0?1.32:1;
     pad.name = 'mitten_'+name;
-    B[name].add(pad);
+    B[name].add(layer('gloves', pad));
   }
   const pelvisBone = B.pelvis;
   const chestBone = B.chest;
@@ -133,18 +219,18 @@ REGISTRY.makeInfantry = function makeInfantry(T, M, greatcoat=false) {
   const vest = new T.Mesh(makeCurvedShield(M, 0.42, 0.36, 0.08, 0.06, 8, 6), mat.gearDark);
   vest.position.set(0, -0.02, 0.14);
   vest.name = 'tactical_chest_rig';
-  chestBone.add(vest);
+  chestBone.add(layer('carrier', vest));
 
   const backPlate = new T.Mesh(makeCurvedShield(M, 0.38, 0.34, 0.06, 0.05, 8, 6), mat.gearDark);
   backPlate.rotation.y = Math.PI;
   backPlate.position.set(0, -0.02, -0.14);
   backPlate.name = 'tactical_back_plate';
-  chestBone.add(backPlate);
+  chestBone.add(layer('carrier', backPlate));
 
   const canteen = new T.Mesh(loftBox(M, 0.10, 0.16, 0.08, { chamfer: 0.22 }), mat.oliveArmor);
   canteen.position.set(-0.24, -0.02, -0.04);
   canteen.name = 'belt_canteen';
-  pelvisBone.add(canteen);
+  pelvisBone.add(layer('belt', canteen));
 
   const pockets = [], tabs = [];
   for(const i of [-1,0,1]){
@@ -153,13 +239,13 @@ REGISTRY.makeInfantry = function makeInfantry(T, M, greatcoat=false) {
     tabs.push([panel(M,.091,.061,.03,14),.11*i,-.027,z+.032,0,.24*i],
       [panel(M,.029,.066,.021,12),.113*i,-.075,z+.041,0,.24*i]);
   }
-  fittings(T,M,chestBone,'bellows_pouches',mat.quilt,pockets);
-  fittings(T,M,chestBone,'retention_tabs',mat.gearDark,tabs);
-  fittings(T,M,chestBone,'harness',mat.rim,[-1,1].flatMap(side=>[
+  layer('carrier', fittings(T,M,chestBone,'bellows_pouches',mat.quilt,pockets));
+  layer('carrier', fittings(T,M,chestBone,'retention_tabs',mat.gearDark,tabs));
+  layer('carrier', fittings(T,M,chestBone,'harness',mat.rim,[-1,1].flatMap(side=>[
     [panel(M,.053,.374,.039,16),side*.156,.009,.154,0,0,side*.14],
     [panel(M,.069,.052,.032,16),side*.143,.082,.186,0,0,side*.14],
     [panel(M,.04,.393,.028,14),side*.105,.024,-.32]
-  ]));
+  ])));
 
   const collar = new T.Mesh(superLoft(M,[
     [-.11,.142,.142,-.042],[-.054,.188,.174,-.029],[.013,.178,.169,-.028],
@@ -168,14 +254,14 @@ REGISTRY.makeInfantry = function makeInfantry(T, M, greatcoat=false) {
   collar.scale.set(1.14,1.14,1.14);
   collar.rotation.x = .27;
   collar.name = 'parka_collar';
-  B.neck.add(collar);
+  B.neck.add(layer('parka', collar));
 
   // Head + Winter Helmet + Goggles (mounted on head bone)
   const head = new T.Mesh(superLoft(M, [
     [-0.02, 0.082, 0.082, 0], [0.06, 0.108, 0.118, 0.01], [0.16, 0.102, 0.112, 0], [0.22, 0.062, 0.068, 0]
   ], { segs: 16 }), mat.skinCold);
   head.name = 'head';
-  B.head.add(head);
+  B.head.add(layer('face', head));
 
   const helmet = new T.Mesh(M.ProfileLoft([
     [.087,.139,.156,.006],[.091,.149,.172,.008],[.105,.15,.173,.007],[.112,.143,.162,.003],
@@ -186,7 +272,8 @@ REGISTRY.makeInfantry = function makeInfantry(T, M, greatcoat=false) {
     segments:36,profile:(a,i)=>[spow(Math.cos(a),.93),spow(Math.sin(a),.91)*(1+.014*Math.sin(6*a+i*.4))]
   }),mat.quilt);
   helmet.name = 'winter_helmet';
-  B.head.add(helmet);
+  B.head.add(layer('helmet', helmet));
+  snowCloth(T, helmet.geometry, 3.4);
   const kit = [[panel(M,.077,.059,.028,20),0,.198,.135,-.29],
     [panel(M,.046,.044,.038,16),0,.205,.15,-.29]];
   for(const sign of [-1,1]){
@@ -194,7 +281,12 @@ REGISTRY.makeInfantry = function makeInfantry(T, M, greatcoat=false) {
       [panel(M,.031,.041,.139,16),sign*.133,.173,-.012],
       [panel(M,.024,.133,.027,14),sign*.101,.042,.065,-.54,0,-sign*.37]);
   }
-  fittings(T,M,B.head,'headset_and_mount',mat.gearDark,kit);
+  // Two raised optical housings on the helmet mount, above the closed snow visor.
+  for (const side of [-1, 1]) {
+    kit.push([loftCyl(M,.022,.025,.067,12),side*.029,.239,.147,1.02],
+      [loftCyl(M,.019,.028,.022,12),side*.029,.256,.178,1.02]);
+  }
+  layer('helmet', fittings(T,M,B.head,'headset_and_mount',mat.gearDark,kit));
   const goggles = new T.Mesh(M.ProfileLoft([
     [-.028,.068,.015],[-.023,.083,.017],[0,.092,.021],[.018,.088,.019],[.026,.077,.016]
   ].map(([y,x,z])=>({center:[0,y,0],radii:[x,z]})),{
@@ -202,30 +294,38 @@ REGISTRY.makeInfantry = function makeInfantry(T, M, greatcoat=false) {
   }), all.windshield);
   goggles.position.set(0,.122,.153);
   goggles.name = 'snow_goggles';
-  B.head.add(goggles);
+  B.head.add(layer('face', goggles));
 
   const mask = new T.Mesh(superLoft(M,[[-.033,.095,.095],[.008,.112,.123,.02],[.065,.11,.13,.018],[.107,.107,.119,.018]]),mat.gearDark);
   mask.name = 'balaclava';
-  B.head.add(mask);
-  fittings(T,M,B.head,'visor_rim',mat.rubber,[
+  B.head.add(layer('face', mask));
+  layer('face', fittings(T,M,B.head,'visor_rim',mat.rubber,[
     [makeCurvedShield(M,.195,.076,.046,.023,14,5),0,.122,.098]
-  ]);
+  ]));
   // Rucksack + Bedroll on Back
   const pack = new T.Mesh(panel(M,.32,.44,.20,32), mat.gearDark);
   pack.position.set(0, 0.02, -0.22);
   pack.name = 'rucksack';
-  chestBone.add(pack);
+  chestBone.add(layer('pack', pack));
   for (const side of [-1,1]) {
     const pocket = new T.Mesh(loftBox(M,.105,.215,.16,{chamfer:.28}),mat.quilt);
     pocket.position.set(side*.183,.025,-.22);
     pocket.name = 'pack_pocket_'+side;
-    chestBone.add(pocket);
+    chestBone.add(layer('pack', pocket));
   }
   const bedroll = new T.Mesh(loftCyl(M, 0.094, 0.094, 0.425, 18), mat.quilt);
   bedroll.rotation.z = Math.PI * 0.5;
   bedroll.position.set(0, 0.288, -0.265);
   bedroll.name = 'pack_bedroll';
-  chestBone.add(bedroll);
+  chestBone.add(layer('pack', bedroll));
+  const radio = [[panel(M,.082,.195,.069,12),.143,.147,-.321],
+    [loftCyl(M,.006,.005,.081,12),.145,.244,-.333],
+    [loftCyl(M,.004,.002,.335,10),.162,.439,-.348,-.075,0,-.09]];
+  for (const side of [-1, 1]) {
+    radio.push([panel(M,.026,.32,.019,12),side*.093,.008,-.321],
+      [panel(M,.035,.046,.025,12),side*.093,-.046,-.333]);
+  }
+  layer('pack', fittings(T,M,chestBone,'pack_radio_and_straps',mat.gearDark,radio));
 
   // Riders in the well of the hull carry the rifle a little lower.
   const lap = greatcoat ? new T.Group() : null;
@@ -238,7 +338,7 @@ REGISTRY.makeInfantry = function makeInfantry(T, M, greatcoat=false) {
     const glove = new T.Mesh(panel(M,.085,.106,.095,24), mat.gearDark);
     glove.position.set(0, -0.02, 0.01);
     glove.name = 'glove_' + tag;
-    hand.add(glove);
+    hand.add(layer('gloves', glove));
     return { shoulder, elbow, hand };
   }
 
@@ -249,7 +349,7 @@ REGISTRY.makeInfantry = function makeInfantry(T, M, greatcoat=false) {
   const rifle = new T.Group();
   rifle.name = 'assault_rifle';
   rifle.position.set(-0.04, -0.26, 0.18);
-  root.add(rifle);
+  root.add(layer('rifle', rifle));
 
   // Sculpt the butt, handguard, contoured receiver and sight on the same grip line.
   const along = rows=>M.ProfileLoft(rows.map(([z,w,h,y=0])=>({
@@ -300,7 +400,7 @@ REGISTRY.makeInfantry = function makeInfantry(T, M, greatcoat=false) {
       const cloth = root.getObjectByName('soldier_trousers');
       const kPad = new T.SkinnedMesh(kneePad(T, M, cloth.geometry, side), mat.gearDark);
       kPad.name = 'kneepad_' + tag;
-      root.add(kPad);
+      root.add(layer('pads', kPad));
       kPad.bind(skeleton);
     }
     return { hip, knee, foot };
@@ -309,7 +409,7 @@ REGISTRY.makeInfantry = function makeInfantry(T, M, greatcoat=false) {
   const legL = buildLeg(-1);
   const legR = buildLeg(1);
 
-  root.userData.rig = { rifle, lap, digits, pelvisBone, chestBone, bones: B, armL, armR, legL, legR };
+  root.userData.rig = { rifle, faceBacking: head, lap, digits, pelvisBone, chestBone, bones: B, armL, armR, legL, legR };
   return root;
 };
 
@@ -490,7 +590,7 @@ REGISTRY.poseInfantry = function poseInfantry(root, opts) {
     bones.handR.quaternion.multiply(gun.quaternion);
     bones.handL.quaternion.multiply(gun.quaternion);
     bones.handL.rotateZ(-.82);
-    gun.visible = true;
+    gun.visible = gun.userData.equipped !== false;
     return;
   }
   if (drive) {
@@ -521,11 +621,11 @@ REGISTRY.poseInfantry = function poseInfantry(root, opts) {
       bones.head.rotation.y-=.235;
       bones.head.rotation.z-=.088;
     } else bones.head.rotation.set(.103,-.235,-.088);
-    gun.visible = true;
+    gun.visible = gun.userData.equipped !== false;
     return;
   }
   const a = point(bones.handR), b = point(bones.handL);
-  rig.rifle.visible = !drive;
+  rig.rifle.visible = !drive && rig.rifle.userData.equipped !== false;
   rig.rifle.position.lerpVectors(a,b,.45);
   rig.rifle.quaternion.setFromUnitVectors(a.clone().set(0,0,1),b.sub(a).normalize());
 };

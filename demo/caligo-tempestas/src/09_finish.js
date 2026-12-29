@@ -15,7 +15,8 @@ function armorLoft(M, sections, opts) {
 }
 
 // Seamless four-channel value noise, sampled in model space to avoid UV seams.
-REGISTRY.frost = function(T, surfaces) {
+REGISTRY.weather = function(T) {
+  if (REGISTRY.weatherMap) return REGISTRY.weatherMap;
   const rng    = makeRng(572);
   const size   = 256;
   const pixels = new Uint8Array(size*size*4);
@@ -36,6 +37,10 @@ REGISTRY.frost = function(T, surfaces) {
   tex.magFilter = T.LinearFilter;
   tex.minFilter = T.LinearMipMapLinearFilter;
   tex.generateMipmaps = tex.needsUpdate = true;
+  return tex;
+};
+REGISTRY.frost = function(T, surfaces) {
+  const tex = REGISTRY.weather(T);
   for (const key of ['parka','canvas','webbing','screeSnow','bore','darkMetal','mechSnow','crateWood','hazardYellow','enamel','skirt','windward','quilt','winterCamo','mechArmor','oliveArmor','coatGrey','gearDark','rim','basalt','rubber','mechDark','gunmetal','chromeRod','poleBlack','poleWhite']) {
     const mat  = surfaces[key];
     const gain = ({rubber:.16,gearDark:.84,coatGrey:.91,basalt:.62,rim:.42})[key] || 1;

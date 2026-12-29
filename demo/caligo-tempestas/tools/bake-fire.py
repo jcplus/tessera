@@ -165,7 +165,33 @@ def wreck():
     return air, times[n:] - times[n - 1], out[n:]
 
 
-KINDS = {"burst": burst, "jet": jet, "wreck": wreck}
+def dust():
+    """A small shell in dry ground: earth thrown up in a crown, next to no fire."""
+    air = Air(20000, seconds=.02, smoke=6)
+    air.read()
+    heap = lumps(air, 11, 12, 1.5, .95, .5)
+    ragged = np.clip(1 + .9 * noise(air, 31, 1.0) + .6 * noise(air, 32, .6), .05, 2.4)
+    air.a[..., FUEL] = 0
+    air.a[..., HEAT] = .10 * heap
+    air.a[..., SMOKE] = 1.5 * heap * ragged
+    r = np.sqrt(air.x ** 2 + air.z ** 2) + 1e-3
+    streak = np.clip(1 + .9 * noise(air, 33, 1.3), .15, 2.2)
+    for i, g in ((0, air.x / r), (2, air.z / r)):
+        air.a[..., i] += heap * (7 * g * streak + 5 * noise(air, 40 + i, 1.4))
+    air.a[..., 1] += heap * (17 * streak + 6 * noise(air, 41, .9))
+    air.write()
+    times = np.concatenate([np.arange(1, 13) * .06, .72 + np.arange(1, 21) * .2])
+
+    def stir(air, now):
+        thick = np.clip(air.a[..., SMOKE] * 8, 0, 1)
+        for i in range(3):
+            air.a[..., i] += thick * .9 * noise(air, 90 + i + 3 * int(now * 10), 2.2)
+
+    return air, times, frames(air, times, stir)
+
+
+# The last is for the desert; the page keeps it apart from the fires of the valley.
+KINDS = {"burst": burst, "jet": jet, "wreck": wreck, "dust": dust}
 
 
 def pack(name, air, times, a, most=(64, 80, 56)):
@@ -242,7 +268,7 @@ def main():
         if folder:
             look(folder, name, parts, times)
         # A file for each, so that they can be worked out side by side.
-        (data / f"fire-{name}.json").write_text(json.dumps(k, separators=(",", ":")))
+        (data / f"{'desert' if name == 'dust' else 'fire'}-{name}.json").write_text(json.dumps(k, separators=(",", ":")))
 
 
 main()

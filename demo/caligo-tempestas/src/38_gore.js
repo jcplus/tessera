@@ -34,7 +34,8 @@ REGISTRY.gore = function(T,scene,ground,traces){
   const holder = new T.Object3D();
 
   function drop(p,v,size){ if(drops.length<wet.most) drops.push({x:p.x,y:p.y,z:p.z,vx:v.x,vy:v.y,vz:v.z,size}); }
-  function mist(p,v,size,life,thick){ if(mists.length<fog.most) mists.push({x:p.x,y:p.y,z:p.z,vx:v.x,vy:v.y,vz:v.z,size,life,thick,age:0,seed:rng()*7}); }
+  const air = {thin:1};  // how much of the mist shows
+  function mist(p,v,size,life,thick){ if(mists.length<fog.most) mists.push({x:p.x,y:p.y,z:p.z,vx:v.x,vy:v.y,vz:v.z,size,life,thick:thick*air.thin,age:0,seed:rng()*7}); }
   const u = V(), w = V();
   // `way`: where the round was going; most leaves with it, some comes back.
   function hit(at,way,power=1){
@@ -110,5 +111,5 @@ REGISTRY.gore = function(T,scene,ground,traces){
       if(p.age>40) pools.splice(i,1);
     }
   }
-  return {hit,burst,run,pool,stump,stain,update,drops,lumps,mists};
+  return {air,hit,burst,mist,run,pool,stump,stain,update,drops,lumps,mists,still(){ running.length = pools.length = 0; }};
 };

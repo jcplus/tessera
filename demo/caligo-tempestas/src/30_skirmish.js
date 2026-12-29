@@ -1,18 +1,24 @@
 // Foot soldiers in a fight: each finds a place, gets down, shoots in bursts at
 // somebody in particular, ducks when it comes close, changes magazines and moves.
-REGISTRY.whiten = function(T,mesh){
+REGISTRY.whiten = function(T,mesh,snowPack=true){
   // Snow smocks for those who lie in wait.
   const over = REGISTRY.whiten.kept ??= new Map();
   mesh.traverse(o=>{
-    if(!o.isMesh || !/^(soldier_(parka|trousers)|winter_helmet|parka_collar|pack_|rucksack)/.test(o.name)) return;
-    if(!over.has(o.material)){
+    if (!o.isMesh) return;
+    const uniform = /^(soldier_(parka|trousers)|winter_helmet|parka_collar)/.test(o.name);
+    const pack = /^(pack_(pocket|bedroll)|rucksack)/.test(o.name);
+    if (!uniform && !(pack && snowPack)) return;
+    const snow = o.geometry.hasAttribute('color');
+    const key = o.material.uuid + snow;
+    if(!over.has(key)){
       const m = o.material.clone();
       m.onBeforeCompile = o.material.onBeforeCompile;
       m.customProgramCacheKey = o.material.customProgramCacheKey;
       m.color.lerp(new T.Color(0xe9edf2),.82);
-      over.set(o.material,m);
+      m.vertexColors = snow;
+      over.set(key,m);
     }
-    o.material = over.get(o.material);
+    o.material = over.get(key);
   });
 };
 REGISTRY.launcher = function(T,M,man){

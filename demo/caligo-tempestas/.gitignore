@@ -1,1 +1,26 @@
-models.js
+# Rebuilt locally.
+/models.js
+
+# Python tool cache.
+/tools/**/__pycache__/
+
+# Local source assets and audio work files.
+/models-originals/
+/sounds/road-originals/
+/sounds/radio/originals/
+/music/*.band/
+/music/* Mix.wav
+/music/suno_*.mp3
+
+# Local-only inputs. The default demo bundles public media only.
+/data/desert-kit.json
+/data/desert-radio.json
+/music/heatline.m4a
+/music/heatline-cut.m4a
+/sounds/desert.m4a
+/sounds/desert-road.m4a
+/sounds/radio/takes/
+/data/soldier-base.json
+/music/Desert Highway - Orchestra.mid
+/music/Salt Line.mid
+/music/caligo-tempestas-沙漠公路.mid

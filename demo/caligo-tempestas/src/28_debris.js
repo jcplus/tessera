@@ -1,35 +1,38 @@
 // What a blast throws and leaves: burning pieces that draw smoke behind them,
 // the skin of pressed air, burnt snow, and turrets lifted off their rings.
-REGISTRY.debris = function(T,scene,ground,field,scorch=()=>{}){
-  const most=2200;
+// `veil` greys what is far off, `wind` carries the smoke along x, `cold` is the
+// smoke itself: in its own shade and in the light. `soft`: it thins out where it meets the ground.
+REGISTRY.debris = function(T,scene,ground,field,scorch=()=>{},{veil=.6,wind=-5,cold=[[.10,.10,.105],[.36,.365,.38]],tones=[],soft=false}={}){
+  const most=2200, vec=c=>`vec3(${c.map(v=>v.toFixed(4))})`;
   const quad=new T.InstancedBufferGeometry();
   quad.setAttribute('position',new T.Float32BufferAttribute([-1,-1,0,1,-1,0,1,1,0,-1,1,0],3));
   quad.setIndex([0,1,2,0,2,3]);
-  const where=new T.InstancedBufferAttribute(new Float32Array(most*4),4), look=new T.InstancedBufferAttribute(new Float32Array(most*3),3);
+  const where=new T.InstancedBufferAttribute(new Float32Array(most*4),4), look=new T.InstancedBufferAttribute(new Float32Array(most*4),4);
   where.setUsage(T.DynamicDrawUsage); look.setUsage(T.DynamicDrawUsage);
   quad.setAttribute('where',where); quad.setAttribute('look',look);
   const heat={value:0};
   const smoke=new T.Mesh(quad,new T.ShaderMaterial({
-    uniforms:{field:{value:field},heat},transparent:true,depthWrite:false,
-    vertexShader:`attribute vec4 where; attribute vec3 look; varying vec2 at; varying vec3 kind; varying float far;
+    uniforms:{field:{value:field},heat,veil:{value:veil}},transparent:true,depthWrite:false,
+    vertexShader:`attribute vec4 where,look; varying vec2 at; varying vec3 kind; varying float far,over;
       void main(){
-        at=position.xy; kind=look;
+        at=position.xy; kind=look.xyz; over=${soft?'(where.y+position.y*where.w*viewMatrix[1][1]-look.w)/(.12+.38*where.w)':'1.'};
         vec4 q=viewMatrix*vec4(where.xyz,1.); far=-q.z;
         q.xy+=position.xy*where.w;
         gl_Position=projectionMatrix*q;
       }`,
     // look: how hot, how thick, which grain.
-    fragmentShader:`precision highp sampler3D; uniform sampler3D field; uniform float heat;
-      varying vec2 at; varying vec3 kind; varying float far;
+    fragmentShader:`precision highp sampler3D; uniform sampler3D field; uniform float heat,veil;
+      varying vec2 at; varying vec3 kind; varying float far,over;
       void main(){
         float r=dot(at,at); if(r>1.) discard;
         vec4 n=textureLod(field,vec3(at*.05+kind.z,kind.z*3.),0.), m=textureLod(field,vec3(at*.13+n.rg*.03,kind.z*5.),0.);
         float body=smoothstep(0.,.75,1.-r+.75*(n.r-.5)+.5*(m.g-.5));
-        float a=body*kind.y; if(a<.01) discard;
+        float a=body*kind.y*smoothstep(0.,1.,over); if(a<.01) discard;
         float lit=clamp(.5+.38*at.y+.6*(n.b-.5),0.,1.);
-        vec3 c=mix(vec3(.10,.10,.105),vec3(.36,.365,.38),lit);
+        vec3 shade=${vec(cold[0])},sunlit=${vec(cold[1])};${tones.map((t,i)=>`if(kind.z>=${i+1}.){shade=${vec(t[0])};sunlit=${vec(t[1])};}`).join('')}
+        vec3 c=mix(shade,sunlit,lit);
         c=mix(c,mix(vec3(1.5,.42,.07),vec3(3.4,2.3,1.1),smoothstep(.45,1.,kind.x)),smoothstep(.12,.6,kind.x+.35*(m.r-.5)));
-        c=mix(c,vec3(.57,.59,.63),.6*smoothstep(20.,190.,far)*(1.-kind.x));
+        c=mix(c,vec3(.57,.59,.63),veil*smoothstep(20.,190.,far)*(1.-kind.x));
         if(heat>.5) c=vec3(.42+kind.x);
         gl_FragColor=vec4(c,a);
       }`}));
@@ -38,8 +41,9 @@ REGISTRY.debris = function(T,scene,ground,field,scorch=()=>{}){
   const puffs=[], chunks=[], fronts=[], thrown=[];
   const rng=makeRng(4711);
 
-  function puff(x,y,z,vx,vy,vz,size,grow,life,hot,thick){
-    if(puffs.length<most) puffs.push({x,y,z,vx,vy,vz,size,grow,life,hot,thick,age:0,seed:rng()});
+  // `more`: which of the tones, how it falls (m/s2), how fast it gives way to the wind, and to what wind.
+  function puff(x,y,z,vx,vy,vz,size,grow,life,hot,thick,{tone=0,fall=0,drag=.6,blown=wind}={}){
+    if(puffs.length<most) puffs.push({x,y,z,vx,vy,vz,size,grow,life,hot,thick,fall,drag,blown,age:0,seed:tone+.999*rng()});
   }
   function launch(pos,scale,count){
     for(let i=0;i<count;i++){
@@ -99,17 +103,21 @@ REGISTRY.debris = function(T,scene,ground,field,scorch=()=>{}){
     for(let i=puffs.length-1;i>=0;i--){
       const p=puffs[i]; p.age+=dt;
       if(p.age>p.life){puffs[i]=puffs[puffs.length-1]; puffs.pop(); continue;}
-      p.vx+=(-5-p.vx)*dt*.6; p.x+=p.vx*dt; p.y+=p.vy*dt; p.z+=p.vz*dt;
+      {const k=1-Math.exp(-p.drag*dt); p.vx+=(p.blown-p.vx)*k; if(p.drag>.6){p.vy-=p.vy*k*.6; p.vz-=p.vz*k;}} if(p.fall){p.vy-=p.fall*dt; if(p.y<ground(p.x,p.z)+.1 && p.vy<0){p.vy=0; p.fall=0; p.vx*=.4; p.vz*=.4;}} p.x+=p.vx*dt; p.y+=p.vy*dt; p.z+=p.vz*dt;
+      if(soft && (p.low===undefined || ++p.turn%9===0)){p.turn??=(p.seed*97|0)%9; p.low=ground(p.x,p.z);}
       p.away=eyeAt.set(p.x,p.y,p.z).distanceToSquared(camera.position);
     }
     puffs.sort((a,b)=>b.away-a.away);
+    // `most_seen`: however many hang in the air, together they hide no more than so many would.
+    const thin=Math.min(1,all.most_seen/Math.max(1,puffs.length));
     puffs.forEach((p,i)=>{
       const u=p.age/p.life;
       where.setXYZW(i,p.x,p.y,p.z,p.size+p.grow*Math.sqrt(p.age));
-      look.setXYZ(i,Math.max(0,p.hot*(1-p.age*5.5)),p.thick*(1-u)*(1-u*.4),p.seed);
+      look.setXYZW(i,Math.max(0,p.hot*(1-p.age*5.5)),p.thick*thin*(1-u)*(1-u*.4),p.seed,p.low||0);
     });
     quad.instanceCount=puffs.length; smoke.visible=puffs.length>0;
     where.needsUpdate=look.needsUpdate=true;
   }
-  return {blast,front,toss,launch,puff,update,puffs,chunks,thrown,fronts};
+  const all={blast,front,toss,launch,puff,update,puffs,chunks,thrown,fronts,most_seen:Infinity};
+  return all;
 };

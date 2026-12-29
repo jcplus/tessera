@@ -82,6 +82,7 @@ const burnFragment=`
   uniform float blendTime,age,seed,thermal,quality,fade,lean,flip,rise,start;
   uniform vec3 origin,low,span,centre,extent;
   uniform float unit,churn,tick;
+  uniform vec3 dim,bright,thin,veil;
   varying vec3 exitPoint;
   vec4 grainAt(vec3 p){return textureLod(noiseField,p/64.+seed,0.);}
   vec4 airAt(vec3 c){return mix(textureLod(previous,c,0.),textureLod(current,c,0.),blendTime);}
@@ -146,8 +147,8 @@ const burnFragment=`
       float ahead=airAt(cell+(push*.8+vec3(.75*flip,1.5,.55))*texel).r;
       float lit=clamp(.5+1.9*(air.r-ahead)+.5*tear,0.,1.);
       float sky=.22+.78*air.a;
-      vec3 soot=mix(vec3(.105,.103,.108),vec3(.33,.335,.352),lit*sky)*(.82+.36*m.b);
-      soot=mix(soot,vec3(.47,.48,.5),.55*(1.-smoothstep(.04,.3,air.r)));
+      vec3 soot=mix(dim,bright,lit*sky)*(.82+.36*m.b);
+      soot=mix(soot,thin,.55*(1.-smoothstep(.04,.3,air.r)));
       // The fire inside shows through what lies about it.
       soot+=vec3(1.7,.62,.14)*air.b*air.b*(.5+.9*(1.-lit))*(.6+.8*m.g)*(1.-.45*air.r);
       vec3 ember=mix(vec3(.42,.06,.012),vec3(1.75,.58,.1),smoothstep(.1,.42,hot));
@@ -163,13 +164,15 @@ const burnFragment=`
     if(opacity<.009) discard;
     vec3 body=rgb/opacity;
     // Light gets through blown snow better than the grey of smoke does.
-    float haze=thermal>.5?0.:.66*smoothstep(20.,190.,first);
+    float haze=thermal>.5?0.:veil.z*smoothstep(veil.x,veil.y,first);
     haze*=1.-.72*smoothstep(.6,1.5,max(body.r,body.g));
     gl_FragColor=vec4(mix(body,vec3(.57,.59,.63),haze),opacity);
   }
 `;
 
-REGISTRY.combustion=function(T,scene,step=()=>new Promise(go=>setTimeout(go))){
+// `packs` are the fires it is to know, `veil` how the air between greys them:
+// from, to (m) and how much. Each may have tones of its own, and a wind.
+REGISTRY.combustion=function(T,scene,step=()=>new Promise(go=>setTimeout(go)),{packs=REGISTRY.fireData,veil=[20,190,.66]}={}){
   const field=combustionField(T);
   // Invisible integration boundary. Only samples inside the density field
   // contribute colour or opacity. Back faces also work inside the plume.
@@ -179,13 +182,14 @@ REGISTRY.combustion=function(T,scene,step=()=>new Promise(go=>setTimeout(go))){
   // The wind of the valley, which the engine's still air knows nothing of.
   const LEE=.0042;
   const ready=(async()=>{
-    for(const [name,pack] of Object.entries(REGISTRY.fireData)) kinds[name]=await fireFrames(T,pack,(done,count)=>step(name,done,count));
+    for(const [name,pack] of Object.entries(packs)) kinds[name]=await fireFrames(T,pack,(done,count)=>step(name,done,count));
   })();
   let sequence=0;
-  function add(point,size,kind){
-    const burst=kind==='burst'||kind==='ventBurst';
+  const SOOT={dim:[.105,.103,.108],bright:[.33,.335,.352],thin:[.47,.48,.5]};
+  function add(point,size,kind,{tone=SOOT,linger=1,drift=0,bare=false,brief=0}={}){
+    const dust=kind==='dust', burst=dust||kind==='burst'||kind==='ventBurst';
     const vented=kind==='ventBurst';
-    const run=vented?'jet':burst?'burst':'wreck';
+    const run=vented?'jet':dust?'dust':burst?'burst':'wreck';
     // Metres here to a metre in the engine. Large fires rise more slowly for
     // their size than small ones, by the square root of it.
     const unit=vented?size*.27:burst?size*.155:.46+.42*size;
@@ -193,6 +197,7 @@ REGISTRY.combustion=function(T,scene,step=()=>new Promise(go=>setTimeout(go))){
     const u={
       previous:{value:field},current:{value:field},blendTime:{value:0},noiseField:{value:field},
       sceneDepth:view.depth,lensAt:view.at,seed:{value:(++sequence*.618034)%1},age:{value:0},thermal:{value:0},quality:{value:48},
+      dim:{value:new T.Vector3(...tone.dim)},bright:{value:new T.Vector3(...tone.bright)},thin:{value:new T.Vector3(...tone.thin)},veil:{value:new T.Vector3(...veil)},
       churn:{value:0},tick:{value:0},fade:{value:0},lean:{value:0},rise:{value:0},start:{value:0},flip:{value:burst?(sequence%2?1:-1):-1},unit:{value:unit},
       origin:{value:point.clone()},low:{value:new T.Vector3()},span:{value:new T.Vector3(1,1,1)},
       centre:{value:mesh.position},extent:{value:mesh.scale}
@@ -239,7 +244,7 @@ REGISTRY.combustion=function(T,scene,step=()=>new Promise(go=>setTimeout(go))){
     }));
     halo.renderOrder=4;
     scene.add(halo);
-    active.push({mesh,u,burst,run,size,unit,halo,vented,clock:Math.sqrt(unit),life:burst?7.6*Math.sqrt(unit):Infinity});
+    active.push({mesh,u,burst,run,size,unit,halo,vented,drift,bare:bare||dust,clock:Math.sqrt(unit),brief,life:burst?(brief||7.6*linger)*Math.sqrt(unit):Infinity});
   }
   // The fire's own light: it jumps up, then dies with the flames or goes on.
   function lampOf(item,t){
@@ -255,6 +260,7 @@ REGISTRY.combustion=function(T,scene,step=()=>new Promise(go=>setTimeout(go))){
         scene.remove(mesh,halo); active.splice(i,1); continue;
       }
       const kind=kinds[run], p=u.origin.value;
+      if(item.drift) p.x+=item.drift*dt*Math.min(1,t);
       u.thermal.value=+thermal;
       u.tick.value=(u.tick.value+1)%64;
       const e=t/clock;
@@ -276,10 +282,10 @@ REGISTRY.combustion=function(T,scene,step=()=>new Promise(go=>setTimeout(go))){
         const over=burst?Math.max(0,e-last):0, grown=unit*(1+.13*over);
         const settle=burst?1:.3+.7*(1-Math.exp(-.5*t));
         u.unit.value=grown*settle;
-        u.fade.value=burst?Math.max(0,1-over/(life/clock-last))**1.6:Math.min(1,t*1.5);
+        u.fade.value=burst?(item.brief?Math.min(1,1.5*(1-e/item.brief)):Math.max(0,1-over/(life/clock-last)))**1.6:Math.min(1,t*1.5);
         u.rise.value=burst?5.5*(1-Math.exp(-.8*e))+.9*e:7*e;
         u.churn.value=burst?Math.min(3.2,.5+1.25*e):1.5;
-        u.start.value=burst?Math.exp(-(vented?9:6)*e):0;
+        u.start.value=burst&&run!=='dust'?Math.exp(-(vented?9:6)*e):0;
         u.lean.value=burst?LEE*Math.min(3.5,e)*(1+.2*flow.x):0;
         u.low.value.fromArray(at); u.span.value.fromArray(span);
         const s=u.unit.value, tall=span[1]*s, blown=u.lean.value*span[1]**2*s;
@@ -298,7 +304,7 @@ REGISTRY.combustion=function(T,scene,step=()=>new Promise(go=>setTimeout(go))){
       halo.position.y+=burst?size*(.3+.5*Math.min(2,e)):1.1;
       lamp.hotspot.value.copy(halo.position);
       halo.scale.setScalar(2.2*lamp.width.value);
-      halo.visible=!thermal && lamp.power.value>.012;
+      halo.visible=!item.bare && !thermal && lamp.power.value>.012;
     }
   }
   const maps=()=>Object.values(kinds).flatMap(k=>k.maps);
