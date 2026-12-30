@@ -34,28 +34,38 @@ WaterSurface water_surface(const Context& ctx, const Bounds* part) {
   for (int z = z0, at = 0; z <= z1; ++z)
     for (int x = x0; x <= x1; ++x, ++at) {
       const size_t k = size_t(z) * n + x;
-      double level = double(ground(k)) + deep[k];
-      if (deep[k] < .001f) {
-        // Extend the flat surface to the first dry points instead of tracing a
-        // staircase on the grid; the ground hides what lies below it.
+      const float* wave = s ? s->cell(int(k)) : nullptr;
+      double level = double(ground(k)) + deep[k] + (wave ? wave[1] : 0.f);
+      bool supported = true;
+      if (deep[k] < kFilm) {
+        // Rain and swash leave thin films on high rock. Such a film cannot pull
+        // the neighbouring sea triangle up the rock face. Carry the adjacent
+        // wet surface under that rock instead; real run-up stays above its bed.
         static constexpr int kNext[6][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}, {1, -1}, {-1, 1}};
+        constexpr double kMissing = -1e30;
+        double wetLevel = kMissing, shallowLevel = kMissing;
         for (const auto& o : kNext) {
           const int i = x + o[0], j = z + o[1];
           if (i < 0 || j < 0 || i >= n || j >= n) continue;
           const size_t q = size_t(j) * n + i;
-          if (deep[q] > .001f) {
-            level = std::min(level, double(ground(q)) + deep[q]);
-            break;
+          if (deep[q] > kWet) {
+            const double height = double(ground(q)) + deep[q] + (s ? s->cell(int(q))[1] : 0.f);
+            double& support = deep[q] >= kFilm ? wetLevel : shallowLevel;
+            support = std::max(support, height);
           }
+        }
+        if (wetLevel == kMissing && deep[k] < kWet) wetLevel = shallowLevel;
+        if (wetLevel != kMissing && (deep[k] < kWet || level > wetLevel + kFilm)) {
+          level = std::min(level, wetLevel);
+          supported = false;
         }
       }
       wet |= deep[k] > kWet;
-      // Films stand a little off the ground, which is drawn just as high.
-      to.y[size_t(at)] = float(level + .009 * clamp(1 - deep[k] / kFilm, 0, 1));
-      if (s) {
-        const float* f = s->cell(int(k));
-        to.aside[size_t(at) * 2] = float(clamp(x + double(f[0]), 0, n - 1) - x), to.aside[size_t(at) * 2 + 1] = float(clamp(z + double(f[2]), 0, n - 1) - z);
-        to.y[size_t(at)] += f[1];
+      // Valid films stand a little off the ground, which is drawn just as high.
+      to.y[size_t(at)] = float(level + (supported ? .009 * clamp(1 - deep[k] / kFilm, 0, 1) : 0));
+      if (wave && supported) {
+        to.aside[size_t(at) * 2] = float(clamp(x + double(wave[0]), 0, n - 1) - x);
+        to.aside[size_t(at) * 2 + 1] = float(clamp(z + double(wave[2]), 0, n - 1) - z);
       }
     }
   if (!wet) {

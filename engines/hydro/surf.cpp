@@ -12,7 +12,7 @@ constexpr float kWet = .01f;  // thinner water carries no foam
 constexpr double kLife = 5.5;
 }  // namespace
 
-bool whiten(int n, const float* h, const float* d, const Pair* flow, double g, double dt, std::vector<float>& foam) {
+bool whiten(int n, const float* h, const float* d, const Pair* flow, double g, double dt, std::vector<float>& foam, bool coastal_froth) {
   const size_t count = size_t(n) * n;
   std::vector<Pair> v(count);
   for (int z = 0, i = 0; z < n; ++z)
@@ -72,6 +72,23 @@ bool whiten(int n, const float* h, const float* d, const Pair* flow, double g, d
             if (may) roller = ramp(.05, .12, drop / 2) * ramp(.05, .20, jump) * ramp(.2, .45, jump / d[lo]) * ramp(.01, .07, feed) * ramp(.12, .55, from - into) * std::max(ramp(.15, .7, pace), ramp(1, 1.7, swift));
           }
         }
+        if (coastal_froth && (top > 0 || old[size_t(i)*2] > 0 ||
+            old[size_t(e)*2] > 0 || old[size_t(o)*2] > 0 ||
+            old[size_t(s)*2] > 0 || old[size_t(a)*2] > 0)) {
+          // Bubble patches spread into adjacent wet water, never onto rock.
+          // This supplements the return-flow backtrace rather than moving foam
+          // in a prescribed direction.
+          double total = 0;
+          int count_wet = 0;
+          for (int j : {e,o,s,a}) {
+            if (j != i && d[j] >= kWet) total += old[size_t(j)*2], ++count_wet;
+          }
+          if (count_wet) {
+            const double spread = std::min(.17, dt*(.27 + .12*std::min(speed,2.0)));
+            top += spread*(total/count_wet - old[size_t(i)*2]);
+            top = std::max(top,0.0);
+          }
+        }
         // Water thrown against something that stands higher.
         auto against = [&](int j, double speed_to) { return j != i ? std::max(speed_to, 0.0) * ramp(.1, .4, h[j] - level) : 0; };
         const double slam = std::max({h[e], h[o], h[s], h[a]}) - level <= .1 ? 0 : ramp(.45, 1.6, std::max(against(e, v[i].x), against(o, -v[i].x)) + std::max(against(s, v[i].z), against(a, -v[i].z))) * ramp(.01, .05, d[i]);
@@ -79,8 +96,24 @@ bool whiten(int n, const float* h, const float* d, const Pair* flow, double g, d
         double rise = -flow[i].x - flow[i].z + (x ? flow[i - 1].x : 0) + (z ? flow[i - n].z : 0);
         const bool edge = d[e] < kWet || d[o] < kWet || d[s] < kWet || d[a] < kWet;
         const double tip = edge && rise > .002 ? ramp(.35, 1.2, speed) : 0;
-        top += std::max(1.1 * roller - top, 0.0) * soon + (2.2 * slam + 1.6 * tip) * dt;
-        air += std::max(.6 * roller - air, 0.0) * soon + 1.5 * slam * dt;
+        // Water that drops onto this from a bed that lies above its surface: a
+        // sheet over a step, a chute too steep for a level of its own. What
+        // counts is the power that it brings.
+        double power = 0;
+        auto drops = [&](int j, double in) {
+          if (j != i && in > 0 && h[j] > level) power += in * (h[j] - level);
+        };
+        drops(o, x ? flow[o].x : 0), drops(e, -flow[i].x), drops(a, z ? flow[a].z : 0), drops(s, -flow[i].z);
+        const double plunge = ramp(.03, .6, power);
+        // Over deep water a crest too steep to stand spills down its front.
+        double spill = 0;
+        if (d[i] > 2 && drop > .5 && x > 1 && z > 1 && x < n - 2 && z < n - 2) {
+          const double about = .25 * (side(i - 2) + side(i + 2) + side(i - 2 * n) + side(i + 2 * n));
+          spill = ramp(.25, .42, drop / 2) * ramp(.02, .25, level - about) * ramp(.1, .8, -(v[i].x * zx + v[i].z * zz) / drop);
+        }
+        const double churned = std::max({1.1 * roller, 1.3 * plunge, .9 * spill});
+        top += std::max(churned - top, 0.0) * soon + (2.2 * slam + 1.6 * tip) * dt;
+        air += std::max(std::max({.6 * roller, 1.1 * plunge, .5 * spill}) - air, 0.0) * soon + 1.5 * slam * dt;
         if (top <= 0 && air <= 0) {
           f[0] = f[1] = 0;
           continue;
@@ -89,7 +122,7 @@ bool whiten(int n, const float* h, const float* d, const Pair* flow, double g, d
         top *= 1 + clamp(rise / std::max<double>(d[i], .05) * dt, -.1, .1) * (1 - roller);
         // Thick foam falls in within a second or two; the lace it leaves stays.
         top = std::min(top, 2.0);
-        f[0] = float(std::max(0.0, top * std::exp(-dt * 5.5 / kLife * (.11 + .45 * top)) - .012 * dt));
+        f[0] = float(std::max(0.0, top * std::exp(-dt * 5.5 / kLife * (.11 + .45 * top)) - (coastal_froth ? .008 : .012) * dt));
         f[1] = float(std::min(air, 1.5) * rises);
         if (f[1] < 1e-3f) f[1] = 0;
         any |= f[0] > 0 || f[1] > 0;

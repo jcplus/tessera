@@ -71,6 +71,7 @@ using namespace metal;
 
 constexpr int kLast = 3, kLaw = 9;  // rounds on the coarsest grid; numbers in a law
 constexpr int kPlanes = 17;
+constexpr double kDeepest = 240;  // m; deeper water eases waves as this does, see lay()
 
 // Bond for each metre of depth squared, how strong the three are against it, and their shares; see deep.inl.
 constexpr double kBond = .361616, kPart[3] = {1, .03207, .000893}, kShare[3] = {.86259, .11018, .02723};
@@ -91,7 +92,7 @@ double wave_number(double w, double depth, double gravity) {
 bool Deep::plan(int n, double deepest) {
   if (n != n_) {
     n_ = n, all_.clear(), cells_ = size_t(n);
-    double bond = kBond * 60 * 60;
+    double bond = kBond * kDeepest * kDeepest;
     for (int m = n;; m = (m + 1) / 2, bond /= 4) {
       all_.push_back({m, int(cells_), bond * kPart[2] > .5 ? 3 : bond * kPart[1] > .5 ? 2 : 1}), cells_ += size_t(m) * m;
       if (m <= 4) break;
@@ -104,7 +105,7 @@ bool Deep::plan(int n, double deepest) {
   on_ = deepest > .6;
   if (was && !on_) clear();
   used_ = 1;
-  for (double bond = kBond * std::min(deepest, 60.) * std::min(deepest, 60.); bond > .5 && used_ < all_.size(); bond /= 4) ++used_;
+  for (double bond = kBond * std::min(deepest, kDeepest) * std::min(deepest, kDeepest); bond > .5 && used_ < all_.size(); bond /= 4) ++used_;
   return on_;
 }
 
@@ -182,7 +183,7 @@ void Deep::gates(const std::vector<Gate>& list, double k) {
   for (const Gate& g : list) {
     gates_.insert(gates_.end(), {float(g.cell), float(g.still)});
     for (double part : kPart) {
-      const double x = part * kBond * k * k * std::min(g.depth, 60.) * std::min(g.depth, 60.);
+      const double x = part * kBond * k * k * std::min(g.depth, kDeepest) * std::min(g.depth, kDeepest);
       gates_.push_back(float(-x / (1 + x)));
     }
   }

@@ -34,13 +34,15 @@ HELP int d_first(FIELDS int x, int z) { return z * int(l[0]) + x + int(l[1]); }
 HELP void lay(FIELDS int i) {
   int k = i + int(l[1]);
   e[d_at(HERE 4, k)] = h[i] + d[i];
-  e[d_at(HERE 5, k)] = min(d[i], 60.f);
+  e[d_at(HERE 5, k)] = min(d[i], 240.f);
   e[d_at(HERE 6, k)] = 0.f;
 }
 // Bond between two cells that lie `fall` apart at the surface. None in thin
-// water, over a wall and on the steep front of a wave that breaks.
+// water, over a wall and on the steep front of a wave that breaks. Only where
+// so short a front still reaches the bed: over deep water a steep wave without its
+// easing would be driven like a long one, several times too hard, and grow.
 HELP float d_bond(float fall, float deep, float wall) {
-  float b = 0.361616f * deep * deep * d_ramp(0.6f, 1.5f, deep) * (1.f - d_ramp(0.12f, 0.3f, abs(fall)));
+  float b = 0.361616f * deep * deep * d_ramp(0.6f, 1.5f, deep) * (1.f - d_ramp(0.12f, 0.3f, abs(fall)) * (1.f - d_ramp(8.f, 11.f, deep)));
   return wall > -1e8f ? 0.f : b;
 }
 HELP void bind(FIELDS int x, int z) {

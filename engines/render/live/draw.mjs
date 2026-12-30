@@ -28,11 +28,11 @@ void main() {
 // Colour, slope and roughness of a thing. Textures lie on it from three sides
 // at two scales, so that no pattern is seen from afar and nothing blurs near.
 export const MATTER = `
-uniform sampler2DArray sheetA, sheetB; uniform sampler2D still, marked, acid; uniform vec4 markAt, acidAt;
+uniform sampler2DArray sheetA, sheetB; uniform sampler2D still, marked, acid; uniform vec3 poolGrid; uniform vec4 markAt, acidAt;
 // Acid on the ground, m deep, and how much of the ground it has eaten away; its rim is ragged.
 vec2 acidOn(vec2 g) { vec2 u = (g - acidAt.xy) * acidAt.z; if (acidAt.w < 0.5 || min(u.x, u.y) < 0.0 || max(u.x, u.y) > 1.0) return vec2(0.0); return textureLod(acid, u + 0.035 * acidAt.z * (vec2(lump(g * 11.0), lump(g * 11.0 + 31.0)) - 0.5) * 2.0, 0.0).rg; }
 float pit(vec2 g) { float e = acidOn(g).y; return e * (0.75 + 0.5 * lump(g * 17.0)) + min(e, 0.02) * 0.8 * (lump(g * 43.0) - 0.5); }
-vec2 stillAt(vec2 p) { vec4 s = textureLod(still, (p + 0.5) / water1.x, 0.0); return mix(s.xy, s.zw, water1.z); }
+vec2 stillAt(vec2 p) { vec4 s = textureLod(still, ((p - poolGrid.xy) / poolGrid.z + 0.5) / water1.x, 0.0); return mix(s.xy, s.zw, water1.z); }
 struct Matter { vec3 color, n; float rough, metal, sheen, spec, hole; };
 // Two pieces of a texture that cross over along lines without any order, so that it is not seen to repeat.
 struct Pieces { vec2 a, b; float k; };
@@ -256,14 +256,14 @@ void main() {
 // through; near it the surface curls up, as water does. What is under it is
 // bent aside and loses its light by the way it goes through.
 export const POOL_V = `${HEAD}${FRAME}
-uniform sampler2D still, ripple; uniform vec4 patch_; out vec3 at; out vec4 here; layout(location = 0) in vec2 corner;
-vec2 stillAt(vec2 p) { vec4 s = textureLod(still, (p + 0.5) / water1.x, 0.0); return mix(s.xy, s.zw, water1.z); }
+uniform sampler2D still, ripple; uniform vec3 poolGrid; uniform vec4 patch_; out vec3 at; out vec4 here; layout(location = 0) in vec2 corner;
+vec2 stillAt(vec2 p) { vec4 s = textureLod(still, ((p - poolGrid.xy) / poolGrid.z + 0.5) / water1.x, 0.0); return mix(s.xy, s.zw, water1.z); }
 void main() {
   vec2 p = patch_.xy + corner * patch_.zw; vec2 s = stillAt(p); // Extend the last wet elevation over dry corners. The fragment mask
 	// cuts the shore; no triangle should descend to a missing-data sentinel.
 	if (s.y <= 0.02) {
-		s = stillAt(p + vec2(0.5, 0.0)) + stillAt(p - vec2(0.5, 0.0))
-		  + stillAt(p + vec2(0.0, 0.5)) + stillAt(p - vec2(0.0, 0.5));
+		vec2 e = vec2(0.5 * poolGrid.z, 0.0);
+		s = stillAt(p + e) + stillAt(p - e) + stillAt(p + e.yx) + stillAt(p - e.yx);
 	}
 	float y = s.x / max(s.y, 1e-6);
   if (water0.w > 0.5) { vec2 u = (p - water0.xy) / (water0.z * water0.w); if (all(greaterThan(u, vec2(0.0))) && all(lessThan(u, vec2(1.0)))) y += textureLod(ripple, u, 0.0).x; }
@@ -271,16 +271,16 @@ void main() {
 }`;
 export const POOL_F = `${CLEAR}
 ${TRACE}${PAINTS}
-uniform sampler2D still, gleam, ripple, ground, marked, acid; uniform vec4 markAt, acidAt; in vec3 at; in vec4 here;
-float bed(vec2 p) { return texture(ground, (p + 0.5) / water1.x).r + relief(p); }
-vec2 stillAt(vec2 p) { vec4 s = textureLod(still, (p + 0.5) / water1.x, 0.0); return mix(s.xy, s.zw, water1.z); }
+uniform sampler2D still, gleam, ripple, ground, marked, acid; uniform vec3 poolGrid; uniform vec4 markAt, acidAt; in vec3 at; in vec4 here;
+float bed(vec2 p) { return texture(ground, ((p - poolGrid.xy) / poolGrid.z + 0.5) / water1.x).r + relief(p); }
+vec2 stillAt(vec2 p) { vec4 s = textureLod(still, ((p - poolGrid.xy) / poolGrid.z + 0.5) / water1.x, 0.0); return mix(s.xy, s.zw, water1.z); }
 // What its waves gather on the bed, 1 under flat water, and the foam on it.
 vec2 gleamAt(vec2 p) { vec2 u = (p - water0.xy) / (water0.z * water0.w), e = min(u, 1.0 - u); return water1.w > 0.5 ? mix(vec2(1.0, 0.0), texture(gleam, u).xy, smoothstep(0.0, 0.06, min(e.x, e.y))) : vec2(1.0, 0.0); }
 float swell(vec2 p) { vec2 u = (p - water0.xy) / (water0.z * water0.w); vec2 e = min(u, 1.0 - u); return water0.w > 0.5 && min(e.x, e.y) > 0.0 ? texture(ripple, u).x * smoothstep(0.0, 0.06, min(e.x, e.y)) : 0.0; }
 void main() {
   vec2 s = stillAt(at.xz); if (s.y < 0.02) discard;
   // Hidden by what stands before it, but not by the coarse skin of the bed: where that comes through is told by its fine shape.
-  vec2 here2 = gl_FragCoord.xy * screen.zw; float zs = texture(depth, here2).r; if (zs < gl_FragCoord.z) { vec3 f = placeOf(here2, zs); if (f.y > at.y + 0.2 || f.y > texture(ground, (f.xz + 0.5) / water1.x).r + 0.025) discard; }
+  vec2 here2 = gl_FragCoord.xy * screen.zw; float zs = texture(depth, here2).r; if (zs < gl_FragCoord.z) { vec3 f = placeOf(here2, zs); if (f.y > at.y + 0.2 || f.y > texture(ground, ((f.xz - poolGrid.xy) / poolGrid.z + 0.5) / water1.x).r + 0.025) discard; }
   float top = s.x / s.y, deep = top + swell(at.xz) - bed(at.xz); if (deep < 0.0008) discard;
   float e = 0.05; vec2 g = at.xz;
   // Waves of the engine, a breath of wind on it, and the curl at its rim.

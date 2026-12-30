@@ -19,6 +19,7 @@ class Ripples {
   // {x, z, size, cell, follow} or {remove}
   Json set(const Context& ctx, const Json& a);
   bool on() const { return n_ > 0; }
+  bool coastal_froth() const { return on() && shore_spray_; }
   void step(Context& ctx, double dt);
   void clear(Context& ctx);
   void draw(Scene& scene) const;  // the sheets in the air
@@ -66,6 +67,7 @@ class Ripples {
   void cast(Sheet& s) const;
   void cast(const Hit& hit);
   void fly(const Context& ctx, double dt);
+  void shore_spray(Context& ctx, double dt);
   bool hang(const Context& ctx, Sheet& s, double dt);
   void run(double dt);                                               // the waves
   void focus(const Context& ctx);
@@ -74,6 +76,9 @@ class Ripples {
   int n_ = 0, follow_ = 0, x0_ = 0, z0_ = 0;  // its least corner, in cells
   double cell_ = .08, age_ = 1e9;
   std::vector<float> up_, speed_, depth_, foam_, crest_, light_;
+  bool shore_spray_ = false;
+  double shore_foam_gain_ = 1;
+  std::vector<float> shore_level_;
   std::vector<Drop> drops_;
   std::vector<Tread> treads_;
   std::vector<Hit> hits_;

@@ -209,11 +209,15 @@ export class Live {
   }
 
   // Heights of standing water and of the ground under it on the grid, and a finer window of waves.
-  pools(n, still, ground) {
+  pools(n, still, ground, grid = null) {
+    if (grid) {
+      const [x, z, cell] = grid;
+      if (![x, z, cell].every(Number.isFinite) || cell <= 0) throw new RangeError("Pool grid must have a finite origin and positive cell size.");
+    }
     const gl = this.gl;
     if (!this.water) this.still = this.sheet(n, n, gl.RGBA32F), this.ground = this.sheet(n, n, gl.R32F), this.water = { n, window: [0, 0, 0, 0] }, this.patch = this.grid(220), this.levels = new Float32Array(n * n * 4);
     // What it was and what it is to be: the picture goes from one to the other, so that no rim jumps.
-    const s = this.levels, t = this.calm(); this.stillAt = performance.now();
+    const s = this.levels, t = this.calm(); this.stillAt = performance.now(); this.water.grid = grid;
     for (let i = 0; i < n * n; ++i) { const k = i * 4, known = still[i] > -1e5 ? 1 : 0; s[k] += (s[k + 2] - s[k]) * t, s[k + 1] += (s[k + 3] - s[k + 1]) * t, s[k + 2] = known * still[i], s[k + 3] = known; if (!this.settled) s[k] = s[k + 2], s[k + 1] = s[k + 3]; }
     this.settled = true, gl.bindTexture(gl.TEXTURE_2D, this.still), gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, n, n, gl.RGBA, gl.FLOAT, s);
     if (ground) gl.bindTexture(gl.TEXTURE_2D, this.ground), gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, n, n, gl.RED, gl.FLOAT, ground);
@@ -469,7 +473,7 @@ export class Live {
     for (let i = 0; i < four.length; ++i) if (this.four?.[i] !== four[i] || i === n % 4 || near4[i].way) { const l = near4[i]; this.lampShade[i] = l.way ? M.times(M.lens(Math.min(2.6, l.beam[1] * 2.05), 1, 0.12, l.reach), M.look(l.at, M.add(l.at, l.way), Math.abs(l.way[1]) > 0.95 ? [0, 0, 1] : [0, 1, 0])) : M.times(M.lens(2.5, 1, 0.12, l.reach), M.look(l.at, M.add(l.at, [0, -1, 0]), [0, 0, 1])), this.shadow(this.lampShade[i], this.lampTo, [(i & 1) * 1024, (i >> 1) * 1024, 1024, 1024], t => (t.owner !== l.id || l.id === undefined) && !(l.way && t.near), l.at, 2 * Math.tan(l.way ? Math.min(2.6, l.beam[1] * 2.05) / 2 : 1.25) / 1024); }
     this.four = four, this.anew = false, flush(), this.snow.look(eye, to, way);
     if (cut) for (let i = 0; i < 39; ++i) this.surround(eye); else this.surround(eye);
-    const seen = M.planes(viewProj), matter = { wearA: this.wearA, wearB: this.wearB, wearAt: this.wearAt, sheetA: this.sheetA, sheetB: this.sheetB, still: this.still, marked: this.marked, markAt: this.markAt, acid: this.acid.eaten, acidAt: this.acid.at, ...this.snow.tiles() }, about = { ...this.about(), keyMap: this.keyMap, keyTest: this.keyMap, lampTable: this.lampTable };
+    const seen = M.planes(viewProj), matter = { poolGrid: this.water?.grid ?? [0, 0, 1], wearA: this.wearA, wearB: this.wearB, wearAt: this.wearAt, sheetA: this.sheetA, sheetB: this.sheetB, still: this.still, marked: this.marked, markAt: this.markAt, acid: this.acid.eaten, acidAt: this.acid.at, ...this.snow.tiles() }, about = { ...this.about(), keyMap: this.keyMap, keyTest: this.keyMap, lampTable: this.lampTable };
     const groom = this.hairOcclusion(eye,way,seen);
     // Colour, slope, matter, movement.
     this.into(this.toSheets), gl.enable(gl.DEPTH_TEST), gl.depthMask(true), gl.depthFunc(gl.LEQUAL), gl.clearColor(0, 0, 0, 0), gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -508,7 +512,14 @@ export class Live {
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.onlyDepth.id), gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.toClear.id), gl.blitFramebuffer(0, 0, this.w, this.h, 0, 0, this.w, this.h, gl.DEPTH_BUFFER_BIT, gl.NEAREST);
     this.into(this.toClear), gl.enable(gl.DEPTH_TEST), gl.depthMask(true), gl.enable(gl.BLEND), gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE), gl.disable(gl.CULL_FACE);
     const v = { ...values, behind: this.behind.colors[0] };
-    if (this.water) { const s = 110, x = Math.round(eye[0] - s / 2), z = Math.round(eye[2] - s / 2); this.use(this.program("pool", D.POOL_V, D.POOL_F), { ...v, patch_: [x, z, s, s] }), gl.depthFunc(gl.ALWAYS), gl.bindVertexArray(this.patch.vao), gl.drawElements(gl.TRIANGLES, this.patch.count, gl.UNSIGNED_INT, 0), gl.depthFunc(gl.LEQUAL); }
+    if (this.water) {
+      const grid = this.water.grid;
+      const s = grid ? this.water.n * grid[2] : 110;
+      const x = grid ? grid[0] - grid[2] * .5 : Math.round(eye[0] - s / 2);
+      const z = grid ? grid[1] - grid[2] * .5 : Math.round(eye[2] - s / 2);
+      this.use(this.program("pool", D.POOL_V, D.POOL_F), { ...v, patch_: [x, z, s, s], poolGrid: grid ?? [0, 0, 1] });
+      gl.depthFunc(gl.ALWAYS), gl.bindVertexArray(this.patch.vao), gl.drawElements(gl.TRIANGLES, this.patch.count, gl.UNSIGNED_INT, 0), gl.depthFunc(gl.LEQUAL);
+    }
     gl.depthMask(false);
     for (const [name, source] of [["foam", D.FOAM], ["gel", D.GEL]]) { const list = clear.filter(t => t.clear === name).sort((a, b) => M.len(M.sub(b.at, eye)) - M.len(M.sub(a.at, eye))); if (!list.length) continue;
       // Of each its far side first, then its near one.

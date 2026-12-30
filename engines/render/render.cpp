@@ -262,7 +262,7 @@ class Render : public Engine {
     d["name"] = "render";
     d["version"] = kVersion;
     d["summary"] = "Shared renderer: draws render packets from all engines to PNG, CPU or GPU.";
-    d["reads"] = Json::list(std::vector<std::string>{"render packets from every presenting engine", "planet.state", "terrain.height", "hydro.depth", "hydro.surface", "hydro.foam", "weather.state", "weather.mist", "grime.worn", "grime.wear"});
+    d["reads"] = Json::list(std::vector<std::string>{"render packets from every presenting engine", "planet.state", "terrain.height", "terrain.cover", "sand.depth", "stone.face", "stone.instances", "hydro.depth", "hydro.surface", "hydro.foam", "weather.state", "weather.mist", "grime.worn", "grime.wear"});
     declare(d, R"J({
       "render.exposure":{"kind":"object","for":"internal","holds":{"stops":"gain the eye has adapted to","target":"gain asked for by the meter",
         "metered":"mean of the picture, stops"},"when":"render.image with exposure auto"},
@@ -276,7 +276,7 @@ class Render : public Engine {
       "pitch":"degrees above the horizon, default 38","distance":"metres, default 1.2 x size",
       "target":"[x,y,z], default world centre","fov":"degrees, default 37","projection":"perspective|orthographic",
       "supersample":"cpu antialiasing factor 1..4, default 2","path":"write a PNG here",
-      "encode":"base64 to return the PNG inline","fog":"exp2 density per metre, default 0.55/(1.2 x size), the same from any camera distance, scaled by weather","shadows":"samples per side of each cascade of the sun's shadow, 256..8192, 0 for none, default 2048","cascades":"cascades of the sun's shadow, nearest first, 1..4, default 4; the last holds all in view","exposure":"stops of gain, -16..16, default 0; or \"auto\" to meter the picture","compensation":"auto: stops added to the metered gain, -16..16, default 0","limits":"auto: [least, most] stops of gain, default [-2, 1.5], so that night stays darker than day","low":"auto: share of the darkest pixels left out of the meter, default 0.1","high":"auto: share of pixels up to the brightest counted, default 0.9","seconds":"auto: since the last picture; the eye adapts from render.exposure towards the meter, 0 at once, default 0","brighter":"auto: rate per second at which the eye adapts to more light, default 3","darker":"auto: rate per second at which it adapts to less, default 1","occlusion":"0..1 darkening where the sky is hidden, default 0.75","cloud_scale":"pixels to a ray through the clouds, each way, 1..8, default 2","reuse_clouds":"reuse previous frame's cloud rays in consecutive views, default false","ignore_weather":"use the fixed daylight instead of weather.state, default false"})"));
+      "encode":"base64: inline PNG; rgb8: inline base64 of packed RGB bytes, no PNG compression","fog":"exp2 density per metre, default 0.55/(1.2 x size), the same from any camera distance, scaled by weather","shadows":"samples per side of each cascade of the sun's shadow, 256..8192, 0 for none, default 2048","cascades":"cascades of the sun's shadow, nearest first, 1..4, default 4; the last holds all in view","exposure":"stops of gain, -16..16, default 0; or \"auto\" to meter the picture","compensation":"auto: stops added to the metered gain, -16..16, default 0","limits":"auto: [least, most] stops of gain, default [-2, 1.5], so that night stays darker than day","low":"auto: share of the darkest pixels left out of the meter, default 0.1","high":"auto: share of pixels up to the brightest counted, default 0.9","seconds":"auto: since the last picture; the eye adapts from render.exposure towards the meter, 0 at once, default 0","brighter":"auto: rate per second at which the eye adapts to more light, default 3","darker":"auto: rate per second at which it adapts to less, default 1","occlusion":"0..1 darkening where the sky is hidden, default 0.75","cloud_scale":"pixels to a ray through the clouds, each way, 1..8, default 2","reuse_clouds":"reuse previous frame's cloud rays in consecutive views, default false","ignore_weather":"use the fixed daylight instead of weather.state, default false"})"));
     o["submit"] = op_spec("Add meshes or posed bodies for standalone use (no other engines needed).", Json::parse(R"J({"meshes":"[{name, positions[], colors[], indices[], material: {roughness, metal, sheen, specular} 0..1 each, default a plain matte surface}]","bodies":"[{body: preset name or {preset|archetype, params, colors, pattern}, x, y, z, yaw, pitch (nose up), roll (right side down) (degrees), clip, time (seconds), face: {movement: 0..1}, bipeds only, names under `face` in people.looks}]","plants":"[{plant: preset name or {preset|archetype, params, colors}, variant, x, y, z, yaw, pitch, roll (degrees), clip: calm|breeze|gale (sway, not for succulents), time (seconds)}]","crafts":"[{craft: preset name or {preset|archetype, params, colors}, x, y, z, yaw, pitch, roll (degrees), scale}]; the answer lists under `crafts` the size of each and its mounts in the world: {name: nozzle|wingtip|launch|wheel, at, way, radius}"})J"));
     o["texture"] = op_spec("Work out a surface that repeats without a seam, from how the stuff is made, into the table render.texture: poured concrete, a floor, painted steel, wood, what is under the skin of each, matted silk, knitted wool. As new; with worn the years that grime.wear has worked out lie over it. The live renderer draws with these; render.image does not yet.",
                            Json::parse(R"({"kind":"concrete | floor | aggregate | steel | rust | wood | raw_wood | silk | knit","worn":"bool: with the wear of the surface that grime.wear last laid out, over its whole square","size":"points to a side, 16..2048, default 512","seed":"default 1","list":"true to tell the kinds with their size in metres instead"})"));
@@ -481,6 +481,8 @@ class Render : public Engine {
   Clouds clouds_;
   Smoke smoke_;
   render::Lampshades shades_, told_shades_;  // for pictures, and for a host that draws for itself
+  std::string mirror_sky_key_;
+  std::vector<float> mirror_sky_;
   std::vector<render::Lampshades::Table> told_;  // what the host was last given, lamp by lamp
   ShowerField showers_;
 
@@ -1846,7 +1848,24 @@ class Render : public Engine {
     fr.gain = gain;
     place_maps(fr, tris, shadow_size, cascades, occlusion);
     const Firmament firmament(over, L);
-    if (tris.wet && !ortho_view) fill_sky(fr.around, firmament, eye, cloudy), fill_waves(fr.around, weather, 2 * tall / fr.h);
+    const bool reuse_clouds = a.flag("reuse_clouds", false);
+    if (tris.wet && !ortho_view) {
+      if (reuse_clouds) {
+        // Reuse the environment only when weather and viewpoint are unchanged.
+        const std::string key = weather.dump() + ctx.record("planet.state").dump() +
+            Json::list(std::vector<double>{eye[0],eye[1],eye[2]}).dump();
+        if (key != mirror_sky_key_ || mirror_sky_.empty()) {
+          fill_sky(fr.around, firmament, eye, cloudy);
+          mirror_sky_key_ = key;
+          mirror_sky_.assign(fr.around.q.begin() + Around::kHead, fr.around.q.end());
+        } else {
+          auto& q = fr.around.q;
+          q[0] = 1; q[1] = Around::kWide; q[2] = Around::kHigh; q[3] = float(q.size());
+          q.insert(q.end(),mirror_sky_.begin(),mirror_sky_.end());
+        }
+      } else fill_sky(fr.around, firmament, eye, cloudy);
+      fill_waves(fr.around, weather, 2 * tall / fr.h);
+    }
     if (!ortho_view) fill_mist(ctx, fr.around, L, weather);
     // Tables of what stands in their light for the lamps that reach nearest to
     // the eye and what it looks at.
@@ -1889,7 +1908,6 @@ class Render : public Engine {
     bool cloud_gpu = false;
     if (cloudy && !ortho_view) {
       const Clouds::View from{eye, look, side, rise, fr.w, fr.h, cloud_scale};
-      const bool reuse_clouds = a.flag("reuse_clouds", false);
       cloud_gpu = device == "gpu";
       if (cloud_gpu) {
         try {
@@ -1976,7 +1994,9 @@ class Render : public Engine {
     }
     std::vector<uint8_t> px(shown.size());
     for (size_t k = 0; k < px.size(); ++k) px[k] = uint8_t(std::lround(clamp(shown[k], 0, 1) * 255));
-    auto png = io::png(fr.w, fr.h, 3, 8, px);
+    const std::string encode = a.text("encode", "");
+    std::vector<uint8_t> png;
+    if (a.has("path") || encode == "base64") png = io::png(fr.w, fr.h, 3, 8, px);
     Json r = Json::object();
     r["width"] = fr.w, r["height"] = fr.h, r["device"] = device, r["triangles"] = tris.view_triangles();
     r["unique_triangles"] = tris.unique_triangles(), r["instances"] = tris.view_instances(), r["draws"] = tris.view_draws.size();
@@ -1991,7 +2011,8 @@ class Render : public Engine {
       f.write(reinterpret_cast<const char*>(png.data()), std::streamsize(png.size()));
       r["path"] = path;
     }
-    if (a.text("encode", "") == "base64") r["png_base64"] = io::base64(png.data(), png.size());
+    if (encode == "base64") r["png_base64"] = io::base64(png.data(), png.size());
+    if (encode == "rgb8") r["rgb8_base64"] = io::base64(px.data(), px.size());
     return r;
   }
 };

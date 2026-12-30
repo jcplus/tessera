@@ -31,7 +31,7 @@ struct Pair {
 // foam holds two values for each cell: foam on the surface, 0..1 and above
 // where it lies thick, and the air still mixed into the water below.
 // Returns false when there is none left.
-bool whiten(int n, const float* ground, const float* depth, const Pair* flow, double gravity, double dt, std::vector<float>& foam);
+bool whiten(int n, const float* ground, const float* depth, const Pair* flow, double gravity, double dt, std::vector<float>& foam, bool coastal_froth = false);
 
 // What water leaves on ground it has left: three values for each cell, 0..1.
 // The film that still shines on it, which runs off and sinks in; how full the

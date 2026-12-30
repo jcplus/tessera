@@ -137,6 +137,81 @@ def gpu_matches_cpu():
         assert abs(ra["wet_cells"] - rb["wet_cells"]) <= max(3, ra["wet_cells"] // 500), (ra, rb)
 
 
+@test
+def bare_pixels_are_those_of_the_png():
+    with Tessera(size=33, seed=3, device="cpu") as w:
+        w.call("channel", name="terrain.height", fill=-1)
+        w.call("channel", name="hydro.depth", fill=1)
+        view = dict(width=64, height=40, supersample=1, shadows=0, reuse_clouds=True)
+        raw = png_ok(base64.b64decode(w.call("render.image", encode="base64", **view)["png_base64"]), pixels=True)
+        raw = b"".join(raw[y * 193 + 1:(y + 1) * 193] for y in range(40))  # without the filter byte of each row
+        for _ in range(2):  # the second takes the sky in the water from the first
+            shot = w.call("render.image", encode="rgb8", **view)
+            assert "png_base64" not in shot and base64.b64decode(shot["rgb8_base64"]) == raw
+
+
+def ring_by_theory(depth, r0, up, t, radii):
+    """Height of the rings that a hump up (1 - q) exp(-q), q = r^2 / r0^2, sends out: linear waves of every length."""
+    def bessel(x):
+        return sum(math.cos(x * math.sin(math.pi * (i + .5) / 40)) for i in range(40)) / 40
+    step = 6 / r0 / 90
+    waves = []
+    for i in range(90):
+        k = (i + .5) * step
+        q = (k * r0) ** 2 / 4
+        waves.append((k, up * r0 * r0 / 2 * q * math.exp(-q) * math.cos(math.sqrt(9.81 * k * math.tanh(k * depth)) * t) * k * step))
+    return [sum(a * bessel(k * r) for k, a in waves) for r in radii]
+
+
+@test
+def gpu_steep_rings_over_deep_water():
+    # Steep waves over deep water run at their own speed, as low ones do, along
+    # the grid as across it, and never gain energy.
+    n, c, radii = 97, 48, range(0, 34)
+    with Tessera(size=17, device="auto") as probe:
+        devices = ["cpu"] + (["gpu"] if probe.call("devices")["in_use"] == "gpu" else [])
+    for device in devices:
+        for depth, r0, up in ((12., 5, 4.), (28., 7, 5.), (80., 9, 12.)):
+            hump = [((i % n - c) ** 2 + (i // n - c) ** 2) / r0 ** 2 for i in range(n * n)]
+            water = [depth + up * (1 - q) * math.exp(-min(q, 60)) for q in hump]
+            with Tessera(size=n, seed=1, device=device) as w:
+                w.call("channel", name="terrain.height", fill=-depth)
+                w.call("channel", name="hydro.depth", values=water)
+                w.call("hydro.edge", side="all", kind="wall")
+                w.call("hydro.simulate", seconds=3)
+                d = [v - depth for v in w.channel("hydro.depth")[0]]
+            told = ring_by_theory(depth, r0, up, 3, radii)
+            size = math.sqrt(sum(v * v for v in told))
+            along = [d[c * n + c + r] for r in radii]
+            across = []
+            for r in radii:
+                q = r / math.sqrt(2)
+                i, f = int(q), q - int(q)
+                at = lambda a, b: d[(c + b) * n + c + a]
+                across.append((at(i, i) * (1 - f) + at(i + 1, i) * f) * (1 - f) + (at(i, i + 1) * (1 - f) + at(i + 1, i + 1) * f) * f)
+            for row in along, across:
+                off = math.sqrt(sum((a - b) ** 2 for a, b in zip(row, told))) / size
+                assert off < .3, (device, depth, off)
+            assert sum(v * v for v in d) < .7 * sum((v - depth) ** 2 for v in water), (device, depth)
+            assert abs(sum(d) + depth * n * n - sum(water)) < 1e-4 * sum(water)
+
+
+@test
+def water_whitens_where_it_drops():
+    # A stream over three steps is white at the foot of each, and clear above the first.
+    n = 65
+    bed = [6. - 2 * sum(z >= at for at in (20, 34, 48)) - .01 * (z % 14) + (4 if abs(x - 32) > 8 else 0) for z in range(n) for x in range(n)]
+    with Tessera(size=n, device="cpu") as w:
+        w.call("channel", name="terrain.height", values=bed)
+        w.call("hydro.edge", side="north", kind="inflow", **{"from": 25, "to": 39}, rate=12)
+        w.call("hydro.simulate", seconds=30)
+        foam = w.channel("hydro.foam")[0]
+    row = lambda z: sum(foam[(z * n + x) * 2] for x in range(27, 38)) / 11
+    assert row(14) < .1, row(14)
+    for at in (20, 34, 48):
+        assert row(at) > .5, (at, row(at))
+
+
 def shore(size=129, device="cpu", swell=True):
     """Sea bed 3 m deep that rises 1 in 17 to a beach in the east."""
     w = Tessera(size=size, seed=4, device=device)
@@ -7622,6 +7697,108 @@ def waves_leave_wet_sand_and_foam():
         with Tessera(size=n) as v:
             v.call("load", data=saved)
             assert abs(v.channel("hydro.shore")[0][3 * (60 * n + reach - 1) + 1] - damp) < 1e-6
+
+
+@test
+def thin_rock_films_do_not_pull_up_the_sea():
+    n = 17
+    peak, ledge = 8 * n + 8, 8 * n + 9
+    with Tessera(size=n) as w:
+        bed, depth = [-1.] * (n * n), [1.] * (n * n)
+        bed[peak], depth[peak] = 2.5, .007
+        bed[ledge], depth[ledge] = 1.8, .042
+        w.call("channel", name="terrain.height", values=bed)
+        w.call("channel", name="hydro.depth", values=depth)
+        w.call("present", engines=["hydro"], meshes=["water"])
+        ids, _ = w.view("water", "ids")
+        points, _ = w.view("water", "positions")
+        for cell in (peak, ledge):
+            i = list(ids).index(cell)
+            assert abs(points[3*i+1]) < .02, "thin water on a steep rock remains separate from the main sea"
+        saved_depth, _ = w.channel("hydro.depth")
+        assert abs(saved_depth[peak] - depth[peak]) < 1e-6, "the visible fix does not erase water from the solver"
+
+
+@test
+def low_wave_shore_foam_gain_does_not_change_water_motion():
+    n = 65
+    def sample(gain):
+        with Tessera(size=n, seed=812) as w:
+            w.call("channel", name="terrain.height", values=[max(-4., (28.4 - z)*.33) if z < 34 else -6 for z in range(n) for x in range(n)])
+            w.call("hydro.fill", x=32, z=60, level=0)
+            w.call("hydro.edge", side="all", kind="sea", level=0)
+            w.call("hydro.swell", height=.36, period=5.8, direction=-1.6)
+            w.call("weather.set", wind_speed=9, wind_dir=-.9)
+            w.call("hydro.ripples", x=32, z=29, size=64, cell=.5, shore_spray=True, shore_foam_gain=gain)
+            accumulated = 0.
+            for _ in range(85):
+                w.tick(.12)
+                film, _ = w.channel("hydro.foam")
+                accumulated += sum(film[::2])
+            depth, _ = w.channel("hydro.depth")
+            return accumulated, tuple(depth)
+
+    foam1, water1 = sample(1)
+    foam2, water2 = sample(2.6)
+    assert foam1 > 0 and foam2 > foam1 * 1.15, (foam1, foam2)
+    assert water1 == water2, "foam gain is independent of the wave solve"
+
+
+
+@test
+def native_coastal_foam_drifts_offshore_spreads_and_fades():
+    n = 49
+    with Tessera(size=n, seed=233) as w:
+        w.call("channel", name="terrain.height", values=[-.10*z for z in range(n) for _ in range(n)])
+        w.call("channel", name="hydro.depth", fill=.7)
+        w.call("hydro.edge", side="west", kind="wall")
+        w.call("hydro.edge", side="east", kind="wall")
+        w.call("hydro.edge", side="north", kind="sea", level=.7)
+        w.call("hydro.edge", side="south", kind="sea", level=.7-.10*(n-1))
+        w.call("hydro.ripples", x=24, z=24, size=42, cell=.5, shore_spray=True, shore_foam_gain=2.6)
+        # A buoyant patch in uniform wet water, not a shore source. South is
+        # downhill and therefore offshore in this isolated return-flow case.
+        origin = 24
+        film = [0.] * (2*n*n)
+        for x in range(20,29):
+            film[2*(origin*n+x)] = .85
+        w.call("channel", name="hydro.foam", comps=2, values=film)
+        for _ in range(21):
+            w.tick(.12)
+        values, _ = w.channel("hydro.foam")
+        mass, weighted_z, occupied, peak = 0., 0., 0, 0.
+        for z in range(15,38):
+            for x in range(15,34):
+                amount = values[2*(z*n+x)]
+                mass += amount
+                weighted_z += z*amount
+                occupied += amount > .025
+                peak = max(peak, amount)
+        assert mass > .1 and weighted_z/mass > origin+.25, (mass, weighted_z)
+        assert occupied > 9 and peak < .85, (occupied, peak)
+        assert not w.view("hydro.drops")[1][0], "return flow without a solid impact throws no spray"
+
+@test
+def rising_coastal_waves_throw_engine_drops():
+    n = 65
+    with Tessera(size=n, seed=812) as w:
+        w.call("channel", name="terrain.height", values=[max(-4, (28.4 - z)*.33) if z < 34 else -6 for z in range(n) for x in range(n)])
+        w.call("hydro.fill", x=32, z=60, level=0)
+        w.call("hydro.edge", side="all", kind="sea", level=0)
+        w.call("hydro.ripples", x=32, z=29, size=64, cell=.5, shore_spray=True)
+        w.call("weather.set", wind_speed=0, rain=0)
+        w.tick(.1)
+        assert not w.view("hydro.drops")[1][0], "calm water does not spray"
+        w.call("hydro.swell", height=1.25, period=5.8, direction=-1.6)
+        w.call("weather.set", wind_speed=12, wind_dir=-.9)
+        observed = []
+        for _ in range(70):
+            w.tick(.12)
+            drops, (count, stride, _) = w.view("hydro.drops")
+            if count:
+                assert stride == 7
+                observed.extend(tuple(drops[i:i + stride]) for i in range(0, count * stride, stride))
+        assert any(27 < drop[2] < 31 and drop[1] > .05 for drop in observed), "rising waves spray at the shore"
 
 
 @test

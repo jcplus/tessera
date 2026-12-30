@@ -217,7 +217,7 @@ class Hydro : public Engine {
     o["rivers"] = op_spec("The rivers the land itself calls for: every valley that drains enough land gets water by its share, rivers from beyond the map (terrain.inflow) come in over the border, and all leave at the edge or in the sea. Replaces earlier springs and inflows.",
                           Json::parse(R"({"rate":"cubic metres per second of the largest river, 0.1..1000, default by the land it drains","min_rate":"smallest stream drawn, default a 25th of rate","carve":"cut beds that fit the water, default true","lakes":"fill the hollows on the way, default true"})"));
     o["ripples"] = op_spec("Work out shallow water finely about a place or a body: whoever walks through it raises waves by every step that run over the true depth and turn back at the rim, and throws up drops. What falls in raises a crown whose sheet spreads, thins and tears into drops, and leaves foam; the waves gather sunlight on the bed. The rim follows the small unevenness of the ground and not the grid. One window at a time; set anew it starts calm.",
-                           Json::parse(R"({"follow":"body of physics.poses to stay with","x":"middle, metres; required without follow","z":"metres","size":"metres to a side, 2..64, default 14","cell":"metres, 0.03..0.5, default 0.08; at most 512 to a side","remove":"true to stop"})"));
+                           Json::parse(R"({"follow":"body of physics.poses to stay with","x":"middle, metres; required without follow","z":"metres","size":"metres to a side, 2..64, default 14","cell":"metres, 0.03..0.5, default 0.08; at most 512 to a side","shore_spray":"boolean; emit hydro.drops at rising waves striking dry edges, default false","shore_foam_gain":"foam and aeration from each shore impact, 0..4, default 1; does not change the waves or airborne drops","remove":"true to stop"})"));
     o["bed"] = op_spec("Roughness of the bed, Manning's n: about 0.03 for a clean stream, 0.1 for dense growth, 0 for none.", Json::parse(R"({"roughness":"0..0.3, default 0.035"})"));
     o["swell"] = op_spec("Swell that comes in over the sea border, steepens over the shallows, breaks and runs up the shore: a long groundswell crossed by a weaker, shorter one, so that waves come in sets. Baking to rest leaves it out.",
                          Json::parse(R"({"height":"significant height at the border, metres, 0..6; 0 for a calm sea","period":"seconds between crests, 4..25, default 8","direction":"way the waves travel, radians in map axes, default straight in over the sea border","regular":"share of the energy in the groundswell, 0.5..1, default 0.9","crossing":"angle between the two, radians, 0..1.2, default 0.785"})"));
@@ -1836,7 +1836,7 @@ class Hydro : public Engine {
   void whiten(Context& ctx, const float* h, const float* d, const Pair* flow) {
     Channel& foam = ctx.channel("hydro.foam", 2);
     dry(ctx, foam_time_, h, d);
-    const bool left = hydro::whiten(ctx.n, h, d, flow, g_, foam_time_, foam.data);
+    const bool left = hydro::whiten(ctx.n, h, d, flow, g_, foam_time_, foam.data, ripples_.coastal_froth());
     foam_time_ = 0;
     if (!left && !awake_) std::fill(foam.data.begin(), foam.data.end(), 0.f);
   }

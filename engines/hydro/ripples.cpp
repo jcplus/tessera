@@ -41,8 +41,12 @@ Json Ripples::set(const Context& ctx, const Json& a) {
   if (!follow && !(a.has("x") && a.has("z"))) throw Error("ripples need x and z, or a body to follow");
   const double x = a.num("x", ctx.n / 2.), z = a.num("z", ctx.n / 2.);
   if (!std::isfinite(x) || !std::isfinite(z) || std::fabs(x) > 1e5 || std::fabs(z) > 1e5) throw Error("x and z must be on the map");
+  const double foam_gain = a.num("shore_foam_gain", 1);
+  if (!(foam_gain >= 0 && foam_gain <= 4)) throw Error("shore_foam_gain must be 0..4");
   *this = Ripples();
+  shore_foam_gain_ = foam_gain;
   n_ = int(std::ceil(size / cell)), cell_ = cell, follow_ = follow;
+  shore_spray_ = a.flag("shore_spray", false);
   for (auto* f : {&up_, &speed_, &depth_, &foam_, &crest_}) f->assign(size_t(n_) * n_, 0);
   light_.assign(size_t(n_) * n_, 1);
   x0_ = int(std::floor(x / cell_)) - n_ / 2, z0_ = int(std::floor(z / cell_)) - n_ / 2;
@@ -475,6 +479,59 @@ void Ripples::focus(const Context& ctx) {
     }
 }
 
+// Where a rising water column meets land, its upward impulse becomes spray.
+void Ripples::shore_spray(Context& ctx, double dt) {
+  const Channel *d = ctx.find("hydro.depth"), *h = ctx.find("terrain.height"), *wave = ctx.find("hydro.surface"),
+                *current = ctx.find("hydro.current");
+  if (!d || !h || !current) return;
+  Channel& white = ctx.channel("hydro.foam", 2);
+  const int n = ctx.n;
+  const auto& depths = d->data;
+  const auto height = [&](int i) { return h->data[i] + depths[i] + (wave ? wave->cell(i)[1] : 0.f); };
+  std::vector<float> level(depths.size());
+  for (int i = 0; i < n*n; ++i) level[i] = height(i);
+  if (shore_level_.size() != depths.size()) {
+    shore_level_ = std::move(level);
+    return;
+  }
+  bool aerated = false;
+  for (int z = 2; z < n - 2; ++z) for (int x = 2; x < n - 2; ++x) {
+    const int i = x + n*z;
+    const double depth = depths[i];
+    if (depth < .055 || depth > 2.5) continue;
+    const int nx = int(depths[i+1] < .09f) - int(depths[i-1] < .09f);
+    const int nz = int(depths[i+n] < .09f) - int(depths[i-n] < .09f);
+    if (nx == 0 && nz == 0) continue;
+    // The crest still has momentum one cell out, before shallow water damps it.
+    const int offshore = i - nx - n*nz;
+    const double rise = (.28*(level[i]-shore_level_[i])+.72*(level[offshore]-shore_level_[offshore]))/dt;
+    const double piled = level[offshore] - level[i];
+    const float* flow = current->cell(i);
+    const float* approach = current->cell(offshore);
+    const double thrust = .4 * (flow[0]*nx + flow[1]*nz) + .6 * (approach[0]*nx + approach[1]*nz);
+    const bool strikes = thrust > .018 && rise >= .020 && piled >= -.020;
+    const bool splashes = strikes && thrust > .045 && rise >= .029;
+    if (!strikes) continue;
+    const double pulse = clamp(4*rise+3*piled+.25*thrust, 0, 2.5);
+    if (shore_foam_gain_ > 0 && pulse > 0) {
+      // Deposit at impact only. Hydro transport carries the froth away on
+      // the return flow; don't stamp any foam into offshore cells here.
+      float* liquid = white.cell(i);
+      liquid[0] = std::max(liquid[0], float(clamp(.73 * pulse * shore_foam_gain_, 0, .95)));
+      liquid[1] = std::max(liquid[1], float(clamp(.23 * pulse * shore_foam_gain_, 0, .4)));
+      aerated = true;
+    }
+    if (!splashes) continue;
+    for (double due = pulse*26*dt + random(); due >= 1 && drops_.size() < 1900; --due) {
+      const double along = random() - .5, kick = .25 + .8*random(), climb = .8 + 1.05*random();
+      drops_.push_back({x+.34*nx-.59*nz*along,level[i]+.075,z+.34*nz+.59*nx*along,
+                        -nx*kick-nz*along,climb*std::sqrt(.35+pulse),-nz*kick+nx*along,.01+.028*random(),0});
+    }
+  }
+  shore_level_.swap(level);
+  if (aerated) ctx.touch("hydro.foam");
+}
+
 void Ripples::step(Context& ctx, double dt) {
   if (!on() || !(dt > 0)) return;
   dt = std::min(dt, .25);
@@ -556,6 +613,7 @@ void Ripples::step(Context& ctx, double dt) {
     strike(px, pz, (.35 + .28 * speed) * clamp(here / .04, .2, 1), tall / .92, false);
   });
   in_.swap(in);
+  if (shore_spray_) shore_spray(ctx, dt);
   std::erase_if(treads_, [&](const Tread& t) { bool here = false; each([&](const float* b) { here |= int(b[0]) == t.id; }); return !here; });
   // Crowns stand and tear within a fifth of a second.
   const int turns = std::max(1, int(std::ceil(dt * 60 - 1e-6)));
@@ -648,6 +706,7 @@ Json Ripples::save() const {
   std::vector<double> drops, treads;
   for (const Drop& d : drops_) drops.insert(drops.end(), {d.x, d.y, d.z, d.vx, d.vy, d.vz, d.r, d.age});
   for (const Tread& t : treads_) treads.insert(treads.end(), {double(t.id), t.x, t.z, t.gone, double(t.side), t.bow});
+  if (shore_spray_) s["shore_spray"] = true, s["shore_foam_gain"] = shore_foam_gain_, s["shore_level"] = Json::list(shore_level_);
   s["drops"] = Json::list(drops), s["treads"] = Json::list(treads), s["in"] = Json::list(in_);
   Json hits = Json::array(), sheets = Json::array();
   for (const Hit& h : hits_) {
@@ -681,6 +740,9 @@ void Ripples::load(Context& ctx, const Json& s) {
   };
   read(s.get("up"), up_, all, 0), read(s.get("speed"), speed_, all, 0), read(s.get("depth"), depth_, all, 0);
   read(s.get("foam"), foam_, all, 0), read(s.get("crest"), crest_, all, 0), read(s.get("light"), light_, all, 1);
+  shore_spray_ = s.flag("shore_spray", false);
+  shore_foam_gain_ = clamp(s.num("shore_foam_gain", 1), 0, 4);
+  for (const Json& v : s.get("shore_level").items()) shore_level_.push_back(float(v.number()));
   const auto &d = s.get("drops").items(), &t = s.get("treads").items();
   for (size_t i = 0; i + 7 < d.size(); i += 8) drops_.push_back({d[i].number(), d[i + 1].number(), d[i + 2].number(), d[i + 3].number(), d[i + 4].number(), d[i + 5].number(), d[i + 6].number(), d[i + 7].number()});
   for (size_t i = 0; i + 5 < t.size(); i += 6) treads_.push_back({int(t[i].number()), t[i + 1].number(), t[i + 2].number(), t[i + 3].number(), int(t[i + 4].number()), t[i + 5].number()});
