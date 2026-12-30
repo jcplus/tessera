@@ -103,6 +103,9 @@ w.call("physics.rope", anchor=[12, 20, 12], length=8, segments=48, radius=.02, t
 #### Steps in water, and hair
 
 `hydro.ripples` works out fine waves in a window that follows a body: feet and bodies that enter shallow water raise ripples and throw drops, and the waves turn back from the shore and die down. The amount of water stays as it was. What falls in raises a crown: its sheet `hydro.film` spreads, thins and tears into drops, and leaves foam. `hydro.gleam` tells how much sunlight the waves gather on each spot of the bed, and the foam on it.
+For shoreline breaking spray, set `shore_spray=true` on the ripples window. Tessera converts rising water at wet/dry edges into foam and returns the ballistic particles from `hydro.drops`.
+On steep coasts, a thin film on a high rock no longer pulls neighbouring sea triangles up the face; the shared water surface continues under the dry rock.
+The optional ripples `shore_foam_gain` (0–4) adjusts foam and aeration at shore impacts independently of wave height and spray.
 
 ```python
 w.call("hydro.ripples", follow=girl["id"], size=16, cell=.0625)
@@ -385,6 +388,12 @@ Limits: what hangs more than 0.5 m above the ground and is not joined to somethi
 **Snow.** A thing added with `snow: 0..1` is snow where its colour is white, as the ground of `terrain` is where snow lies. Shadows, light that soaks through the rim of a print, and the blue at the bottom of a hollow are worked out on maps of heights, 6 m across at 8 mm and 96 m at 12.5 cm; beyond that snow is lit plainly. Up close it is a heap of crystals, and glints flash as the eye moves. `live.style = { grain, sparkle, soak }` tells how much of each. After changing such a thing in place, call `live.next`, `live.stand` or add it anew, so that the maps follow.
 
 **Water.** `live.waves(window, ripples, gleam)` with `hydro.gleam` puts the light the waves gather on the bed and foam on the water; `live.sheetsInAir(film)` draws `hydro.film`.
+
+**Water solver.** The solver follows the shallow-water laws with dispersion for short waves. Steep waves over deep water keep their own speed: steep rings over 12, 28 and 80 m stay within about 10–25 % of linear theory, never gain energy, and run alike along the grid and across it. Dispersion is worked out for depths up to 240 m; deeper water counts as 240 m. Water that drops over a step or down a chute turns white by the power it brings, and crests too steep for deep water spill down their front. Limits: the breaking rule is unchanged in water up to 8 m and fades out between 8 and 11 m, so short steep waves near the shore still run too fast.
+
+**Hydro water in the browser.** `createHydroWater` in `engines/render/live/hydro-water.mjs` reads only the channels of hydro. The fine bed cuts the shoreline between the cells; refraction, caustics, reflection, wet sand, drifting foam and whitecaps in a gale are worked out in the shader.
+
+**Hydro in many hands.** Open `demo/hydro-styles.html` directly; it needs no server. Seven waters and eighteen styles (realistic, film, watercolour, oil, ink, anime, cartoon, comic, American retro poster, ukiyo-e and others) share one live solver. `sheet` and `lay` of the water split the view into layers for depth, foam, nearness of the shore, current, crests and glints; a style reads these data instead of filtering a finished picture. The sources are in `demo/hydro-styles/`; run `node demo/hydro-styles/pack.mjs` after a change. It needs WebGL 2, float render targets and `DecompressionStream`.
 
 **Styles.** `live.style = LOOKS.cel` from `live/styles.mjs` turns water, sky, ground, spray and finish into another picture: `plain`, `clear`, `cel`, `woodblock`, `pixel`, `seaglow`, `synthwave`, `lava`, `ice`, `swamp`. Every number of `PLAIN` can be set by itself, such as `{ ...LOOKS.lava, net: 1 }`; unknown names and broken values are refused. Styles change the picture only; people and buildings keep their materials unless `flatLight` is set. Check snow, water and styles with `node tests/looks.mjs`.
 

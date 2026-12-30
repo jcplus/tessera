@@ -103,6 +103,9 @@ w.call("physics.rope", anchor=[12, 20, 12], length=8, segments=48, radius=.02, t
 #### 踩水与毛发
 
 `hydro.ripples` 在一扇跟随刚体的窗口里计算细波：脚和刚体进出浅水时激起涟漪并溅出水滴，波遇岸反射、逐渐平息。它不改变水量。物体落水时激起水冠：水膜 `hydro.film` 扩张、变薄、撕成水滴，并留下泡沫。`hydro.gleam` 给出波浪在水底各处聚集的阳光和水面泡沫。
+细波窗口可开 `shore_spray=true`：由引擎把干湿交界处上涨的浪峰转成泡沫和飞沫，飞沫坐标、速度和半径从 `hydro.drops` 读取。
+陡岸上高处的薄水膜不再把相邻海面三角形拉上岩壁，共用海面延伸到干岩下方。
+可用细波窗口的 `shore_foam_gain`（0–4）单独调整拍岸泡沫和气泡，不抬高浪头，也不改变飞沫粒子。
 
 ```python
 w.call("hydro.ripples", follow=girl["id"], size=16, cell=.0625)
@@ -385,6 +388,12 @@ world.tick(0.05);
 **雪面。** 物体带 `snow: 0..1` 时，颜色发白的部分按雪绘制，`terrain` 的积雪地面即如此。阴影、足印边缘的透光和坑底的蓝色由高度图算出：近处 6 米见方、每格 8 毫米，远处 96 米见方、每格 12.5 厘米，再远按普通表面照明。近看是一堆冰晶，视线移动时有闪点。`live.style = { grain, sparkle, soak }` 分别控制颗粒、闪点和透光。改动这类物体后要经过 `live.next`、`live.stand` 或重新添加，高度图才会更新。
 
 **水面。** `live.waves(window, ripples, gleam)` 带上 `hydro.gleam` 后，水底出现波浪聚集的光斑，水面出现泡沫；`live.sheetsInAir(film)` 绘制 `hydro.film`。
+
+**水体求解器。** 求解器按浅水定律加短波色散推进。陡波在深水里保持自身波速：水深 12、28、80 米的陡涟漪与线性理论相差约 10%–25%，能量不增长，沿格轴与斜向一致；水深按 240 米以内计算色散，更深处按 240 米处理。水从台阶、陡槽落下时按带来的功率起白沫，深水里过陡的浪峰沿前坡溢破。限制：破碎判据在水深 8 米以内保持原样，8–11 米之间过渡，近岸陡短波仍会偏快。
+
+**网页 hydro 水面。** `engines/render/live/hydro-water.mjs` 的 `createHydroWater` 只读 hydro 的通道。格子之间的岸线由细底床切出；折射、焦散、反射、湿沙、白沫漂移和大风白浪都在着色器里计算。
+
+**hydro 画法展示。** 直接打开 `demo/hydro-styles.html`，不需要服务。七处水域、十八种画法（写实、电影、水彩、油画、水墨、动画、卡通、美漫、美国复古海报、浮世绘等）共用同一个实时求解。水面的 `sheet` 与 `lay` 把画面拆成深度、泡沫、离岸远近、水流、波峰和高光等图层，画法直接读这些数据，不是给成图加滤镜。源码在 `demo/hydro-styles/`，改后运行 `node demo/hydro-styles/pack.mjs`。需要 WebGL 2、浮点渲染目标和 `DecompressionStream`。
 
 **画面风格。** `live.style = LOOKS.cel`（`live/styles.mjs`）同时改变水面、天空、地面、水花和成片，可选 `plain`、`clear`、`cel`、`woodblock`、`pixel`、`seaglow`、`synthwave`、`lava`、`ice`、`swamp`。`PLAIN` 里的每个数都能单独设置，例如 `{ ...LOOKS.lava, net: 1 }`；未知名称和无效数值会被拒绝。风格只改变画面；人物和建筑保持原材质，除非设置 `flatLight`。检查：`node tests/looks.mjs`。
 
