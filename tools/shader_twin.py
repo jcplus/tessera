@@ -17,6 +17,9 @@ TWINS = (
         (r"static inline ", ""), (r"device const float\* (q|depth), ", ""), (r"constant float\* m", "float m[16]"), (r"\((q|depth), ", "("),
         (r"\(m, depth, ", "(m, "), (r"\bq\[", "around["), (r"\bdepth\[", "openMap["),
         (r"device const float\* sunmap, ", ""), (r"\(sunmap, ", "("), (r"\bsunmap\[", "shadowMap["))),
+    ("render/march.inl", "render/clouds.comp", "CLOUD_MARCH", (
+        (r"static inline float3 three\(.*\n", ""), (r"static inline ", ""), (r"constant Air& a, |device const uint\* (cells|noise), ", ""),
+        (r"\(a, (cells, )?(noise, )?", "("), (r"three\((a\.\w+)\)", r"\1.xyz"))),
     ("render/smoke.inl", "render/smoke.comp", "SMOKE_LAWS", ((r"\b(HELP|FIELDS|HERE) ", ""),)),
     ("fire/flow.inl", "fire/flow.comp", "FLOW_LAWS", ((r"\b(HELP|FIELDS|HERE) ", ""),)),
     ("hydro/spray.inl", "hydro/spray.comp", "SPRAY_LAWS", ((r"\b(HELP|FIELDS|HERE) ", ""),)),

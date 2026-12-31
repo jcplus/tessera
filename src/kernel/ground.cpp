@@ -116,7 +116,7 @@ Mesh ground_mesh(const Context& ctx, bool level) {
   m.name = "terrain";
   m.positions.resize(size_t(n) * n * 3);
   m.colors.resize(m.positions.size());
-  if (wet || damp || shore) m.film.assign(size_t(n) * n, 0.f);
+  if (wet || damp || shore || sand || snow) m.film.assign(size_t(n) * n, 0.f);
   for (int z = 0; z < n; ++z)
     for (int x = 0; x < n; ++x) {
       int k = z * n + x;
@@ -155,6 +155,11 @@ Mesh ground_mesh(const Context& ctx, bool level) {
       for (int j = 0; j < 3; ++j) grass[j] = std::pow(clamp(share > 0 ? grass[j] + (bloom[j] - grass[j]) * share : grass[j], 0, 1), 1 / 2.2);
     }
     if (shore) m.film[k] = std::max(m.film[k], float(shore->cell(k)[0] * .8 * (1 - .75 * grown)));
+    if ((snow || sand) && m.film[k] <= 0) {
+      // Dry and loose: the wind combs it, see Mesh::film.
+      const double white = snow && snow->n == n ? clamp(snow->data[k] * 25, 0, 1) : 0, paved = spill ? spill->cell(k)[3] : 0;
+      m.film[k] = -kLoose * float(std::max(white, beach * (1 - soaked) * (1 - a) * (1 - grown) * (1 - paved)) * (1 - bank));
+    }
     for (int j = 0; j < 3; ++j) {
       double c = rgb[j] * tint[j];
       if (cover) c = c * (1 - a) + cover->cell(k)[j] * (1 + .1 * tone) * a;

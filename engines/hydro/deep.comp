@@ -29,8 +29,9 @@ void lay(int i) {
 // water, over a wall and on the steep front of a wave that breaks. Only where
 // so short a front still reaches the bed: over deep water a steep wave without its
 // easing would be driven like a long one, several times too hard, and grow.
+// The steps that a hull makes about it are no waves: there it is let go at any depth.
 float d_bond(float fall, float deep, float wall) {
-  float b = 0.361616 * deep * deep * d_ramp(0.6, 1.5, deep) * (1.0 - d_ramp(0.12, 0.3, abs(fall)) * (1.0 - d_ramp(8.0, 11.0, deep)));
+  float b = 0.361616 * deep * deep * d_ramp(0.6, 1.5, deep) * (1.0 - d_ramp(0.12, 0.3, abs(fall)) * (1.0 - d_ramp(8.0, 11.0, deep) * clamp(2.0 + 1e-9 * wall, 0.0, 1.0)));
   return wall > -1e8 ? 0.0 : b;
 }
 void bind(int x, int z) {

@@ -1,8 +1,9 @@
 // Bodies: living forms built from a few archetypes.
 //
-// Every creature is one of nine archetypes: biped (people), equine (horses,
+// Every creature is one of ten archetypes: biped (people), equine (horses,
 // donkeys, zebras), quadruped, winged, finned, larva (grubs), medusa (bells
-// that swim), cetacean (whales) and roe (eggs in their silk). An archetype has one standard skeleton, one standard
+// that swim), cetacean (whales), roe (eggs in their silk) and hexapod (ants,
+// beetles, crickets). An archetype has one standard skeleton, one standard
 // way to grow a continuous skinned mesh around it and one set of standard
 // motion clips. A species or a person is a set of parameter values on that
 // standard (body length, limb thickness, snout, ears, tail, wool, height,
@@ -21,7 +22,8 @@
 
 namespace tessera::body {
 
-// Archetypes biped, equine, quadruped, winged, finned, larva, medusa, cetacean, roe; patterns none, stripes,
+// Archetypes biped, equine, quadruped, winged, finned, larva, medusa, cetacean, roe,
+// hexapod; patterns none, stripes,
 // spots, patches.
 const Catalogue& catalogue();
 inline Design preset(const std::string& id) { return catalogue().preset(id); }
@@ -34,14 +36,14 @@ double stature(const Design& d);
 // has, as {name: {want, got}}; without `want` where nothing was asked.
 Json measures(const Design& d);
 
-// How an equine body goes at a speed: which clip, how far it gets in one loop,
+// How an equine or hexapod body goes at a speed: which clip, how far it gets in one loop,
 // how long each foot is down in it and when each comes down (left hind, right
-// hind, left fore, right fore). Moved on by `stride` metres a loop, a foot
+// hind, left fore, right fore; with six legs the middle pair before the fore). Moved on by `stride` metres a loop, a foot
 // that is down stays where it is. The stride grows with the speed.
 struct Pace {
-  std::string clip, gait;  // gait: idle, walk, trot, run or gallop
+  std::string clip, gait;  // gait: idle, walk, trot, run or gallop; idle, creep, walk or run on six legs
   double stride = 0, stance = 1;
-  double strike[4] = {0, 0, 0, 0};
+  double strike[6] = {0, 0, 0, 0, 0, 0};
 };
 Pace pace_of(const Design& d, double speed);
 

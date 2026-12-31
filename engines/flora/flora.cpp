@@ -15,6 +15,7 @@
 #include "tessera/plant/climber.hpp"
 #include "tessera/plant/laden.hpp"
 #include "tessera/plant/plant.hpp"
+#include "tessera/plant/stand_in.hpp"
 #include "turf.hpp"
 
 namespace tessera {
@@ -189,7 +190,7 @@ class Flora : public Engine {
     Json& o = d["ops"];
     o["reset"] = op_spec("Remove all plants, climbers, turf and moss.", Json());
     o["plant"] = op_spec("Plant at given points.", Json::parse(R"({"points":"[[x,z],...]","kind":"species","size":"metres, optional"})"));
-    o["scatter"] = op_spec("Fill an area with a natural, clustered mix.", Json::parse(std::string(R"({"path":"closed [[x,z],...]","circle":"or {x,z,r}","radius":"band along path instead of a closed area",)") + std::string(common).substr(1)));
+    o["scatter"] = op_spec("Fill an area with a natural, clustered mix. On a planet with land (planet.configure mode real) every plant belongs to a place on the globe, so maps that overlap have the same ones there, but for a strip along their borders.", Json::parse(std::string(R"({"path":"closed [[x,z],...]","circle":"or {x,z,r}","radius":"band along path instead of a closed area",)") + std::string(common).substr(1)));
     o["turf"] = op_spec("Cover ground with grass, asked for by how it looks. It takes the place of what turf was there and does not count as plants. Returns the cover that came of it from above, as a share of the area and of its open cells, what keeps the rest bare in cells, and the reasons when it is less than asked. Blades are drawn about the eye of render.image or present; people, animals and bodies tread them down, and they rise again within seconds, the last of it over hours.",
                         Json::parse(R"J({"path":"closed [[x,z],...]; without an area the whole map","circle":"or {x,z,r}","radius":"band along path instead of a closed area","cover":"share of the ground hidden from above 0..1, default 0.9; 0 takes turf away","height":"metres 0.03..2, default 0.35","dry":"0 green .. 1 straw, default 0.15","flowers":"share seen from above 0..0.3, default 0","fade":"metres over which the edge thins out 0..50, default 1","avoid_cover":"skip painted ground, default true","slope":"max degrees, default 45","min_height":"m","max_height":"m"})J"));
     o["moss"] = op_spec("Let moss and lichens settle on the large stones, bare rock and buildings of an area. They keep to creases, level and shaded parts; lichens take the dry and open ones. Returns how damp and shaded the area is and the cover it carries for good, which flora.grow leads to.",
@@ -198,8 +199,8 @@ class Flora : public Engine {
                          Json::parse(R"J({"points":"[[x,z],...], each within 2 m of what it is to climb","path":"or closed [[x,z],...] to strew them over","circle":"or {x,z,r}","count":"with an area, 1..400, default 12","kind":"ivy|boston_ivy|virginia_creeper, default ivy; ivy is evergreen, the others redden in autumn and are bare in winter","length":"metres the runners have come, 0.2..20, default 4","density":"of shoots and leaves, 0..2, default 1","seed":"variation"})J"));
     o["forest"] = op_spec("Grow natural woodland in layers: canopy trees of every age compete for room, the undergrowth follows their shade, shrubs line the edges, flowers and grass fill the clearings, waterside trees and reeds follow the shore. Species suit the climate and the height.",
                           Json::parse(R"J({"path":"closed [[x,z],...]","circle":"or {x,z,r}","climate":"equatorial|tropical|desert|subtropical|mediterranean|temperate|boreal|snowy|subarctic|polar; default from planet.state","cover":"wooded share 0..1, default by climate","density":"1..10, undergrowth and clearings, default 5","seed":"int","avoid_cover":"skip painted ground, default true","slope":"max degrees, default 38","min_height":"m","max_height":"m"})J"));
-    o["detail"] = op_spec("Read or set how finely plants are modelled. Lower levels keep fewer, larger leaves.",
-                          Json::parse(R"J({"level":"0.05..1, or auto: finer when there are few plants (default)","turf":"distances to which blades of turf are drawn, against the usual ones, 0.25..4, default 1"})J"));
+    o["detail"] = op_spec("Read or set how finely plants are modelled. Lower levels keep fewer, larger leaves. Seen from an eye, a plant far away is a sheet of few triangles that shows what is seen of it from that side.",
+                          Json::parse(R"J({"level":"0.05..1, or auto: finer when there are few plants (default)","turf":"distances to which blades of turf are drawn, against the usual ones, 0.25..4, default 1","far":"heights of a plant away from which it is such a sheet, 4..1000, default 14; 0 never"})J"));
     o["avenue"] = op_spec("Rows along a line.", Json::parse(R"({"path":"[[x,z],...]","spacing":"metres, default 6","double":"two rows","offset":"row distance from the line","kind":"species"})"));
     o["thin"] = op_spec("Remove a share of plants in an area.", Json::parse(R"({"circle":"{x,z,r}","path":"area","percent":"default 40","filter":"species only"})"));
     o["replace"] = op_spec("Re-draw species and size in an area, keeping positions.", Json::parse(R"({"circle":"{x,z,r}","path":"area","style":"or kind/weights","filter":"species only"})"));
@@ -213,7 +214,7 @@ class Flora : public Engine {
   }
 
   Json call(Context& ctx, const std::string& op, const Json& a) override {
-    ctx.ensure_size();
+    ctx.ensure_size(), sit(ctx);
     std::vector<Tree> trees = read(ctx);
     if (op == "shake") {
       const double x = a.num("x", (ctx.n - 1) / 2.), z = a.num("z", (ctx.n - 1) / 2.), reach = a.num("reach", 3);
@@ -273,6 +274,8 @@ class Flora : public Engine {
       return r;
     }
     if (op == "detail") {
+      const double beyond = a.num("far", far_);
+      if (!(beyond == 0 || (beyond >= 4 && beyond <= 1000))) throw Error("far must be 0 or 4..1000");
       if (a.has("level")) {
         const Json& l = a.get("level");
         if (l.is_number() && l.number() >= .05 && l.number() <= 1) detail_ = l.number();
@@ -284,8 +287,9 @@ class Flora : public Engine {
         if (!(far >= .25 && far <= 4)) throw Error("turf must be 0.25..4");
         turf_.reach = far;
       }
+      far_ = beyond;
       Json r = Json::object();
-      r["turf"] = turf_.reach;
+      r["turf"] = turf_.reach, r["far"] = far_;
       r["level"] = detail_ > 0 ? Json(detail_) : Json(std::string("auto"));
       r["detail"] = detail(trees.size());
       return r;
@@ -332,6 +336,7 @@ class Flora : public Engine {
   }
 
   bool tick(Context& ctx, double dt) override {
+    sit(ctx);
     const bool rising = turf_.trodden.tick(ctx, dt);
     shed(ctx, dt);
     fire_clock_ += dt;
@@ -348,6 +353,7 @@ class Flora : public Engine {
   }
 
   void present(Context& ctx, Scene& scene) override {
+    sit(ctx);
     turf_.present(ctx, scene);
     std::vector<Tree> trees = read(ctx);
     if (trees.empty()) return;
@@ -363,6 +369,9 @@ class Flora : public Engine {
       std::string name;
       double height = 0;
       std::shared_ptr<const Skin> skin;
+      std::shared_ptr<const Mesh> whole;
+      bool shown = false;
+      std::vector<uint8_t> sides = std::vector<uint8_t>(size_t(plant::kSides * plant::kSides), 0);  // stand-ins: 1 in use, 2 not worth it
     };
     std::map<int, Grown> grown, white;  // white: under snow, with what lies on the boughs
     const double fine = detail(trees.size());
@@ -374,13 +383,16 @@ class Flora : public Engine {
       const Design look = aged(t);
       const int stage = f % 3;
       const plant::Form how = drawn(look, stage, fine, season);
-      Mesh m = *plant::cached(look, uint32_t(f / 3 % int(kVariants)), how);
+      g.whole = plant::cached(look, uint32_t(f / 3 % int(kVariants)), how);
       static const char* const kStage[] = {".young", "", ".old"};
-      m.name = g.name = std::string("flora.") + kIds[t.kind] + "." + std::to_string(f / 3 % int(kVariants)) + kStage[stage];
-      m.material = {.72f, 0, .18f, .28f};  // waxy foliage and bark
-      g.skin = m.skin, g.height = look.get("height");
-      scene.add(std::move(m));
+      g.name = std::string("flora.") + kIds[t.kind] + "." + std::to_string(f / 3 % int(kVariants)) + kStage[stage];
+      g.skin = g.whole->skin, g.height = look.get("height");
     }
+    const auto add = [&scene](const Mesh& from, const std::string& name) {
+      Mesh m = from;
+      m.name = name, m.material = {.72f, 0, .18f, .28f};  // waxy foliage and bark
+      scene.add(std::move(m));
+    };
     // Plants sway with the wind: calm air, a breeze or a gale.
     const char* air = wind < 3 ? "calm" : wind < 10 ? "breeze" : "gale";
     const double seconds = ctx.clock.t / std::max(1e-6, ctx.clock.scale);
@@ -392,8 +404,7 @@ class Flora : public Engine {
     for (const Tree& t : trees) loaded += snow_on(t) > 0 && plant::bears_snow(aged(t));
     for (const Tree& t : trees) {
       if (ctx.depth(t.x, t.z) > .2) continue;
-      double seed = std::sin(t.x * 32.67 + t.z * 91.33 + t.kind) * 4709.22;
-      double frac = [](double v) { return v - std::floor(v); }(seed);
+      const double seed = chance_of(t), frac = seed - std::floor(seed);
       double width = .89 + .22 * std::fabs(std::fmod(seed * 31, 1.0)), tint = .92 + .15 * std::fabs(std::fmod(seed * 13, 1.0));
       // Far off, or in a great wood without an eye, the colour has to do.
       const double full = snow_on(t);
@@ -408,11 +419,11 @@ class Flora : public Engine {
         m.name = w.name, m.material = {.72f, 0, .18f, .28f}, load.name = w.name + ".snow";
         scene.add(std::move(m)), scene.add(std::move(load));
       }
-      const Grown& g = laden ? white[form(t)] : grown[form(t)];
+      Grown& g = laden ? white[form(t)] : grown[form(t)];
       double s = t.size / std::max(.01, g.height);
       Instance in;
       in.x = float(t.x), in.y = float(ctx.height(t.x, t.z)), in.z = float(t.z);
-      in.yaw = float(frac * 2 * M_PI);
+      in.yaw = float(turn_of(t));
       in.sx = in.sz = float(s * width), in.sy = float(s);
       in.r = in.g = float(tint), in.b = float(1.05 - tint * .1);
       if (g.skin) in.clip = g.skin->clip(air), in.time = float(seconds + frac * 9);
@@ -438,6 +449,27 @@ class Flora : public Engine {
         load.r = load.g = load.b = 1;
         scene.instances[g.name + ".snow"].push_back(load);
       }
+      // Far away a sheet with what is seen of it from here will do.
+      const V3 off = scene.has_eye ? V3{scene.eye[0] - t.x, scene.eye[1] - in.y - t.size / 2, scene.eye[2] - t.z} : V3{};
+      if (scene.has_eye && far_ > 0 && !laden && len(off) > far_ * t.size) {
+        const double c = std::cos(in.yaw), s2 = std::sin(in.yaw);
+        const int side = plant::side_of({c * off.x - s2 * off.z, off.y, s2 * off.x + c * off.z});
+        const std::string name = g.name + ".far" + std::to_string(side);
+        uint8_t& use = g.sides[size_t(side)];
+        if (!use) {
+          const auto sheet = plant::stand_in(g.whole, side);
+          use = sheet->indices.size() * 2 < g.whole->indices.size() ? 1 : 2;
+          if (use == 1) {
+            add(*sheet, name);
+          }
+        }
+        if (use == 1) {
+          in.clip = -1, in.time = 0;
+          scene.instances[name].push_back(in);
+          continue;
+        }
+      }
+      if (!laden && !g.shown) add(*g.whole, g.name), g.shown = true;
       scene.instances[g.name].push_back(in);
     }
   }
@@ -447,7 +479,7 @@ class Flora : public Engine {
     for (int k = 0; k < kKinds; ++k)
       if (looks_[size_t(k)].key() != plant::preset(kIds[k]).key()) looks[kIds[k]] = looks_[size_t(k)].describe();
     s["looks"] = looks;
-    s["detail"] = detail_;
+    s["detail"] = detail_, s["far"] = far_;
     s["turf_reach"] = turf_.reach;
     s["trodden"] = turf_.trodden.save();
     Json shaken = Json::array();
@@ -460,7 +492,7 @@ class Flora : public Engine {
     shaken_.clear(), shed_ = s.num("shed", 0), game_ = s.num("game", -1);
     for (const Json& e : s.get("shaken").items())
       if (e.size() == 5) shaken_[{int(e[0].number()), int(e[1].number())}] = {e[2].number(), e[3].number(), uint32_t(e[4].number())};
-    detail_ = clamp(s.num("detail", 0), 0, 1);
+    detail_ = clamp(s.num("detail", 0), 0, 1), far_ = clamp(s.num("far", 14), 0, 1000);
     turf_.reach = clamp(s.num("turf_reach", 1), .25, 4);
     for (int k = 0; k < kKinds; ++k) {
       const Json& l = s.get("looks").get(kIds[k]);
@@ -476,6 +508,7 @@ class Flora : public Engine {
     for (const char* id : kIds) v.push_back(plant::preset(id));
     return v;
   }();
+  double far_ = 14;    // heights away from which a stand-in is shown; 0 never
   double detail_ = 0;  // 0: by the number of plants
 
   static constexpr double kNear = 70;  // metres to which snow on boughs is modelled
@@ -490,7 +523,7 @@ class Flora : public Engine {
   double shed_ = 0, game_ = -1;
   static std::pair<int, int> key(const Tree& t) { return {int(std::lround(t.x * 100)), int(std::lround(t.z * 100))}; }
   int form_of(const Tree& t) const {
-    const uint32_t v = uint32_t(std::fabs(std::sin(t.x * 12.9898 + t.z * 78.233) * 43758.5453)) % kVariants;
+    const uint32_t v = seat_ ? own(t, 1) % kVariants : uint32_t(std::fabs(std::sin(t.x * 12.9898 + t.z * 78.233) * 43758.5453)) % kVariants;
     const double share = t.size / std::max(.01, typical(t.kind));
     const int stage = !plant::ages(looks_[size_t(t.kind)]) ? 1 : share < .55 ? 0 : share > 1.22 ? 2 : 1;
     return (t.kind * int(kVariants) + int(v)) * 3 + stage;
@@ -507,9 +540,24 @@ class Flora : public Engine {
     if (plant::seasonal(look)) how.bare = season == "winter", how.autumn = season == "autumn";
     return how;
   }
-  static double turn_of(const Tree& t) {
-    const double seed = std::sin(t.x * 32.67 + t.z * 91.33 + t.kind) * 4709.22;
-    return (seed - std::floor(seed)) * 2 * M_PI;
+  // A number of the plant's own, from where it stands: on a planet with land
+  // that is a place on the globe, so that it looks the same on every map.
+  uint32_t own(const Tree& t, uint32_t salt) const {
+    const V3 at = seat_->under(t.x - middle_, t.z - middle_) * (seat_->radius * 2);
+    return stir(uint32_t(int64_t(std::floor(at.x))) + stir(uint32_t(int64_t(std::floor(at.y))) + stir(uint32_t(int64_t(std::floor(at.z))) + salt)));
+  }
+  double chance_of(const Tree& t) const { return seat_ ? own(t, 0) / 65536. : std::sin(t.x * 32.67 + t.z * 91.33 + t.kind) * 4709.22; }
+  double turn_of(const Tree& t) const {
+    const double seed = chance_of(t);
+    // The heading turns the map, not the plant.
+    return (seed - std::floor(seed)) * 2 * M_PI + (seat_ ? std::atan2(dot(seat_->x, north_), dot(seat_->z, north_)) : 0);
+  }
+  std::optional<Seat> seat_;  // of the map on a planet with land
+  V3 north_;                  // on it, where the map lies
+  double middle_ = 0;
+  void sit(const Context& ctx) {
+    seat_ = seat_of(ctx), middle_ = (ctx.n - 1) / 2.;
+    if (seat_) north_ = V3{0, 1, 0} - seat_->up * seat_->up.y;
   }
   // True when there was snow to come down.
   bool knock(const Context& ctx, const Tree& t) {
@@ -756,27 +804,33 @@ class Flora : public Engine {
     };
     auto field = [&](double x, double z, double size, double salt) {  // smooth noise, 0..1
       V3 p{x / size + o.seed * .37 + salt, salt * 3.1, z / size - o.seed * .61};
+      if (seat_) p = seat_->under(x - middle_, z - middle_) * (seat_->radius / size) + V3{o.seed * .37 + salt, salt * 3.1, -(o.seed * .61)};
       double v = noise3(p) * .62 + noise3(p * 2.07 + V3{5, 9, 2}) * .27 + noise3(p * 4.3) * .11;
       return clamp((v - .5) * 1.7 + .5, 0, 1);
     };
     // Woodland where the field is below the wooded share; the rest is open.
     auto wood = [&](double x, double z) { return clamp((cover * 1.12 - .06 - field(x, z, 26, 1)) * 6 + .5, 0, 1); };
     double lo = 1e9, hi = -1e9;
-    for (const Area& c : cells) lo = std::min(lo, double(ctx.height(c.x, c.z))), hi = std::max(hi, double(ctx.height(c.x, c.z)));
-    auto stream = [&](const Area& c, uint32_t salt) { return Rng((uint32_t(c.k + 1) * 0x9e3779b1u) ^ (o.seed * 16777619u) ^ (salt * 0x85ebca6bu)); };
+    if (seat_) lo = ps->second.num("mean_sea_level", 0), hi = lo + .4 * ps->second.num("relief", 1);  // the same on every map
+    else for (const Area& c : cells) lo = std::min(lo, double(ctx.height(c.x, c.z))), hi = std::max(hi, double(ctx.height(c.x, c.z)));
+    const std::vector<Spot> ground = spots(n, cells, seat_);
+    auto stream = [&](const Spot& c, uint32_t salt) { return Rng((c.id * 0x9e3779b1u) ^ (o.seed * 16777619u) ^ (salt * 0x85ebca6bu)); };
 
     // Canopy: more seedlings than there is room for; the widest crowns win.
     struct Candidate {
       Tree t;
       double r;
       bool edge;
+      const Spot* spot;
     };
     std::vector<Candidate> canopy;
-    for (const Area& c : cells) {
+    for (const Spot& c : ground) {
       Rng r = stream(c, 1);
       for (int skip = 0; skip < 3; ++skip) r();
       if (r() > .34) continue;
-      double x = c.x + (r() - .5) * .9, z = c.z + (r() - .5) * .9, w = wood(x, z);
+      const double jx = (r() - .5) * .9, jz = (r() - .5) * .9;
+      const auto [x, z] = c.place(jx, jz);
+      const double w = wood(x, z);
       const bool bank = water(x, z, 5);
       const bool lone = !bank && r() < .012 * cover;  // a tree standing by itself
       if (!lone && !(bank && r() < .3 * cover) && r() > std::pow(w, .65)) continue;
@@ -789,7 +843,7 @@ class Flora : public Engine {
       double life = r(), grow = r();
       double share = life < .2 ? .28 + .26 * grow : life > .94 ? 1.24 + .2 * grow : .72 + .42 * grow;
       double size = typical(kind) * share * o.scale / 100;
-      canopy.push_back({{kind, x, z, size}, crown(kind, size), w < .75});
+      canopy.push_back({{kind, x, z, size}, crown(kind, size), w < .75, &c});
     }
     std::stable_sort(canopy.begin(), canopy.end(), [](const Candidate& p, const Candidate& q) { return p.r > q.r; });
     std::vector<Tree> all = trees;
@@ -843,19 +897,21 @@ class Flora : public Engine {
     };
     // Companions at the foot of the trees.
     for (const Candidate& c : stand) {
-      Rng r(uint32_t(c.t.x * 731) * 2654435761u ^ uint32_t(c.t.z * 977) ^ o.seed);
+      Rng r(seat_ ? stream(*c.spot, 3) : Rng(uint32_t(c.t.x * 731) * 2654435761u ^ uint32_t(c.t.z * 977) ^ o.seed));
       for (int skip = 0; skip < 3; ++skip) r();
       const int tries = int(lush * (c.edge ? 3 : 2) + r());
       for (int i = 0; i < tries; ++i) {
         double az = r() * 6.2831853, out = c.r * (.25 + .95 * r()), u = r(), g = r();
-        small(pick(c.edge ? biome->edge : biome->under, u), c.t.x + std::sin(az) * out, c.t.z + std::cos(az) * out, .65 + .6 * g, .7);
+        small(pick(c.edge ? biome->edge : biome->under, u), c.t.x + (std::sin(az) * c.spot->ex - std::cos(az) * c.spot->ez) * out, c.t.z + (std::sin(az) * c.spot->ez + std::cos(az) * c.spot->ex) * out, .65 + .6 * g, .7);
       }
     }
     // Banks, clearings and the forest floor.
-    for (const Area& c : cells) {
+    for (const Spot& c : ground) {
       Rng r = stream(c, 2);
       for (int skip = 0; skip < 3; ++skip) r();
-      double x = c.x + (r() - .5) * .9, z = c.z + (r() - .5) * .9, u = r(), g = r(), chance = r();
+      const double jx = (r() - .5) * .9, jz = (r() - .5) * .9;
+      const auto [x, z] = c.place(jx, jz);
+      const double u = r(), g = r(), chance = r();
       const double dark = shade[size_t(ctx.index(x, z))], patch = field(x, z, 9, 21);
       if (water(x, z, 2)) {
         if (chance < .3 * lush * patch * cover * 1.6) small(kind_of(Json(std::string("reed"))), x, z, .7 + .5 * g, .5);
@@ -873,14 +929,15 @@ class Flora : public Engine {
 
   // Each call keeps the existing plants and only adds; per-cell random
   // streams keep already painted areas stable as an area grows.
-  void grow(Context& ctx, std::vector<Tree>& trees, std::vector<Area> cells, const std::vector<Vec2>& direct, const Options& o,
+  void grow(Context& ctx, std::vector<Tree>& trees, const std::vector<Area>& area, const std::vector<Vec2>& direct, const Options& o,
             bool shuffle, double fixed_size, int& count, int& blocked) {
     mark_bare(ctx);
     std::unordered_map<int, std::vector<size_t>> grid;
     auto key = [](double x, double z) { return int(std::floor(z / 5)) * 4096 + int(std::floor(x / 5)); };
     for (size_t i = 0; i < trees.size(); ++i) grid[key(trees[i].x, trees[i].z)].push_back(i);
     Rng random(o.seed);
-    if (shuffle)
+    std::vector<Spot> cells = spots(ctx.n, area, seat_);
+    if (shuffle && !seat_)
       for (size_t i = cells.size(); i > 1; --i) std::swap(cells[i - 1], cells[size_t(random() * i)]);
     bool is_direct = !direct.empty();
     // A sward offers more than one place to a cell.
@@ -893,18 +950,21 @@ class Flora : public Engine {
         break;
       }
       double x, z;
-      Rng cell_rng(is_direct ? 0 : uint32_t(uint32_t(cells[c].k + 1) * 0x9e3779b1u) ^ (o.seed * 16777619u) ^ uint32_t(pass * 0x85ebca6bu));
+      Rng cell_rng(is_direct ? 0 : uint32_t(cells[c].id * 0x9e3779b1u) ^ (o.seed * 16777619u) ^ uint32_t(pass * 0x85ebca6bu));
       Rng& draw_rng = is_direct ? random : cell_rng;
       if (is_direct) x = direct[c].x, z = direct[c].z;
       else {
         double jitter = passes > 1 ? .5 : std::min(.42, cells[c].d * .65);
-        x = cells[c].x + (draw_rng() * 2 - 1) * jitter, z = cells[c].z + (draw_rng() * 2 - 1) * jitter;
+        const double jx = (draw_rng() * 2 - 1) * jitter, jz = (draw_rng() * 2 - 1) * jitter;
+        const Vec2 p = cells[c].place(jx, jz);
+        x = p.x, z = p.z;
       }
       Tree t = draw(o, draw_rng, x, z);
       if (fixed_size > 0) t.size = fixed_size;
       if (!is_direct) {
         double a = o.seed * .075;
         double field = .5 + .24 * std::sin(x * .46 + std::sin(z * .29) + a) + .26 * std::cos(z * .36 - x * .18 - a);
+        if (seat_) field = clamp(noise3(seat_->under(x - middle_, z - middle_) * (seat_->radius / 7) + V3{a, 0, a}) * 1.6 - .3, 0, 1);
         double crowd = 1 - o.cluster / 10 * clamp(1.5 - field * 2, 0, 1);
         if (draw_rng() > crowd * (.12 + .088 * o.density) * clamp(cells[c].d / 1.6, .2, 1)) continue;
       }

@@ -12,6 +12,7 @@ import { Silk, Acid } from "./grime.mjs";
 import { SIZES, STEP } from "./sheets.mjs";
 import { HEAVEN, MOTE_V, MOTE_F, PEEK, styleOf } from "./styles.mjs";
 import { Snow } from "./snow.mjs";
+import { waterTransfer } from "./water-model.mjs";
 
 const FRAME = 624, THING = 64, MOST = 1024, LAMPS = 24, MAP = 2048, FOLK = 32, CARD = 20;
 const PLACES = { positions: [0, 3], normals: [1, 3], colors: [2, 3], materials: [3, 4], positions1: [4, 3], normals1: [5, 3], tangents: [6, 3], film: [7, 1], charge: [8, 2] };
@@ -40,6 +41,19 @@ export class Live {
     this.look = { bloom: 0.045, corner: 1, grain: 0.022, exposure: [0.215, 0.25, 22], shutter: 0.35, lens: [4, 0, 9], tilt: [0.5, 0.1, 0.5, 0] };
     this.still = this.ground = this.ripple = this.sheet(1, 1, gl.RGBA8), this.water = null, this.drops = null, this.marked = this.sheet(1, 1, gl.RG32F), this.markAt = [0, 0, 0, 0], this.strung = new Map(), this.silk = new Silk(this), this.acid = new Acid(this);
     this.gleam = this.still, this.gathers = 0, this.veils = null, this.peek = this.target([this.sheet(1, 1, gl.R16F)]), this.snow = new Snow(this), this.styleBuffer = gl.createBuffer(), this.style = {};
+  }
+  // Optional trained underwater light transfer; the water geometry and rays are unchanged.
+  coastalWater(layers = null, { modelDepthScale = 1 } = {}) {
+    if (layers === null) { this.coastalOptics = null; this.fresh = 1; return; }
+    if (!Number.isFinite(modelDepthScale) || modelDepthScale <= 0 || modelDepthScale > 32)
+      throw new RangeError("Model depth scale must be in (0,32].");
+    const fragment = waterTransfer(D.POOL_F, layers);
+    const name = "pool-coastal-" + (this.coastalRevision ?? 0), program = this.program(name, D.POOL_V, fragment);
+    const last = this.coastalProgram;
+    if (last) { this.gl.deleteProgram(last.program.id); this.programs.delete(last.name); }
+    this.coastalRevision = (this.coastalRevision ?? 0) + 1;
+    this.coastalOptics = this.coastalProgram = { name, program, modelDepthScale };
+    this.fresh = 1;
   }
   // How the picture looks besides true to life: any of the numbers of PLAIN in styles.mjs, or one of its LOOKS.
   get style() { return this.styled.values; }
@@ -517,7 +531,9 @@ export class Live {
       const s = grid ? this.water.n * grid[2] : 110;
       const x = grid ? grid[0] - grid[2] * .5 : Math.round(eye[0] - s / 2);
       const z = grid ? grid[1] - grid[2] * .5 : Math.round(eye[2] - s / 2);
-      this.use(this.program("pool", D.POOL_V, D.POOL_F), { ...v, patch_: [x, z, s, s], poolGrid: grid ?? [0, 0, 1] });
+      const coast = this.coastalOptics;
+      const p = coast?.program ?? this.program("pool", D.POOL_V, D.POOL_F);
+      this.use(p, { ...v, patch_: [x, z, s, s], poolGrid: grid ?? [0, 0, 1], transferBed: this.g[0], transferScale: coast?.modelDepthScale });
       gl.depthFunc(gl.ALWAYS), gl.bindVertexArray(this.patch.vao), gl.drawElements(gl.TRIANGLES, this.patch.count, gl.UNSIGNED_INT, 0), gl.depthFunc(gl.LEQUAL);
     }
     gl.depthMask(false);

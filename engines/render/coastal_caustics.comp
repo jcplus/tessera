@@ -1,0 +1,20 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer Meta { float meta[]; };
+layout(std430,binding=1) readonly buffer Cells { float cells[]; };
+layout(std430,binding=2) readonly buffer Coeff { float coeff[]; };
+layout(std430,binding=3) buffer Features { float features[]; };
+layout(std430,binding=4) buffer Result { float result[]; };
+#define COAST_FN
+#define COAST_ARGS
+#include "coastal_caustics.inl"
+void main() {
+	int i = int(gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u), n = int(meta[0]);
+	if (i >= n*n) return;
+#ifdef PASS_COAST_CAUSTIC_FEATURES
+	coast_caustic_features(i);
+#else
+	coast_caustic_light(i);
+#endif
+}

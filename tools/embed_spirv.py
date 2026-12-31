@@ -8,7 +8,9 @@ import tempfile
 root = pathlib.Path(__file__).resolve().parents[1]
 jobs = {
     "probe":  ("src/kernel/vulkan/probe.comp", ["twice"]),
+    "coastal": ("engines/hydro/coastal.comp", ["run_coast_faces", "run_coast_budget", "run_coast_update", "run_coast_crest"]),
     "hydro":  ("engines/hydro/transport.comp", ["sources", "outlets", "momentum", "flow", "apply", "boundary"]),
+    "coastal_optics": ("engines/render/coastal_caustics.comp", ["coast_caustic_features", "coast_caustic_light"]),
     "render": ("engines/render/raster.comp", ["map", "depth", "winner", "shade"]),
     "clouds": ("engines/render/clouds.comp", ["march_clouds"]),
     "smoke":  ("engines/render/smoke.comp", ["march_smoke"]),

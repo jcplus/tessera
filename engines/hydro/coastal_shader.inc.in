@@ -1,0 +1,1 @@
+static constexpr char kCoastalCompute[] = R"coastal(@coastal_shader@)coastal";

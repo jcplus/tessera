@@ -87,6 +87,60 @@ double typical_fetch(double speed) { return clamp(2500 * std::pow(speed / 4.5, 3
 double measured_slope(double speed) { return .003 + .00512 * speed; }
 double whitecap_cover(double speed) { return 3.84e-6 * std::pow(speed, 3.41) * ramp(5, 8, speed); }
 
+double WindReach::at(double x, double z) const {
+  const double u = clamp(x / step, 0, n - 1.001), v = clamp(z / step, 0, n - 1.001);
+  const int i = int(u), j = int(v);
+  const double p = u - i, q = v - j;
+  // Dry samples say nothing about the water beside them.
+  double sum = 0, weight = 0;
+  for (int c = 0; c < 4; ++c) {
+    const double m = metres[size_t(j + (c >> 1)) * n + i + (c & 1)], w = ((c & 1) ? p : 1 - p) * ((c >> 1) ? q : 1 - q);
+    if (m > 0) sum += w * m, weight += w;
+  }
+  return weight > 0 ? sum / weight : step;
+}
+
+WindReach wind_reach(int n, const std::vector<float>& depth, const std::vector<float>* sea, double toward, const double beyond[2]) {
+  WindReach out;
+  out.step = std::max(2, (n + 191) / 192), out.n = (n - 1) / out.step + 1;
+  const int m = out.n;
+  const size_t cells = size_t(m) * m;
+  std::vector<uint8_t> kind(cells);  // 0 dry, 1 inland, 2 sea
+  for (int z = 0; z < m; ++z)
+    for (int x = 0; x < m; ++x) {
+      const size_t k = size_t(z * out.step) * n + x * out.step;
+      kind[size_t(z) * m + x] = depth[k] > .3f ? (sea && (*sea)[k] > 0 ? 2 : 1) : 0;
+    }
+  out.metres.assign(cells, 0);
+  std::vector<float> run(cells);
+  double whole = 0;
+  for (int ray = -3; ray <= 3; ++ray) {
+    const double off = ray * M_PI * 14 / 180, dx = std::cos(toward + off), dz = std::sin(toward + off), weight = std::cos(off) * std::cos(off);
+    whole += weight;
+    const bool wide = std::fabs(dx) >= std::fabs(dz);
+    const double main = wide ? dx : dz, tilt = (wide ? dz : dx) / std::fabs(main), stride = out.step / std::fabs(main);
+    const int way = main > 0 ? 1 : -1, first = way > 0 ? 0 : m - 1;
+    const auto cell = [&](int a, int b) { return wide ? size_t(b) * m + a : size_t(a) * m + b; };
+    for (int i = 0, a = first; i < m; ++i, a += way)
+      for (int b = 0; b < m; ++b) {
+        const size_t k = cell(a, b);
+        run[k] = 0;
+        if (!kind[k]) continue;
+        const double from = b - tilt;
+        double came = beyond[kind[k] - 1];
+        if (i && from >= 0 && from <= m - 1) {
+          const int lo = std::min(int(from), m - 2);
+          came = run[cell(a - way, lo)] * (1 - (from - lo)) + run[cell(a - way, lo + 1)] * (from - lo);
+        }
+        run[k] = float(came + stride);
+        out.metres[k] += float(weight * run[k]);
+      }
+  }
+  for (size_t k = 0; k < cells; ++k)
+    if (kind[k]) out.metres[k] /= float(whole), out.most[kind[k] - 1] = std::max(out.most[kind[k] - 1], double(out.metres[k]));
+  return out;
+}
+
 WindSpectrum::WindSpectrum(double speed, double fetch, double depth) : depth_(depth), speed_(std::max(speed, .5)) {
   const double k0 = kG / (speed_ * speed_), reach = std::max(k0 * fetch, 1.0);
   young_ = clamp(.84 * std::pow(std::tanh(std::pow(reach / 2.2e4, .4)), -.75), .84, 5);

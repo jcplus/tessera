@@ -7,10 +7,14 @@
 // temperature, how rich it is in fish), gravity, climate band, and the
 // curvature of the ground. Weather, hydro, fauna, render and the world's
 // curvature read planet.state.
-// Real mode (a planet or system built as geometry) is not available yet.
+// Real mode adds a land of its own to the whole globe (globe.hpp): the map
+// takes its piece of it, and the rest is shown around the map to the far side.
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <memory>
 
+#include "globe.hpp"
 #include "tessera/kernel.hpp"
 
 namespace tessera {
@@ -40,12 +44,12 @@ class Planet : public Engine {
     Json d = Json::object();
     d["name"] = "planet";
     d["version"] = kVersion;
-    d["summary"] = "The planet under the map (virtual): place on the globe, sun, moon, tides, gravity, climate band, curvature.";
-    d["reads"] = Json::list(std::vector<std::string>{"game clock", "terrain.height (locate only)"});
+    d["summary"] = "The planet under the map: place on the globe, sun, moon, tides, gravity, climate band, curvature; in real mode also the land of the whole globe, in which the map lies.";
+    d["reads"] = Json::list(std::vector<std::string>{"game clock", "terrain.height", "terrain.cover (real mode: the border of the map)", "hydro.depth (real mode: colour at the border)", "hydro.shore (real mode: colour at the border)", "sand.depth (real mode: colour at the border)", "sand.moisture (real mode: colour at the border)", "weather.snow (real mode: colour at the border)", "weather.wet (real mode: colour at the border)", "flora.turf (real mode: colour at the border)", "settlement.spill (real mode: colour at the border)"});
     declare(d, R"J({
       "planet.state":{"kind":"object","for":"engines","holds":{"sun":"[x,y,z] towards the sun","moon":"[x,y,z] towards the moon","sun_altitude":"degrees",
         "moon_altitude":"degrees","declination":"of the sun, degrees","daylight_hours":"h","moon_phase":"0 new .. 0.5 full .. 1",
-        "moon_light":"share of the disc that is lit","tide":"m over the mean sea level","mode":"virtual","radius":"m","gravity":"m/s2","tilt":"of the axis, degrees",
+        "moon_light":"share of the disc that is lit","tide":"m over the mean sea level","mode":"virtual | real","relief?":"real: m from the sea to the highest land","sea_share?":"real: share of the globe under water","radius":"m","gravity":"m/s2","tilt":"of the axis, degrees",
         "moon_enabled":"true | false","moon_days":"from new moon to new moon","latitude":"degrees","longitude":"degrees",
         "heading":"degrees the map is turned against north","elevation":"of the map's datum over the sea, m","climate":"id","climate_id":"index of the climate band",
         "uplift":"0..1, how mountainous the region is","coast":"{coastal, distance_km, side}","atmosphere":"{pressure_hpa, solar_wm2, sea_breeze_ms}",
@@ -53,11 +57,15 @@ class Planet : public Engine {
         "hour":"0..24","day_of_year":"from 1","day_hours":"length of the day in hours of the clock","year_days":"length of the year",
         "curvature":"{on, centre, edge_drop, corner_drop}, m the land sinks away",
         "ocean":"{current [x,z] m/s, speed, tide_rate m per game second, flood, temperature degC, fish 0..1}"},
-        "when":"every operation, and each tick of the clock"}})J", {"game clock (day length, year length)"});
-    d["presents"] = false;
+        "when":"every operation, and each tick of the clock"},
+      "planet.land":{"kind":"channel","for":"engines","holds":["real mode: height of the land of the globe under the map, m in the heights of the map"],
+        "when":"planet.configure and planet.anchor"}})J", {"game clock (day length, year length)"});
+    d["presents"] = true;
     Json& o = d["ops"];
     o["configure"] = op_spec("Shape of the planet. Defaults are Earth at 1:1.", Json::parse(R"J({
-      "mode":"virtual (real is not available yet)","radius":"metres, 50..1e10, default 6371000",
+      "mode":"virtual: only what the place implies; real: a land for the whole globe, shown around the map; terrain.generate preset planet takes the piece under the map",
+      "relief":"real: metres from the sea to the highest land, default a fiftieth of the radius, at most 8000","sea":"real: share of the globe under water, 0..1, default 0.6",
+      "gullies":"real: 0..1, how deep water has cut the slopes, default 0.7","seed":"real: default the world seed","detail":"real: cells round the horizon, 64..1024, default 320","radius":"metres, 50..1e10, default 6371000",
       "gravity":"m/s2, default 9.81","mass":"kg; sets gravity from radius instead","day_hours":"length of a day in real hours, default 24",
       "year_days":"days per year, default 365","tilt":"axial tilt in degrees, default 23.44","moon":"bool, default true",
       "moon_days":"days from new moon to new moon, default 29.53","tide":"spring tide amplitude in metres, default 0.6",
@@ -65,7 +73,7 @@ class Planet : public Engine {
       "ocean_current":"[east, north] drift of the open sea in m/s, or \"auto\" for the drift of the latitude band"})J"));
     o["anchor"] = op_spec("Place the map centre on the planet, by coordinates or by climate.", Json::parse(R"J({
       "latitude":"degrees -90..90","longitude":"degrees -180..180","heading":"degrees the map turns clockwise from north, default 0",
-      "elevation":"altitude of map height 0 above mean sea level, metres, default 0",
+      "elevation":"altitude of map height 0 above mean sea level, metres, default 0; in real mode by default the height of the land there",
       "climate":"equatorial|tropical|desert|subtropical|mediterranean|temperate|boreal|snowy|subarctic|polar; picks a latitude",
       "hemisphere":"north|south, with climate, default north","seed":"longitude seed with climate",
       "population":"0..1 how built-up the place is, or \"auto\" from the place on the globe"})J"));
@@ -79,13 +87,25 @@ class Planet : public Engine {
     ctx.ensure_size();
     if (op == "configure") {
       Config c = c_;
-      std::string mode = a.text("mode", "virtual");
-      if (mode == "real") throw Error("real planets are not available yet; use mode virtual");
-      if (mode != "virtual") throw Error("mode must be virtual");
+      std::string mode = a.text("mode", c.real ? "real" : "virtual");
+      if (mode != "virtual" && mode != "real") throw Error("mode must be virtual or real");
+      c.real = mode == "real";
       c.radius = a.num("radius", c.radius);
       if (c.radius < 50 || c.radius > 1e10) throw Error("radius must be 50..1e10 metres");
       double half = (ctx.n - 1) * M_SQRT2 / 2;
       if (half > c.radius * .5) throw Error("the map is too large for this planet: radius must be at least " + std::to_string(int(std::ceil(half * 2))) + " m");
+      if (!c.real)
+        for (const char* k : {"relief", "sea", "gullies", "seed", "detail"})
+          if (a.has(k)) throw Error(std::string(k) + " needs mode real");
+      if (a.has("relief")) c.relief = a.num("relief", 0);
+      if (!(c.relief <= 0 && !a.has("relief")) && !(c.relief >= 1 && c.relief <= c.radius / 5)) throw Error("relief must be 1 metre .. a fifth of the radius");
+      c.sea = a.num("sea", c.sea), c.gullies = a.num("gullies", c.gullies);
+      if (!(c.sea >= 0 && c.sea <= 1)) throw Error("sea must be 0..1");
+      if (!(c.gullies >= 0 && c.gullies <= 1)) throw Error("gullies must be 0..1");
+      c.seed = a.num("seed", c.seed < 0 ? ctx.seed : c.seed);
+      if (!(c.seed >= 0 && c.seed <= 4294967295.)) throw Error("seed out of range");
+      c.detail = a.integer("detail", c.detail);
+      if (c.detail < 64 || c.detail > 1024) throw Error("detail must be 64..1024");
       if (a.has("mass")) {
         double m = a.num("mass", 0);
         if (m <= 0) throw Error("mass must be positive");
@@ -115,6 +135,8 @@ class Planet : public Engine {
       double h = ctx.clock.hour(), dy = ctx.clock.day_of_year();
       ctx.clock.day_seconds = day_hours * 3600, ctx.clock.year_days = year;
       ctx.clock.set(h, std::min(dy, year));
+      if (c_.real && p_.on_land) p_.elevation = land_here();
+      lay(ctx);
       return publish(ctx);
     }
     if (op == "anchor") {
@@ -138,12 +160,16 @@ class Planet : public Engine {
         else throw Error("population must be 0..1 or \"auto\"");
       }
       p.latitude = a.num("latitude", p.latitude), p.longitude = a.num("longitude", p.longitude);
+      if (a.has("elevation")) p.on_land = false;
+      else if (a.has("latitude") || a.has("longitude") || a.has("climate")) p.on_land = true;
       p.heading = a.num("heading", p.heading), p.elevation = a.num("elevation", p.elevation);
       if (p.latitude < -90 || p.latitude > 90) throw Error("latitude must be -90..90");
       if (p.longitude < -180 || p.longitude > 180) throw Error("longitude must be -180..180");
       if (p.elevation < -11000 || p.elevation > 1e6) throw Error("elevation out of range");
       p.heading = std::fmod(std::fmod(p.heading, 360) + 360, 360);
       p_ = p;
+      if (c_.real && p_.on_land) p_.elevation = land_here();
+      lay(ctx);
       return publish(ctx);
     }
     if (op == "locate") return locate(ctx, a);
@@ -165,6 +191,34 @@ class Planet : public Engine {
     return false;
   }
 
+  void present(Context& ctx, Scene& scene) override {
+    if (!c_.real) return;
+    const planet::Globe& g = globe();
+    const int n = ctx.n;
+    if (!ctx.find("terrain.height")) ctx.channel("terrain.height");
+    const Mesh ground = ground_mesh(ctx);
+    planet::Rim rim;
+    rim.n = n;
+    const double level = -p_.elevation;
+    uint64_t mark = 1469598103934665603ull;
+    const auto note = [&](float v) {
+      uint32_t bits;
+      std::memcpy(&bits, &v, 4);
+      mark = (mark ^ bits) * 1099511628211ull;
+    };
+    for (int i = 0; i < 4 * (n - 1); ++i) {
+      const int s = i / (n - 1), t = i % (n - 1);
+      const int x = s == 0 ? t : s == 1 ? n - 1 : s == 2 ? n - 1 - t : 0, z = s == 0 ? 0 : s == 1 ? t : s == 2 ? n - 1 : n - 1 - t;
+      const size_t k = size_t(z) * n + x;
+      rim.height.push_back(std::max(ground.positions[k * 3 + 1], ground.positions[k * 3 + 1] < level ? float(level) : -1e9f));
+      note(rim.height.back());
+      for (size_t c = 0; c < 3; ++c) rim.colour.push_back(ground.colors[k * 3 + c]), note(rim.colour.back());
+    }
+    const std::string key = std::to_string(mark) + " " + std::to_string(p_.latitude) + " " + std::to_string(p_.longitude) + " " + std::to_string(p_.heading) + " " + std::to_string(p_.elevation) + " " + std::to_string(c_.detail);
+    if (key != shown_) around_ = planet::surroundings(g, seat(), rim, p_.elevation, c_.detail), shown_ = key;
+    scene.meshes.push_back(around_);
+  }
+
   Json save(const Context&) const override {
     Json s = Json::object();
     s["radius"] = c_.radius, s["gravity"] = c_.gravity, s["tilt"] = c_.tilt, s["moon"] = c_.moon;
@@ -172,6 +226,7 @@ class Planet : public Engine {
     s["drift_auto"] = c_.drift_auto, s["drift_east"] = c_.drift_east, s["drift_north"] = c_.drift_north;
     s["latitude"] = p_.latitude, s["longitude"] = p_.longitude, s["heading"] = p_.heading, s["elevation"] = p_.elevation;
     s["band"] = p_.band, s["population"] = p_.population;
+    s["real"] = c_.real, s["relief"] = c_.relief, s["sea"] = c_.sea, s["gullies"] = c_.gullies, s["globe_seed"] = c_.seed, s["detail"] = c_.detail, s["on_land"] = p_.on_land;
     return s;
   }
   void load(Context& ctx, const Json& s) override {
@@ -183,6 +238,8 @@ class Planet : public Engine {
       p_.latitude = s.num("latitude", p_.latitude), p_.longitude = s.num("longitude", p_.longitude);
       p_.heading = s.num("heading", p_.heading), p_.elevation = s.num("elevation", p_.elevation);
       p_.band = s.text("band", ""), p_.population = s.num("population", -1);
+      c_.real = s.flag("real", false), c_.relief = s.num("relief", 0), c_.sea = s.num("sea", c_.sea), c_.gullies = s.num("gullies", c_.gullies);
+      c_.seed = s.num("globe_seed", -1), c_.detail = s.integer("detail", c_.detail), p_.on_land = s.flag("on_land", true);
     }
     publish(ctx);
   }
@@ -193,12 +250,41 @@ class Planet : public Engine {
     bool moon = true, curvature = true;
     bool drift_auto = true;
     double drift_east = 0, drift_north = 0;  // m/s when not auto
+    bool real = false;
+    double relief = 0, sea = .6, gullies = .7, seed = -1;  // relief 0: by the radius; seed -1: that of the world
+    int detail = 320;
   } c_;
   struct Anchor {
     double latitude = 45, longitude = 0, heading = 0, elevation = 0;
     std::string band;         // climate named at anchoring, else from latitude
+    bool on_land = true;     // real mode: the map lies on the land wherever it is put
     double population = -1;  // pinned 0..1, or -1 for the globe's own
   } p_;
+
+  double relief() const { return c_.relief > 0 ? c_.relief : std::min(8000., c_.radius / 50); }
+  const planet::Globe& globe() {
+    planet::GlobeForm f;
+    f.radius = c_.radius, f.relief = relief(), f.sea = c_.sea, f.gullies = c_.gullies, f.seed = uint32_t(c_.seed);
+    if (!globe_ || !(globe_->form() == f)) globe_ = std::make_unique<planet::Globe>(f), shown_.clear();
+    return *globe_;
+  }
+  Seat seat() const { return Seat::at(p_.latitude, p_.longitude, p_.heading, c_.radius); }
+  // On the sea the map lies level with it.
+  double land_here() { return std::max(0., std::round(globe().at(seat().up, 1).height * 10) / 10); }
+  // The land under the map, for whoever shapes the ground.
+  void lay(Context& ctx) {
+    if (!c_.real) {
+      ctx.channels.erase("planet.land");
+      return;
+    }
+    const planet::Globe& g = globe();
+    const Seat s = seat();
+    const int n = ctx.n;
+    const double mid = (n - 1) / 2.;
+    auto& to = ctx.channel("planet.land").data;
+    for (int k = 0; k < n * n; ++k) to[size_t(k)] = float(g.at(s.under(k % n - mid, k / n - mid), 1).height - p_.elevation);
+    ctx.touch("planet.land");
+  }
 
   // How built-up the place is: a few large clusters of towns and cities on
   // the globe, thinned in hard climates and high up.
@@ -326,10 +412,15 @@ class Planet : public Engine {
     return c;
   }
 
+  std::unique_ptr<planet::Globe> globe_;
+  std::string shown_;  // what the surroundings were built for
+  Mesh around_;
+
   Json publish(Context& ctx) {
     SkyState sky = sky_at(ctx.clock, p_.latitude, p_.heading, orbit());
     Json s = sky_json(sky);
-    s["mode"] = "virtual";
+    s["mode"] = c_.real ? "real" : "virtual";
+    if (c_.real) s["relief"] = relief(), s["sea_share"] = c_.sea;
     s["radius"] = c_.radius, s["gravity"] = c_.gravity, s["tilt"] = c_.tilt, s["moon_enabled"] = c_.moon, s["moon_days"] = c_.moon_days;
     s["latitude"] = p_.latitude, s["longitude"] = p_.longitude, s["heading"] = p_.heading, s["elevation"] = p_.elevation;
     const std::string clim = climate();

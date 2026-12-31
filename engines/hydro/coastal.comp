@@ -1,0 +1,35 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x=64) in;
+layout(std430,binding=0) readonly buffer Parameters { vec4 params[]; };
+layout(std430,binding=1) readonly buffer Bed { vec4 modelBed[]; };
+layout(std430,binding=2) readonly buffer Input { vec4 inputState[]; };
+layout(std430,binding=3) readonly buffer Coefficients { float weights[]; };
+layout(std430,binding=4) buffer Faces { vec4 faces[]; };
+layout(std430,binding=5) buffer Budget { float budget[]; };
+layout(std430,binding=6) writeonly buffer Output { vec4 outputState[]; };
+layout(std430,binding=7) buffer Discharge { vec2 discharge[]; };
+#define INLINE
+#define V2 vec2
+#define V4 vec4
+#define OUT(T) out T
+#define COAST_READ
+#define COAST_USE
+#define isfinite(x) (!(isnan(x)||isinf(x)))
+#define C_AT(dx,dz) coast_at(x+(dx),z+(dz),n)
+#define C_NODE(dx,dz,turn) coast_cell(C_AT(dx,dz), turn COAST_USE)
+#include "coastal_compute.inl"
+
+void main() {
+  int i = int(gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u), n = int(params[0].x);
+  if (i >= n*n) return;
+#if defined(PASS_RUN_COAST_FACES)
+  coast_faces(i);
+#elif defined(PASS_RUN_COAST_BUDGET)
+  coast_budget(i);
+#elif defined(PASS_RUN_COAST_UPDATE)
+  coast_update(i);
+#elif defined(PASS_RUN_COAST_CREST)
+  coast_crest(i);
+#endif
+}

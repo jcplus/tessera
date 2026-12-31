@@ -150,6 +150,8 @@ const Kind& larva_kind();
 const Kind& medusa_kind();
 const Kind& cetacean_kind();
 const Kind& roe_kind();
+const Kind& hexapod_kind();
+Pace hexapod_pace(const Design& d, double speed);
 
 // A clip of one moment.
 Clip still(const Rig& rig, const Frame& f, const std::string& name);

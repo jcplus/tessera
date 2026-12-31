@@ -13,6 +13,8 @@
 
 #include "around.hpp"
 #include "clouds.hpp"
+#include "coastal_appearance.hpp"
+#include "coastal_sources.inc"
 #include "dive.hpp"
 #include "lampshade.hpp"
 #include "sheen.hpp"
@@ -39,6 +41,23 @@ using namespace shared;
 #define SURFACE_LAWS(...) __VA_ARGS__
 #include "surface.inl"
 #undef SURFACE_LAWS
+#define COAST_FN static inline
+#define O3 float3
+#define O4 float4
+#define OPT_ARGS , device const float* optical
+#define OPT_PASS , optical
+#define OPTICS optical
+#define OPT_RIPPLES ripples(optical,float2(p.x,p.z)*(4.f*model),.04f)
+#define OPT_SKY sky_seen(optical,normalize(refl))
+#include "coastal_appearance.inl"
+#undef OPT_RIPPLES
+#undef OPT_SKY
+#undef OPTICS
+#undef OPT_PASS
+#undef OPT_ARGS
+#undef O4
+#undef O3
+#undef COAST_FN
 #undef constant
 #undef device
 }  // namespace laws
@@ -121,7 +140,16 @@ using namespace metal;
 #define SURFACE_LAWS(...) #__VA_ARGS__
 #include "surface.inl"
 #undef SURFACE_LAWS
-                           R"(
++ R"(
+#define COAST_FN static inline
+#define O3 float3
+#define O4 float4
+#define OPT_ARGS , device const float* optical
+#define OPT_PASS , optical
+#define OPTICS optical
+#define OPT_RIPPLES ripples(optical,float2(p.x,p.z)*(4.f*model),.04f)
+#define OPT_SKY sky_seen(optical,normalize(refl))
+)" + kCoastalAppearance + R"(
 struct Map { float4 x, y, z, info; };
 struct Inst { float4 r0, r1, r2, r3; };
 // eye.w: the gain of the exposure.
@@ -237,17 +265,32 @@ fragment float4 fs(V i [[stage_in]], constant U& u [[buffer(1)]], device const f
   float3 n = normalize(i.n);
   if (i.mat.x > 1.5) i.mat.x -= 2;  // thin, see kThin
   else if (dot(n, i.face) * dot(i.face, toEye) < 0) n = -n;
+  float loose = min(-i.film * 2.5, 1.0), snow = 0;
+  if (loose > .02) {
+    snow = snowy(i.c);
+    float4 fine = combed(around, i.w, n, normalize(toEye), length(toEye), loose, snow);
+    n = fine.xyz, i.c *= 1 + fine.w;
+  }
   float cloud = cloudlit(u, clouds, i.w), shade = dot(n, u.sun.xyz) > 0 ? sunlit(sunmap, i.w, n) : 0.0;
   // Light thrown back by the ground falls on what faces down and comes from
   // whatever hides the sky. In shadow only what the sky gave is left of it.
-  float sees = skylit(u.open, open, i.w, n);
-  float3 direct = u.sunc.rgb * (max(0.0, u.sun.y) * .95 * cloud), dim = u.sky.rgb * .434;
-  float3 thrown = u.ground.rgb * (dim + direct * glow((constant float*)&u.open, open, sunmap, i.w, n)) / max(dim + direct, 1e-6);
-  thrown *= min(.5 + .5 * i.c / float3(.27, .24, .20), 1.0);
-  float3 c = surface_light(around, i.c, i.mat, n, normalize(toEye), u.sun.xyz, u.sunc.rgb * (.95 * shade * cloud), u.sky.rgb, thrown, sees, lamplight(around, (constant float*)&u.open, open, i.w, n));
-  float4 wet = shine(around, (constant float*)&u.open, open, i.w, n, normalize(toEye), length(toEye), i.film, u.sun.xyz, u.sunc.rgb * (shade * cloud),
-                     u.ground.rgb * .3 + direct * .06);
-  c = (mix(c * wet.w + wet.rgb, far, f) * fog.w + fog.rgb) * u.eye.w;
+  float3 view = normalize(toEye);
+  float4 optical(0);
+  if (i.film >= 1.54 && around[32] != 0) {
+    optical = coast_shade(i.w,n,view,i.film,u.sun.xyz,u.sunc.rgb*(shade*cloud),u.sky.rgb,around);
+  }
+  float3 c = optical.xyz;
+  if (optical.w == 0) {
+    float sees = skylit(u.open, open, i.w, n);
+    float3 direct = u.sunc.rgb * (max(0.0, u.sun.y) * .95 * cloud), dim = u.sky.rgb * .434;
+    float3 thrown = u.ground.rgb * (dim + direct * glow((constant float*)&u.open, open, sunmap, i.w, n)) / max(dim + direct, 1e-6);
+    thrown *= min(.5 + .5 * i.c / float3(.27, .24, .20), 1.0);
+    c = surface_light(around, i.c, i.mat, n, view, u.sun.xyz, u.sunc.rgb * (.95 * shade * cloud), u.sky.rgb, thrown, sees, lamplight(around, (constant float*)&u.open, open, i.w, n));
+    float4 wet = shine(around, (constant float*)&u.open, open, i.w, n, view, length(toEye), i.film, u.sun.xyz, u.sunc.rgb * (shade * cloud), u.ground.rgb * .3 + direct * .06);
+    c = c*wet.w+wet.xyz;
+    if (loose > .02 && snow * shade > 0) c += u.sunc.rgb * (loose * snow * shade * cloud * glitter(around, i.w, n, view, u.sun.xyz, length(toEye), cloud));
+  }
+  c = (mix(c, far, f) * fog.w + fog.rgb) * u.eye.w;
   c = pow(clamp(c, 0.0, 1.0), float3(1 / 2.2));
   return float4(c, 1);
 }
@@ -276,7 +319,7 @@ class Render : public Engine {
       "pitch":"degrees above the horizon, default 38","distance":"metres, default 1.2 x size",
       "target":"[x,y,z], default world centre","fov":"degrees, default 37","projection":"perspective|orthographic",
       "supersample":"cpu antialiasing factor 1..4, default 2","path":"write a PNG here",
-      "encode":"base64: inline PNG; rgb8: inline base64 of packed RGB bytes, no PNG compression","fog":"exp2 density per metre, default 0.55/(1.2 x size), the same from any camera distance, scaled by weather","shadows":"samples per side of each cascade of the sun's shadow, 256..8192, 0 for none, default 2048","cascades":"cascades of the sun's shadow, nearest first, 1..4, default 4; the last holds all in view","exposure":"stops of gain, -16..16, default 0; or \"auto\" to meter the picture","compensation":"auto: stops added to the metered gain, -16..16, default 0","limits":"auto: [least, most] stops of gain, default [-2, 1.5], so that night stays darker than day","low":"auto: share of the darkest pixels left out of the meter, default 0.1","high":"auto: share of pixels up to the brightest counted, default 0.9","seconds":"auto: since the last picture; the eye adapts from render.exposure towards the meter, 0 at once, default 0","brighter":"auto: rate per second at which the eye adapts to more light, default 3","darker":"auto: rate per second at which it adapts to less, default 1","occlusion":"0..1 darkening where the sky is hidden, default 0.75","cloud_scale":"pixels to a ray through the clouds, each way, 1..8, default 2","reuse_clouds":"reuse previous frame's cloud rays in consecutive views, default false","ignore_weather":"use the fixed daylight instead of weather.state, default false"})"));
+      "metres_per_unit":"physical metres per world unit for optical depth, default 1","encode":"base64: inline PNG; rgb8: inline base64 of packed RGB bytes, no PNG compression","fog":"exp2 density per metre, default 0.55/(1.2 x size), the same from any camera distance, scaled by weather","shadows":"samples per side of each cascade of the sun's shadow, 256..8192, 0 for none, default 2048","cascades":"cascades of the sun's shadow, nearest first, 1..4, default 4; the last holds all in view","exposure":"stops of gain, -16..16, default 0; or \"auto\" to meter the picture","compensation":"auto: stops added to the metered gain, -16..16, default 0","limits":"auto: [least, most] stops of gain, default [-2, 1.5], so that night stays darker than day","low":"auto: share of the darkest pixels left out of the meter, default 0.1","high":"auto: share of pixels up to the brightest counted, default 0.9","seconds":"auto: since the last picture; the eye adapts from render.exposure towards the meter, 0 at once, default 0","brighter":"auto: rate per second at which the eye adapts to more light, default 3","darker":"auto: rate per second at which it adapts to less, default 1","occlusion":"0..1 darkening where the sky is hidden, default 0.75","cloud_scale":"pixels to a ray through the clouds, each way, 1..8, default 2","reuse_clouds":"reuse previous frame's cloud rays in consecutive views, default false","ignore_weather":"use the fixed daylight instead of weather.state, default false"})"));
     o["submit"] = op_spec("Add meshes or posed bodies for standalone use (no other engines needed).", Json::parse(R"J({"meshes":"[{name, positions[], colors[], indices[], material: {roughness, metal, sheen, specular} 0..1 each, default a plain matte surface}]","bodies":"[{body: preset name or {preset|archetype, params, colors, pattern}, x, y, z, yaw, pitch (nose up), roll (right side down) (degrees), clip, time (seconds), face: {movement: 0..1}, bipeds only, names under `face` in people.looks}]","plants":"[{plant: preset name or {preset|archetype, params, colors}, variant, x, y, z, yaw, pitch, roll (degrees), clip: calm|breeze|gale (sway, not for succulents), time (seconds)}]","crafts":"[{craft: preset name or {preset|archetype, params, colors}, x, y, z, yaw, pitch, roll (degrees), scale}]; the answer lists under `crafts` the size of each and its mounts in the world: {name: nozzle|wingtip|launch|wheel, at, way, radius}"})J"));
     o["texture"] = op_spec("Work out a surface that repeats without a seam, from how the stuff is made, into the table render.texture: poured concrete, a floor, painted steel, wood, what is under the skin of each, matted silk, knitted wool. As new; with worn the years that grime.wear has worked out lie over it. The live renderer draws with these; render.image does not yet.",
                            Json::parse(R"({"kind":"concrete | floor | aggregate | steel | rust | wood | raw_wood | silk | knit","worn":"bool: with the wear of the surface that grime.wear last laid out, over its whole square","size":"points to a side, 16..2048, default 512","seed":"default 1","list":"true to tell the kinds with their size in metres instead"})"));
@@ -735,7 +778,7 @@ class Render : public Engine {
       const bool has_f = m.film.size() * 3 == m.positions.size(), has_m = m.materials.size() * 3 == m.positions.size() * 4;
       const bool has_e = m.charge.size() * 3 == m.positions.size() * 2;
       const float own[4] = {m.material.roughness, m.material.metal, m.material.sheen, m.material.specular};
-      wet |= has_f;
+      wet |= has_f && std::any_of(m.film.begin(), m.film.end(), [](float v) { return v > 0; });
       Slot slot;
       slot.first_vertex = uint32_t(vertices.size() / kVertex);
       slot.vertex_count = uint32_t(m.indices.size());
@@ -1004,11 +1047,17 @@ class Render : public Engine {
     const float far = std::sqrt(dot(eye, eye)), d = far * L.density;
     float air[3];
     L.air(-dot(eye, L.sun) / std::max(far, 1e-6f), air);
-    const float3 at(p[0], p[1], p[2]), normal(n[0], n[1], n[2]), way(-eye[0] / far, -eye[1] / far, -eye[2] / far), sunwards(L.sun[0], L.sun[1], L.sun[2]);
+    const float3 at(p[0], p[1], p[2]), way(-eye[0] / far, -eye[1] / far, -eye[2] / far), sunwards(L.sun[0], L.sun[1], L.sun[2]);
     const float3 sun_color(L.sun_color[0], L.sun_color[1], L.sun_color[2]);
     const float* q = fr.around.q.data();
     const laws::float4 fog = laws::mist(q, float3(L.eye[0], L.eye[1], L.eye[2]), way, far, sunwards);
     float3 lit(col[0], col[1], col[2]);
+    const float loose = glows ? 0.f : std::min(-a[9] / kLoose, 1.f), snow = loose > .02f ? laws::snowy(lit) : 0.f;
+    if (loose > .02f) {
+      const laws::float4 fine = laws::combed(q, at, float3(n[0], n[1], n[2]), way * -1, far, loose, snow);
+      n[0] = fine.x, n[1] = fine.y, n[2] = fine.z, lit = lit * (1 + fine.w);
+    }
+    const float3 normal(n[0], n[1], n[2]);
     laws::float4 wet(0, 0, 0, 1);
     if (!glows) {
       const float cloud = fr.clouds.at(p), shadow = dot(n, L.sun) > 0 ? laws::sunlit(sunmap.data(), at, normal) : 0;
@@ -1028,6 +1077,13 @@ class Render : public Engine {
         const float high = std::max(0.f, L.sun[1]) * .95f * cloud * .06f;
         wet = laws::shine(q, open_map, open.data(), at, normal, way * -1, far, a[9], sunwards, sun_color * (shadow * cloud),
                           float3(L.ground[0] * .3f + L.sun_color[0] * high, L.ground[1] * .3f + L.sun_color[1] * high, L.ground[2] * .3f + L.sun_color[2] * high));
+      }
+      if (loose > .02f && snow * shadow > 0) lit = lit + sun_color * (loose * snow * shadow * cloud * laws::glitter(q, at, normal, way * -1, sunwards, far, cloud));
+      if (a[9] >= 1.54f && q[32] != 0) {
+        const float3 view = way * -1.f;
+        const auto optics = laws::coast_shade(at,normal,view,a[9],sunwards,sun_color*(shadow*cloud),
+            float3(L.sky[0],L.sky[1],L.sky[2]),q);
+        if (optics.w > 0) lit = float3(optics.x,optics.y,optics.z), wet = laws::float4(0,0,0,1);
       }
     }
     const float c3[3] = {lit.x, lit.y, lit.z}, mirrored[3] = {wet.x, wet.y, wet.z}, misty[3] = {fog.x, fog.y, fog.z};
@@ -1314,6 +1370,33 @@ class Render : public Engine {
     for (int i = 0; i < 3; ++i) d[i] /= l;
   }
   // The sky of every pixel not covered.
+  // From above the air: the sky goes dark, and about the planet lies a thin
+  // bright rim where a ray passes through its air.
+  static void orbit(double R, double high, double space, const double sun[3], const Light& L, const double eye[3], const double look[3], const double side[3], const double rise[3], int n, int w,
+                    int h, const std::vector<float>& rgba, std::vector<float>& behind) {
+    const double mid = (n - 1) / 2., from[3] = {eye[0] - mid, eye[1] + R, eye[2] - mid};
+    static const double kLoss[3] = {.35, .8, 1.9};  // about what the air of a level view takes, by colour
+    double d[3];
+    for (int y = 0; y < h; ++y)
+      for (int x = 0; x < w; ++x) {
+        const size_t at = size_t(y) * w + x;
+        if (rgba[at * 4 + 3] >= 1) continue;
+        aimed(look, side, rise, x + .5, y + .5, w, h, d);
+        const double ahead = std::max(0., -(from[0] * d[0] + from[1] * d[1] + from[2] * d[2]));
+        double p[3], r = 0;
+        for (int i = 0; i < 3; ++i) p[i] = from[i] + d[i] * ahead, r += p[i] * p[i];
+        r = std::sqrt(r);
+        // Air along a ray that is nearest to the ground at height r - R falls
+        // off with that height; where the sun is down it stays dark.
+        const double thick = std::exp(-std::max(0., r - R) / high), up = (p[0] * sun[0] + p[1] * sun[1] + p[2] * sun[2]) / r, lit = eased((up + .12) / .35);
+        const double mu = d[0] * sun[0] + d[1] * sun[1] + d[2] * sun[2], lobe = .75 * (1 + mu * mu);
+        for (int i = 0; i < 3; ++i) {
+          const double glow = (1 - std::exp(-thick * kLoss[i])) * lit * lobe * L.sun_color[i] * .8;
+          behind[at * 3 + size_t(i)] = float(behind[at * 3 + size_t(i)] * (1 - space) + glow * space);
+        }
+      }
+  }
+
   static void heaven(const Firmament& sky, const double look[3], const double side[3], const double rise[3], double pixel, int w, int h, const std::vector<float>& rgba,
                      std::vector<float>& behind) {
     double d[3];
@@ -1503,11 +1586,15 @@ class Render : public Engine {
 
   // Shafts of rain under the clouds, seen against the sky, one ray for every
   // block of pixels.
-  static void curtains(const ShowerField& rain, double mm, const Light& L, const double eye[3], const double look[3], const double side[3], const double rise[3], int w, int h,
-                       const std::vector<float>& rgba, std::vector<float>& behind) {
-    constexpr int kBlock = 8, kSteps = 48;
+  static void curtains(const ShowerField& rain, const Clouds& clouds, const Json& weather, const double sun[3], const Light& L, const double eye[3], const double look[3],
+                       const double side[3], const double rise[3], int w, int h, const std::vector<float>& rgba, std::vector<float>& behind) {
+    constexpr int kBlock = 5, kSteps = 36, kOf = 3;
+    const double mm = weather.get("showers").num("mm_per_hour", 0), dry = .8 * (1 - clamp((weather.num("humidity", .8) - .5) / .4, 0, 1));
+    const Json &flash = weather.get("flash"), &top = flash.get("top");
+    const double struck = top.size() == 3 ? .8 * flash.num("cloud", 0) : 0;
     const int bw = w / kBlock + 2, bh = h / kBlock + 2;
-    std::vector<float> seen(size_t(bw) * bh * 2);  // how much hides the sky, and how far off it is
+    std::vector<float> seen(size_t(bw) * bh * kOf);  // how much hides the sky, how far off it is, and the sunlight it sends on
+    std::vector<float> glare(struck > 0 ? size_t(bw) * bh : 0);
     for (int by = 0; by < bh; ++by)
       for (int bx = 0; bx < bw; ++bx) {
         const double px = double(bx) * kBlock / w * 2 - 1, py = 1 - double(by) * kBlock / h * 2;
@@ -1517,28 +1604,45 @@ class Render : public Engine {
         for (double& v : d) v /= l;
         const double up = std::max(0.0, d[1]), end = std::min(16000.0, (rain.base - eye[1]) / std::max(1e-6, up));
         if (end <= 0) continue;
-        double left = 1, far = 0;
+        const double mu = d[0] * sun[0] + d[1] * sun[1] + d[2] * sun[2], ahead = std::min(3., .14 * .64 / std::pow(std::max(1.36 - 1.2 * mu, 1e-3), 1.5));
+        double left = 1, far = 0, lit = 0, flashed = 0;
         for (int i = 0; i < kSteps; ++i) {
           const double u = (i + .5) / kSteps, t = end * u * u, step = end * 2 * u / kSteps;
-          const double fell = mm * rain.at(eye[0] + d[0] * t, eye[1] + up * t, eye[2] + d[2] * t);
+          const double x = eye[0] + d[0] * t, y = eye[1] + up * t, z = eye[2] + d[2] * t;
+          double fell = mm * rain.at(x, y, z);
           if (fell < .05) continue;
-          const double part = left * (1 - std::exp(-.000365 * std::pow(fell, .63) * step));  // what rain takes from a beam of light
+          // Folds and finer streamers trail from the cloud and spread out on
+          // the way down; the thin ends of a shower dry up in dry air.
+          const double drop = std::max(0., rain.base - y), depth = std::min(1., drop / std::max(1., rain.base));
+          const double sx = x - rain.lean_x * drop - rain.sail_x, sz = z - rain.lean_z * drop - rain.sail_z;
+          double fold = .6 * knolls({sx / 1500, drop / 9000, sz / 1500}).value;
+          if (t < 7000) fold += .5 * (1 - t / 7000) * (1 - .5 * depth) * knolls({sx / 330, drop / 5200, sz / 330}).value;
+          fell *= 1 + 1.6 * (eased(fold / .8 + .5) - .5);
+          fell *= 1 - dry * eased((depth - .15 - fell / (2 * mm + 1e-9)) / .6);
+          const double part = left * (1 - std::exp(-.000365 * std::pow(std::max(fell, 0.), .63) * step));  // what rain takes from a beam of light
           far += part * (1 - std::exp(-t / 9000)), left -= part;
+          lit += part * clamp(.35 + clouds.beam(x, y, z), 0, 1) * (.06 + ahead);
+          if (struck > 0) {
+            const double off = (x - top[0].number()) * (x - top[0].number()) + (y - top[1].number()) * (y - top[1].number()) + (z - top[2].number()) * (z - top[2].number());
+            flashed += part * struck / (1 + off / 640000);
+          }
         }
-        float* to = &seen[(size_t(by) * bw + size_t(bx)) * 2];
-        to[0] = float((1 - left) * (d[1] < 0 ? std::exp(d[1] / .12) : 1)), to[1] = float(far / std::max(1e-9, 1 - left));
+        float* to = &seen[(size_t(by) * bw + size_t(bx)) * kOf];
+        const double low = d[1] < 0 ? std::exp(d[1] / .12) : 1;
+        to[0] = float((1 - left) * low), to[1] = float(far / std::max(1e-9, 1 - left)), to[2] = float(lit * low);
+        if (struck > 0) glare[size_t(by) * bw + size_t(bx)] = float(flashed * low);
       }
     for (int y = 0; y < h; ++y)
       for (int x = 0; x < w; ++x) {
-        const size_t at = size_t(y) * w + x;
+        const size_t at = size_t(y) * w + x, block = size_t(y / kBlock) * bw + size_t(x / kBlock);
         if (rgba[at * 4 + 3] >= 1) continue;
         const double u = (x % kBlock + .5) / kBlock, v = (y % kBlock + .5) / kBlock;
-        const float* a = &seen[(size_t(y / kBlock) * bw + size_t(x / kBlock)) * 2];
-        auto mix = [&](int i) { return (a[i] * (1 - u) + a[i + 2] * u) * (1 - v) + (a[bw * 2 + i] * (1 - u) + a[bw * 2 + i + 2] * u) * v; };
-        const double hides = mix(0), far = mix(1);
+        auto mix = [&](const float* a, int of) { return (a[0] * (1 - u) + a[of] * u) * (1 - v) + (a[bw * of] * (1 - u) + a[bw * of + of] * u) * v; };
+        const double hides = mix(&seen[block * kOf], kOf), far = mix(&seen[block * kOf + 1], kOf), lit = mix(&seen[block * kOf + 2], kOf), bolt = struck > 0 ? mix(&glare[block], 1) : 0;
+        static const double kBolt[3] = {.75, .85, 1};
         for (int i = 0; i < 3; ++i) {
           const double grey = .27 * L.sky[i] + .2 * L.fog[i], c = grey + (L.fog[i] - grey) * far;
-          behind[at * 3 + size_t(i)] += float((c - behind[at * 3 + size_t(i)]) * hides);
+          behind[at * 3 + size_t(i)] += float((c - behind[at * 3 + size_t(i)]) * hides + L.sun_color[i] * lit + kBolt[i] * bolt);
         }
       }
   }
@@ -1720,6 +1824,8 @@ class Render : public Engine {
     if (cascades < 1 || cascades > 4) throw Error("cascades must be 1..4");
     int cloud_scale = a.integer("cloud_scale", 2);
     if (cloud_scale < 1 || cloud_scale > 8) throw Error("cloud_scale must be 1..8");
+    const float water_units = float(a.num("metres_per_unit", 1.0));
+    if (!(water_units > 0 && water_units <= 1000)) throw Error("metres_per_unit must be in (0,1000]");
     double occlusion = a.num("occlusion", .75);
     if (!(occlusion >= 0 && occlusion <= 1)) throw Error("occlusion must be 0..1");
     double centre = (n - 1) / 2.0, mean = 0;
@@ -1743,8 +1849,18 @@ class Render : public Engine {
     double up[3] = {0, 1, 0};
     if (std::fabs(pitch) > 89.5 * M_PI / 180) up[0] = 0, up[1] = 0, up[2] = -1;
     M4 view = look_at(eye, target, up);
+    // On a real planet the view reaches the mountains behind the horizon, and
+    // starts where the first of them can be.
+    double nearest = .5, farthest = dist * 6 + 1200, globe = 0, out = 0;
+    if (auto ps = ctx.records.find("planet.state"); ps != ctx.records.end() && ps->second.is_object() && ps->second.text("mode", "") == "real" && !ortho_view) {
+      globe = ps->second.num("radius", 0);
+      const double mid = (n - 1) / 2., tall = 1.6 * ps->second.num("relief", 0);
+      out = std::max(0., std::sqrt((eye[0] - mid) * (eye[0] - mid) + (eye[1] + globe) * (eye[1] + globe) + (eye[2] - mid) * (eye[2] - mid)) - globe);
+      nearest = std::max(clamp(.02 * dist, .5, 2), .6 * (out - tall));
+      farthest = std::max(farthest, std::sqrt(out * (out + 2 * globe)) + std::sqrt(tall * (tall + 2 * globe)));
+    }
     M4 proj = ortho_view ? ortho(n / 2.0 * std::max(1.0, aspect), n / 2.0 * std::max(1.0, 1 / aspect), .1, dist * 4 + 1000)
-                         : perspective(a.num("fov", 37) * M_PI / 180, aspect, .5, dist * 6 + 1200);
+                         : perspective(a.num("fov", 37) * M_PI / 180, aspect, nearest, farthest);
     fr.vp = mul(proj, view);
     auto srgb = [](uint32_t hex, float k, float out[3]) {
       for (int i = 0; i < 3; ++i) out[i] = std::pow(((hex >> (16 - 8 * i)) & 255) / 255.f, 2.2f) * k;
@@ -1760,7 +1876,15 @@ class Render : public Engine {
       const Json& at = ps->second.get("atmosphere");
       if (at.is_object()) air_density = clamp(at.num("pressure_hpa", 1013.25) / 1013.25, .2, 1.5);
     }
-    L.density = float(ortho_view ? 0 : a.num("fog", .55 / (n * 1.2) * (.45 + .55 * air_density)));
+    // On a real planet the haze follows its size, and thins out as the eye
+    // leaves the air; what is left above is space.
+    double space = 0, air_high = 1;
+    if (globe > 0) {
+      air_high = clamp(.02 * globe, 10, 8000);
+      space = 1 - std::exp(-std::max(0., out - air_high) / (4 * air_high));
+      L.density = float(.55 / std::min(.6 * globe, 40000.) * (.45 + .55 * air_density) * std::min(1., 3 * air_high / std::max(out, 1.)));
+      if (a.has("fog")) L.density = float(a.num("fog", 0));
+    } else L.density = float(ortho_view ? 0 : a.num("fog", .55 / (n * 1.2) * (.45 + .55 * air_density)));
     bool cloudy = false;
     const Json* flash = nullptr;
     Json weather;
@@ -1884,6 +2008,20 @@ class Render : public Engine {
         fr.around.q.insert(fr.around.q.end(), render::kSheenAlbedo, render::kSheenAlbedo + 1024);
         break;
       }
+    bool optics_gpu = false;
+    const auto water = std::find_if(scene.meshes.begin(), scene.meshes.end(), [](const Mesh& m) { return m.name == "water"; });
+    if (tris.wet && dive.depth() <= 0 && water != scene.meshes.end()) {
+      bool ready = false;
+      if (ctx.device == "gpu" && !meter) {
+        try {
+          ready = optics_gpu = render::coastal_appearance(ctx, *water, fr.around, water_units, true);
+        } catch (const std::exception& e) {
+          if (ctx.gpu_required) throw Error(std::string("caustics gpu failed: ") + e.what());
+          ctx.notes.push_back(std::string("caustics gpu unavailable: ") + e.what());
+        }
+      }
+      if (!ready) render::coastal_appearance(ctx, *water, fr.around, water_units, false);
+    }
     std::vector<float> rgba;
     std::string device = "cpu";
     if (ctx.device == "gpu" && !meter) {
@@ -1904,9 +2042,10 @@ class Render : public Engine {
       const float plain[3] = {.029f, .036f, .029f};
       for (size_t i = 0; i < behind.size(); ++i) behind[i] = plain[i % 3];
     } else heaven(firmament, look, side, rise, 2 * tall / fr.h, fr.w, fr.h, rgba, behind);
+    if (space > 0) orbit(globe, air_high, space, over.sun, L, eye, look, side, rise, n, fr.w, fr.h, rgba, behind);
     size_t rays = 0;
     bool cloud_gpu = false;
-    if (cloudy && !ortho_view) {
+    if (cloudy && !ortho_view && space < .5) {
       const Clouds::View from{eye, look, side, rise, fr.w, fr.h, cloud_scale};
       cloud_gpu = device == "gpu";
       if (cloud_gpu) {
@@ -1925,8 +2064,8 @@ class Render : public Engine {
       const double haze = (.4 + .9 * damp * damp) / 7500 * eased((over.sun[1] - .02) / .08) * (1 - clamp(fog, 0, 1));
       shafts(clouds_, over.sun, haze, L, eye, look, side, rise, fr.w, fr.h, rgba, behind);
     }
-    if (const Json& showers = weather.get("showers"); !ortho_view && showers_.follow(weather))
-      curtains(showers_, showers.num("mm_per_hour", 0), L, eye, look, side, rise, fr.w, fr.h, rgba, behind);
+    if (!ortho_view && showers_.follow(weather))
+      curtains(showers_, clouds_, weather, over.sun, L, eye, look, side, rise, fr.w, fr.h, rgba, behind);
     if (lightning && !ortho_view) halo(*flash, eye, look, side, rise, fr.w, fr.h, rgba, behind);
     if (!ortho_view) mist_over(fr.around, L, look, side, rise, fr.w, fr.h, rgba, behind);
     // Composited with premultiplied coverage.
@@ -2000,6 +2139,10 @@ class Render : public Engine {
     Json r = Json::object();
     r["width"] = fr.w, r["height"] = fr.h, r["device"] = device, r["triangles"] = tris.view_triangles();
     r["unique_triangles"] = tris.unique_triangles(), r["instances"] = tris.view_instances(), r["draws"] = tris.view_draws.size();
+    if (fr.around.q[32] != 0) {
+      r["water_optics"] = "coastal";
+      r["caustic_device"] = optics_gpu ? "gpu" : "cpu";
+    }
     r["cloud_rays"] = double(rays);
     if (rays) r["cloud_device"] = cloud_gpu ? "gpu" : "cpu";
     if (dive.depth() > 0) r["under_water"] = dive.depth();

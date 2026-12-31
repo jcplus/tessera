@@ -8,7 +8,7 @@
 // water is no deeper than 6 times their length. All are solved on ever coarser
 // grids, the weaker ones on fewer. One text for the CPU, Metal and, through
 // tools/shader_twin.py, Vulkan.
-//   h, d   ground and depth, m;  w  height of walls between cells (east, south)
+//   h, d   ground and depth, m;  w  height of walls between cells (east, south), -1e9 for none, down to -2e9 for none near a hull
 //   l      cells along a side, first cell, the same of the next coarser grid, colour, cells of all grids,
 //          cells that swell comes in over, how many of a, b and c this grid and the coarser one have
 //   e      planes with a value for each cell of all grids, with room for a row before the first and two after the last:
@@ -41,8 +41,9 @@ HELP void lay(FIELDS int i) {
 // water, over a wall and on the steep front of a wave that breaks. Only where
 // so short a front still reaches the bed: over deep water a steep wave without its
 // easing would be driven like a long one, several times too hard, and grow.
+// The steps that a hull makes about it are no waves: there it is let go at any depth.
 HELP float d_bond(float fall, float deep, float wall) {
-  float b = 0.361616f * deep * deep * d_ramp(0.6f, 1.5f, deep) * (1.f - d_ramp(0.12f, 0.3f, abs(fall)) * (1.f - d_ramp(8.f, 11.f, deep)));
+  float b = 0.361616f * deep * deep * d_ramp(0.6f, 1.5f, deep) * (1.f - d_ramp(0.12f, 0.3f, abs(fall)) * (1.f - d_ramp(8.f, 11.f, deep) * clamp(2.f + 1e-9f * wall, 0.f, 1.f)));
   return wall > -1e8f ? 0.f : b;
 }
 HELP void bind(FIELDS int x, int z) {

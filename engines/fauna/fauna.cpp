@@ -171,7 +171,7 @@ class Fauna : public Engine {
     o["ocean"] = op_spec("Exchange of sea fish schools with the virtual ocean through the sea edges.",
                          Json::parse(R"J({"schools":"schools to keep in the map, or \"auto\" (sea area x density x planet.state ocean.fish)","stay":"mean seconds a school stays, 10..36000, default 120","exchange":"bool, default true"})J"));
     o["stats"] = op_spec("Counts by species, state, gait and average needs, plus ocean exchange.", Json::object());
-    o["look"] = op_spec("Read or change how a species looks: a body of its archetype (quadruped on land, winged in the air, finned in water). Returns every look and the archetype catalogue.",
+    o["look"] = op_spec("Read or change how a species looks: a body of its archetype (quadruped, equine or hexapod on land, winged in the air, finned in water). Returns every look and the archetype catalogue.",
                         Json::parse(R"J({"kind":"species to change, optional","body":"preset name or {preset|archetype, params, colors, pattern}","reset":"bool: back to the default look"})J"));
     return d;
   }
@@ -330,17 +330,19 @@ class Fauna : public Engine {
     riding_.present(scene), forms_.present(ctx, scene);
     // As fine as it is seen, for bodies that come in several levels.
     const auto level_of = [&](const Animal& e) {
-      if (looks_[size_t(e.kind)].type != "equine") return 0;
+      if (!paced(looks_[size_t(e.kind)])) return 0;
       if (!scene.has_eye) return 1;
       const double d = std::hypot(e.x - scene.eye[0], e.y + 1 - scene.eye[1], e.z - scene.eye[2]);
-      return d < 10 ? 0 : d < 35 ? 1 : 2;
+      // An insect a metre long is seen as well as a horse at twice the distance.
+      const double size = looks_[size_t(e.kind)].type == "hexapod" ? looks_[size_t(e.kind)].get("length") / 2 : 1;
+      return d < 10 * size ? 0 : d < 35 * size ? 1 : 2;
     };
     std::map<std::pair<size_t, int>, std::vector<const Animal*>> seen;
     for (const auto& e : animals_)
       if (e.kind >= 0 && size_t(e.kind) < species_.size()) seen[{size_t(e.kind), level_of(e)}].push_back(&e);
     for (const auto& [which, herd] : seen) {
       const size_t k = which.first;
-      const bool levels = looks_[k].type == "equine";
+      const bool levels = paced(looks_[k]);
       Mesh m = *body::cached(looks_[k], which.second);
       m.name = "animal_" + species_[k].name + (!levels || which.second == 1 ? "" : which.second == 0 ? "_near" : "_far");
       if (!levels)
@@ -368,13 +370,14 @@ class Fauna : public Engine {
     }
   }
 
-  static const char* wanted(const Species& sp) { return sp.habitat == Air ? "winged" : sp.habitat == Water ? "finned" : "quadruped or equine"; }
+  static const char* wanted(const Species& sp) { return sp.habitat == Air ? "winged" : sp.habitat == Water ? "finned" : "quadruped, equine or hexapod"; }
+  static bool paced(const Design& d) { return d.type == "equine" || d.type == "hexapod"; }  // it has paces and levels of detail
   static bool suits(const Species& sp, const Design& d) {
-    if (sp.habitat == Land) return d.type == "quadruped" || d.type == "equine";
+    if (sp.habitat == Land) return d.type == "quadruped" || paced(d);
     return d.type == wanted(sp);
   }
   Gait gait_of(const Animal& e, double v) const {
-    if (looks_[size_t(e.kind)].type == "equine") {
+    if (paced(looks_[size_t(e.kind)])) {
       const body::Pace p = body::pace_of(looks_[size_t(e.kind)], std::max(v, .1));
       return {p.clip, p.stride};
     }
@@ -387,7 +390,8 @@ class Fauna : public Engine {
     double v = std::hypot(e.vx, e.vz);
     if (sp.habitat == Air) return v > sp.walk * .6 ? (std::sin(e.phase * .2) > -.3 ? "fly" : "glide") : "idle";
     if (sp.habitat == Water) return v > sp.walk * 1.6 ? "dart" : v > .05 ? "swim" : "idle";
-    if (v < .08) return (e.state == "graze" || e.state == "drink") ? "graze" : "idle";
+    const Design& look = looks_[size_t(e.kind)];
+    if (v < (look.type == "hexapod" ? .02 * std::sqrt(look.get("length")) : .08)) return (e.state == "graze" || e.state == "drink") ? "graze" : "idle";
     return gait_of(e, v).clip;
   }
 

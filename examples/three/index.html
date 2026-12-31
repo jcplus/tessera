@@ -2,7 +2,6 @@
 <meta charset="utf-8">
 <title>Tessera in three.js</title>
 <style>html, body { margin: 0; height: 100% } canvas { display: block }</style>
-<!-- three.js is the host's own: put its build here as three.module.js and three.core.js,
-     and next to them host.mjs, three.mjs, tessera.mjs and tessera.wasm of a web build. -->
-<script type="importmap">{ "imports": { "three": "./three.module.js" } }</script>
+<!-- Place host.mjs, three.mjs, tessera.mjs and tessera.wasm from a web build next to this page. -->
+<script type="importmap">{ "imports": { "three": "../../demo/ride/vendor/three.module.js" } }</script>
 <script type="module" src="./main.mjs"></script>

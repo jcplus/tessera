@@ -253,7 +253,7 @@ class World : public Engine {
       return d2 >= R * R ? R : R - std::sqrt(R * R - d2);
     };
     for (auto& m : scene.meshes) {
-      if (scene.instances.count(m.name)) continue;
+      if (scene.instances.count(m.name) || m.name == "planet.land") continue;  // the planet is round as it comes
       for (size_t i = 0; i + 2 < m.positions.size(); i += 3) m.positions[i + 1] -= float(drop(m.positions[i], m.positions[i + 2]));
     }
     for (auto& [name, list] : scene.instances)

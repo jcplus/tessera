@@ -201,24 +201,37 @@ void fill_hollows(std::vector<float>& h, const Flow& flow, int n, double cell) {
   }
 }
 
-void cut_ribs(std::vector<float>& h, int n, double size, double share, uint32_t seed) {
-  const std::vector<float> was = h;
-  const int gap = std::max(1, int(std::lround(size / 7)));
-  const double off = (seed % 977) * 13.7;
-  const auto at = [&](int x, int z) { return double(was[size_t(std::clamp(z, 0, n - 1)) * n + std::clamp(x, 0, n - 1)]); };
+void cut_gullies(std::vector<float>& h, int n, const GullyForm& form, double share, const std::vector<float>* where) {
+  if (share <= 0) return;
+  // The lie of the land at the size of the great gullies, and at three times it.
+  const auto blurred = [&](std::vector<float> v, double sigma) {
+    const int r = std::max(1, int(std::lround(sigma )));
+    std::vector<float> line(size_t(n) + 1);
+    for (int pass = 0; pass < 3; ++pass)
+      for (int dir = 0; dir < 2; ++dir)
+        for (int row = 0; row < n; ++row) {
+          const auto at = [&](int i) -> float& { return v[dir ? size_t(i) * n + row : size_t(row) * n + i]; };
+          for (int i = 0; i < n; ++i) line[size_t(i)] = at(i);
+          double sum = 0;
+          const auto held = [&](int i) { return double(line[size_t(std::clamp(i, 0, n - 1))]) + (i < 0 ? double(line[0] - line[size_t(std::min(-i, n - 1))]) : i >= n ? double(line[size_t(n - 1)] - line[size_t(std::max(0, 2 * (n - 1) - i))]) : 0.); };
+          for (int i = -r; i <= r; ++i) sum += held(i);
+          for (int i = 0; i < n; ++i) at(i) = float(sum / (2 * r + 1)), sum += held(i + r + 1) - held(i - r);
+        }
+    return v;
+  };
+  const std::vector<float> lie = blurred(h, form.size / 6), wide = blurred(h, form.size * .6);
+  const auto at = [&](int x, int z) { return double(lie[size_t(std::clamp(z, 0, n - 1)) * n + std::clamp(x, 0, n - 1)]); };
   for (int z = 0; z < n; ++z)
     for (int x = 0; x < n; ++x) {
-      const double steep = std::hypot(at(x + gap, z) - at(x - gap, z), at(x, z + gap) - at(x, z - gap)) / (2 * gap), much = eased((steep - .15) / .75);
-      if (much <= 0) continue;
-      const double bend = .7 * layers(x / (size * 2.14) + off, z / (size * 2.14), 2);
-      double qx = x / size + bend + off, qz = z / size + bend, ribs = 0, mean = 0, part = 1, crest = 1;
-      for (double wide = size; wide >= 2.5; wide /= 2, part *= .47) {
-        double v = 1 - std::fabs(swells(qx, qz)) * 1.7;
-        v *= v, ribs += part * v * crest, mean += part * .3, crest = clamp(v * 1.4, 0, 1);
-        const double a = 1.62 * qx - 1.18 * qz + 7.7, b = 1.18 * qx + 1.62 * qz + 7.7;
-        qx = a, qz = b;
-      }
-      h[size_t(z) * n + x] += float(share * size * .148 * much * (ribs - mean));
+      const size_t k = size_t(z) * n + x;
+      const double here = where ? (*where)[k] : 1;
+      if (here <= 0) continue;
+      Hillside land;
+      land.at = {double(x), 0, double(z)};
+      const int x0 = std::max(0, x - 1), x1 = std::min(n - 1, x + 1), z0 = std::max(0, z - 1), z1 = std::min(n - 1, z + 1);
+      land.uphill = {(at(x1, z) - at(x0, z)) / (x1 - x0), 0, (at(x, z1) - at(x, z0)) / (z1 - z0)};
+      land.stand = (lie[k] - wide[k]) / (.15 * form.size);
+      h[k] += float(share * here * gullied(land, form).rise);
     }
 }
 
@@ -356,7 +369,16 @@ std::vector<float> river_relief(int n, const Landform& form, const ReliefOptions
   widen_valleys(m.h, flow, n, 1, form.valley, edge);
   creep(m.h, n, .4, std::vector<uint8_t>(m.h.size(), 0));
   collapse(m.h, n, 1, f.stand);
-  if (o.ribs > 0) cut_ribs(m.h, n, std::max(8., o.scale * .3), o.ribs, o.seed);
+  if (o.gullies > 0) {
+    GullyForm cut;
+    cut.size = std::max(12., o.scale * .5), cut.steep = std::max(.3, form.talus * .8), cut.seed = o.seed;
+    cut_gullies(m.h, n, cut, o.gullies);
+  }
+  if (o.ribs > 0) {  // frost and falling rock work on steep faces only
+    GullyForm cut;
+    cut.size = std::max(8., o.scale * .3), cut.gentle = .15, cut.steep = .9, cut.round = .35, cut.seed = o.seed + 101;
+    cut_gullies(m.h, n, cut, o.ribs);
+  }
   double lo = 1e30, hi = -1e30;
   for (float v : m.h) lo = std::min<double>(lo, v), hi = std::max<double>(hi, v);
   // Never scaled up: slopes would stand too steep.

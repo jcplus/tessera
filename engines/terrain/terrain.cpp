@@ -9,6 +9,7 @@
 #include <unordered_map>
 
 #include "relief.hpp"
+#include "rivers.hpp"
 #include "tracks.hpp"
 
 namespace tessera {
@@ -39,7 +40,7 @@ class Terrain : public Engine {
     d["name"] = "terrain";
     d["version"] = kVersion;
     d["summary"] = "Height field and surface cover: brushes, regions, routes, generation and import.";
-    d["reads"] = Json::list(std::vector<std::string>{"people.steps", "physics.poses", "physics.bodies", "fauna.animals", "flora.instances (snow about trunks)", "weather.state", "weather.snow (snow surface and prints)", "weather.wet (display only)", "hydro.shore (display only)", "settlement.edge (display only)", "settlement.spill (display only)", "sand.depth (display only)", "sand.moisture (display only)", "stone.face (display only)", "flora.turf (display only)", "hydro.depth (paint and display only)", "hydro.wetness (paint only)", "planet.state (paint only)"});
+    d["reads"] = Json::list(std::vector<std::string>{"people.steps", "physics.poses", "physics.bodies", "fauna.animals", "flora.instances (snow about trunks)", "weather.state", "weather.snow (snow surface and prints)", "weather.wet (display only)", "hydro.shore (display only)", "settlement.edge (display only)", "settlement.spill (display only)", "sand.depth (display only)", "sand.moisture (display only)", "stone.face (display only)", "flora.turf (display only)", "hydro.depth (paint and display only)", "hydro.wetness (paint only)", "planet.state (paint only)", "planet.land (generate preset planet)"});
     declare(d, R"J({
       "terrain.height":{"kind":"channel","for":"engines","holds":["height of the ground, m"],"when":"every operation that shapes the land, at once"},
       "terrain.cover":{"kind":"channel","for":"engines","holds":["red","green","blue","strength of the coat over the base ground"],"range":[0,1],
@@ -51,6 +52,7 @@ class Terrain : public Engine {
       "terrain.region":{"kind":"channel","for":"host","holds":["number of the watershed, 1 for the largest"],"range":[1,null],"when":"terrain.drainage"},
       "terrain.firm":{"kind":"channel","for":"engines","holds":["height at which snow on open ground bears a load, m; terrain.height elsewhere"],"when":"while snow lies; else absent"},
       "terrain.drifts":{"kind":"rows","for":"engines","holds":["way the wind blew that made the drifts, radians in map axes","how far they have grown, 0..1"],"when":"while snow lies in drifts; else absent"},
+      "terrain.rivers":{"kind":"rows","for":"engines","holds":["number of the river, from 0","x of a point in the middle","z","height of the water, m","width, m","0 river, 1 old loop cut off from it"],"when":"terrain.river; removed when the land is made anew"},
       "terrain.sediment":{"kind":"channel","for":"internal","holds":["earth laid down less earth worn off, not below 0, m"],"range":[0,null],"when":"terrain.erode"}})J");
     d["presents"] = true;
     Json& o = d["ops"];
@@ -60,8 +62,12 @@ class Terrain : public Engine {
     o["region"] = op_spec("Shape a closed area once.", Json::parse(R"({"tool":"area|mesa|hills|terrace|level|reset|smooth|grass|dirt|sand|rock|snow","path":"closed [[x,z],...]","circle":"or {x,z,r}","amount":"metres, positive raises, negative lowers","radius":"edge falloff and relief scale, default 6","soft":"default 0.7","target":"height for level"})"));
     o["route"] = op_spec("Shape along a line once.", Json::parse(R"({"tool":"ridge|valley|channel|ramp|grass|dirt|sand|rock|snow","path":"[[x,z],...]","radius":"half width, default 4","soft":"default 0.7","amount":"metres"})"));
     o["generate"] = op_spec("Procedural relief added to the current heights. A preset is a landscape cut by rivers that drain off the map, with its surface painted and terrain.drainage filled, rivers from beyond the map included; without one the relief is plain noise.",
-                            Json::parse(R"({"preset":"plains|hills|mountains|coast; optional","side":"coast: north|south|east|west where the sea is, default east","amplitude":"metres above and below the middle, default 12 or by preset","scale":"feature size in metres, default 64","octaves":"default 5","seed":"default world seed","island":"sea all around, default false","ridged":"default false","erode":"droplets afterwards for fine gullies, default 0","ribs":"0..1, ribs and gullies cut into the steep faces, default 0; needs a preset","paint":"paint the surface afterwards, default true with a preset"})"));
+                            Json::parse(R"({"preset":"plains|hills|mountains|coast; optional; planet: the land of a real planet under the map, see planet.configure, which takes only erode, seed and paint","side":"coast: north|south|east|west where the sea is, default east","amplitude":"metres above and below the middle, default 12 or by preset","scale":"feature size in metres, default 64","octaves":"default 5","seed":"default world seed","island":"sea all around, default false","ridged":"default false","erode":"droplets afterwards for fine gullies, default 0","ribs":"0..1, sharp ribs cut into the steep faces, default 0; needs a preset","gullies":"0..1, branching gullies down the slopes, default 0; needs a preset","paint":"paint the surface afterwards, default true with a preset"})"));
     o["erode"] = op_spec("Droplet erosion: rain carves gullies and lays sediment in the valleys.", Json::parse(R"({"droplets":"default size*size/2, at most 2000000","strength":"0..1, default 0.5","seed":"default world seed"})"));
+    o["gully"] = op_spec("Cut branching gullies down the slopes of the land as it stands. Each point is found by itself, so an area can be cut on its own and two maps meet without a seam.",
+                         Json::parse(R"({"size":"metres from one great gully to the next, 6..400, default 24","depth":"0..1 of the full depth, default 0.6","sets":"1..8 sizes of gully, each half the last, default 5","steep":"slope from which they are at full depth, default 0.6","gentle":"slope below which there are none, default 0","round":"0 sharp .. 1 worn, default 1","path":"closed [[x,z],...] to cut inside; default everywhere","circle":"or {x,z,r}","radius":"edge falloff of the area, default 6","seed":"default world seed"})"));
+    o["river"] = op_spec("Lay a river along a valley and let it wander: bends grow and travel downstream on level ground and stay small between hills, loops are cut off and left as old arms. Cuts the bed, deep under outer banks, and a flood plain, with water that never rises downstream. A river whose path ends at an earlier one joins it at its water. Fill it with hydro.",
+                         Json::parse(R"({"path":"[[x,z],...] downstream; default the largest river of the land as it drains","from":"or [x,z]: follow the drainage from here","width":"metres, 1..200, default 6","depth":"metres, default 0.18 of the width, at least 0.6","wander":"0..2000 steps of growing bends, default 400","sinuosity":"stops at this many times the length of the valley, 1..4, default 1.8","plain":"metres of flood plain beyond each bank, default 2.5 widths","seed":"default world seed"})"));
     o["paint"] = op_spec("Surface cover from the shape of the land: rock on steep ground, sand at the shore, dirt on scree, snow above the snow line, grass elsewhere.",
                          Json::parse(R"({"snowline":"altitude in metres; default from planet.state latitude","shore":"sand band height above water, default 1.2","rock_slope":"rise per metre for rock, default 0.9","keep":"keep existing cover where it is stronger, default false"})"));
     o["set"] = op_spec("Replace heights from data or a file.", Json::parse(R"({"heights":"size*size numbers","path":"or a .r16 / .f32 file","min":"r16 low","max":"r16 high"})"));
@@ -126,10 +132,12 @@ class Terrain : public Engine {
       return r;
     }
     if (op == "erode") return done(ctx, erode(ctx, a));
+    if (op == "gully") return done(ctx, gully(ctx, a));
+    if (op == "river") return river(ctx, a);
     if (op == "paint") return paint(ctx, a);
     if (op == "set") {
       const int cells = set(ctx, a);
-      forget_flow(ctx), tracks_.clear();
+      forget_flow(ctx), tracks_.clear(), ctx.records.erase("terrain.rivers");
       return done(ctx, cells);
     }
     if (op == "sample") {
@@ -302,7 +310,7 @@ class Terrain : public Engine {
     lo_ = a.num("min", lo_), hi_ = a.num("max", hi_);
     if (lo_ >= hi_) throw Error("min must be below max");
     ctx.ensure_size();
-    ctx.channels.erase("terrain.inflow"), ctx.channels.erase("terrain.drainage"), ctx.channels.erase("terrain.region"), ctx.channels.erase("terrain.sediment");
+    ctx.channels.erase("terrain.inflow"), ctx.channels.erase("terrain.drainage"), ctx.channels.erase("terrain.region"), ctx.channels.erase("terrain.sediment"), ctx.records.erase("terrain.rivers");
     auto& h = ctx.channel("terrain.height");
     std::fill(h.data.begin(), h.data.end(), float(clamp(a.num("height", 0), lo_, hi_)));
     auto& c = ctx.channel("terrain.cover", 4);
@@ -448,6 +456,18 @@ class Terrain : public Engine {
     Json r = Json::object();
     r["cells"] = n * n, r["preset"] = a.text("preset", "none");
     const terrain::Landform* pre = nullptr;
+    if (a.text("preset", "") == "planet") {
+      const Channel* land = ctx.find("planet.land");
+      if (!land || land->n != n) throw Error("there is no planet with land; set planet.configure mode real");
+      const int droplets = a.integer("erode", 0);
+      if (droplets < 0 || droplets > 2000000) throw Error("erode must be 0..2000000 droplets");
+      forget_flow(ctx), ctx.records.erase("terrain.rivers");
+      auto& h = ctx.channel("terrain.height").data;
+      for (size_t k = 0; k < h.size(); ++k) h[k] = clip(land->data[k]);
+      ctx.touch("terrain.height");
+      finish(ctx, a, droplets, true);
+      return r;
+    }
     if (a.has("preset")) {
       pre = terrain::landform(a.text("preset", ""));
       if (!pre) throw Error("unknown preset '" + a.text("preset", "") + "' (plains, hills, mountains, coast)");
@@ -462,11 +482,14 @@ class Terrain : public Engine {
     const double ribs = a.num("ribs", 0);
     if (!(ribs >= 0 && ribs <= 1)) throw Error("ribs must be 0..1");
     if (ribs > 0 && !pre) throw Error("ribs need a preset");
+    const double gullies = a.num("gullies", 0);
+    if (!(gullies >= 0 && gullies <= 1)) throw Error("gullies must be 0..1");
+    if (gullies > 0 && !pre) throw Error("gullies need a preset; terrain.gully cuts them into any land");
     if (pre && amp <= 0) throw Error("a preset needs an amplitude above 0");
-    forget_flow(ctx);
+    forget_flow(ctx), ctx.records.erase("terrain.rivers");
     if (pre) {
       terrain::ReliefOptions opt;
-      opt.seed = uint32_t(a.num("seed", ctx.seed)), opt.amplitude = amp, opt.scale = scale, opt.octaves = octaves, opt.ridged = ridged, opt.ribs = ribs;
+      opt.seed = uint32_t(a.num("seed", ctx.seed)), opt.amplitude = amp, opt.scale = scale, opt.octaves = octaves, opt.ridged = ridged, opt.ribs = ribs, opt.gullies = gullies;
       opt.sea = island ? 'i' : std::string(pre->name) == "coast" ? side[0] : 0;
       std::vector<float> inflow;
       auto relief = terrain::river_relief(n, *pre, opt, inflow);
@@ -575,6 +598,147 @@ class Terrain : public Engine {
     r["largest"] = double(*std::max_element(flow.area.begin(), flow.area.end()));
     r["regions"] = int(order_id.size());
     return r;
+  }
+
+  Json river(Context& ctx, const Json& a) {
+    const int n = ctx.n;
+    auto& h = ctx.channel("terrain.height").data;
+    const double width = a.num("width", 6), depth = a.num("depth", std::max(.6, .18 * width)), plain = a.num("plain", 2.5 * width);
+    terrain::Wander w;
+    w.width = width, w.steps = a.integer("wander", 400), w.sinuosity = a.num("sinuosity", 1.8), w.seed = uint32_t(a.num("seed", ctx.seed));
+    if (!(width >= 1 && width <= 200)) throw Error("width must be 1..200 metres");
+    if (!(depth > 0 && depth <= 50)) throw Error("depth must be above 0 and at most 50 metres");
+    if (w.steps < 0 || w.steps > 2000) throw Error("wander must be 0..2000");
+    if (!(w.sinuosity >= 1 && w.sinuosity <= 4)) throw Error("sinuosity must be 1..4");
+    if (!(plain >= 0 && plain <= 1000)) throw Error("plain must be 0..1000 metres");
+    std::vector<Vec2> valley;
+    if (a.has("path")) valley = read_path(a.get("path"));
+    else {
+      const Channel* inflow = ctx.find("terrain.inflow");
+      const auto flow = terrain::route_flow(n, 1, h, terrain::rim(n, inflow ? &inflow->data : nullptr), inflow ? &inflow->data : nullptr);
+      const auto point = [&](int k) { return Vec2{double(k % n), double(k / n)}; };
+      std::vector<int> cells;
+      if (a.has("from")) {
+        Json one = Json::array();
+        one.push(a.get("from"));
+        const auto from = read_path(one);
+        for (int k = ctx.index(from.at(0).x, from.at(0).z);; k = flow.receiver[size_t(k)]) {
+          cells.push_back(k);
+          if (flow.receiver[size_t(k)] == k) break;
+        }
+      } else {  // up from the largest mouth, along the largest branch
+        std::vector<int> above(h.size(), -1);
+        int mouth = 0;
+        for (int k : flow.order) {
+          const int r = flow.receiver[size_t(k)];
+          if (r == k) mouth = flow.area[size_t(k)] > flow.area[size_t(mouth)] ? k : mouth;
+          else if (above[size_t(r)] < 0 || flow.area[size_t(k)] > flow.area[size_t(above[size_t(r)])]) above[size_t(r)] = k;
+        }
+        for (int k = mouth; k >= 0 && flow.area[size_t(k)] > .02 * flow.area[size_t(mouth)]; k = above[size_t(k)]) cells.push_back(k);
+        std::reverse(cells.begin(), cells.end());
+      }
+      for (int k : cells) valley.push_back(point(k));
+      if (valley.size() > 1) valley = terrain::smoothed(terrain::spaced(valley, 3 * width), 3);
+    }
+    if (valley.size() < 2 || terrain::length_of(valley) < 4 * width) throw Error("a river needs a path at least 4 widths long");
+    // Bends grow on level ground; hills and the rim of the map hold them.
+    const double span = std::max(3., 2 * width);
+    const auto freedom = [&](double x, double z) {
+      const double gap = std::min({x, z, n - 1 - x, n - 1 - z}), r = span;
+      const auto at = [&](double px, double pz) { return ctx.height(clamp(px, 0, n - 1), clamp(pz, 0, n - 1)); };
+      const double steep = std::hypot(at(x + r, z) - at(x - r, z), at(x, z + r) - at(x, z - r)) / (2 * r);
+      return eased((gap - width) / (3 * width)) * (1 - eased((steep - .06) / .24));
+    };
+    // An earlier river at the end of the path takes this one in.
+    Json& rows = ctx.record("terrain.rivers");
+    double mouth = -1e30, close = 1e30;
+    int number = 0;
+    std::vector<uint8_t> kept(h.size(), 0);
+    const Vec2 end = valley.back();
+    for (const Json& row : rows.items()) {
+      const double px = row[1].number(), pz = row[2].number(), half = .5 * row[4].number();
+      number = std::max(number, int(row[0].number()) + 1);
+      for (int z = std::max(0, int(pz - half)); z <= std::min(n - 1, int(pz + half) + 1); ++z)
+        for (int x = std::max(0, int(px - half)); x <= std::min(n - 1, int(px + half) + 1); ++x)
+          if (std::hypot(x - px, z - pz) <= half) kept[size_t(z) * n + x] = 1;
+      const double d = std::hypot(px - end.x, pz - end.z);
+      if (row[5].number() == 0 && d < half + 3 * width && d < close) close = d, mouth = row[3].number(), valley.back() = {px, pz};
+    }
+    std::vector<terrain::Loop> loops;
+    const terrain::Course course = terrain::wander(valley, w, freedom, loops);
+    // Water: the ground along the river, and at the end what it runs into.
+    const auto& line = course.line;
+    std::vector<double> ground;
+    for (const Vec2& p : line) ground.push_back(ctx.height(clamp(p.x, 0, n - 1), clamp(p.z, 0, n - 1)) - .15 * depth);
+    std::vector<double> level = terrain::water_levels(ground, mouth);
+    if (mouth > -1e29)  // comes down to the water it joins
+      for (size_t i = 0, last = level.size() - 1; i <= last; ++i) level[i] += (mouth - level[last]) * eased(1 - double(last - i) / std::max(1., 6 * width / terrain::length_of(line) * double(last)));
+    for (size_t i = 1; i < level.size(); ++i) level[i] = std::min(level[i], level[i - 1]);
+    terrain::Bed bed;
+    bed.line = line, bed.level = level, bed.depth = depth, bed.flood = plain;
+    // Wider at the apex of a bend, narrower between.
+    for (size_t i = 0; i < line.size(); ++i) {
+      const size_t j = std::clamp<size_t>(i, 2, line.size() - 3);
+      const double ax = line[j].x - line[j - 2].x, az = line[j].z - line[j - 2].z, bx = line[j + 2].x - line[j].x, bz = line[j + 2].z - line[j].z;
+      const double turn = std::fabs(std::atan2(ax * bz - az * bx, ax * bx + az * bz));
+      bed.wide.push_back(width * (.94 + .3 * std::min(1., turn / .8) + .1 * swells(double(i) * .13, number + .5)));
+    }
+    std::vector<terrain::Bed> beds;
+    const auto note = [&](const terrain::Bed& b, int kind) {
+      for (size_t i = 0; i < b.line.size(); ++i)
+        rows.push(Json::list(std::vector<double>{double(number), b.line[i].x, b.line[i].z, b.level[i], b.wide[i], double(kind)}));
+    };
+    for (const terrain::Loop& loop : loops) {
+      terrain::Bed old;
+      old.line = loop.line, old.depth = depth * (.75 - .5 * loop.age);
+      size_t best = 0;
+      for (size_t i = 0; i < line.size(); ++i)
+        if (std::hypot(line[i].x - loop.line.front().x, line[i].z - loop.line.front().z) < std::hypot(line[best].x - loop.line.front().x, line[best].z - loop.line.front().z)) best = i;
+      old.level.assign(old.line.size(), level[best]);
+      // Silt leaves a few pools along the old bed, the fewer the older it is.
+      const double pools = 2 + std::floor(2 * (1 - loop.age));
+      for (size_t i = 0; i < old.line.size(); ++i) {
+        const double t = double(i) / double(old.line.size() - 1), pool = std::pow(std::sin(M_PI * pools * t), 2);
+        old.wide.push_back(width * (.75 - .3 * loop.age) * (.45 + .55 * pool) * std::sqrt(std::max(.08, std::sin(M_PI * clamp(t, .02, .98)))));
+      }
+      beds.push_back(old), note(old, 1);
+    }
+    beds.push_back(bed), note(bed, 0);
+    const int cells = terrain::cut_channels(h, n, beds, kept);
+    for (float& v : h) v = clip(v);
+    forget_flow(ctx);
+    ctx.touch("terrain.height"), ctx.touch("terrain.rivers");
+    Json r = Json::object();
+    r["cells"] = cells, r["river"] = number, r["length"] = terrain::length_of(line), r["sinuosity"] = terrain::length_of(line) / terrain::length_of(valley);
+    r["old_loops"] = int(loops.size()), r["source"] = level.front(), r["mouth"] = level.back();
+    return r;
+  }
+
+  int gully(Context& ctx, const Json& a) {
+    const int n = ctx.n;
+    GullyForm f;
+    f.size = a.num("size", f.size), f.sets = a.integer("sets", f.sets), f.steep = a.num("steep", f.steep), f.gentle = a.num("gentle", f.gentle);
+    f.round = a.num("round", f.round), f.seed = uint32_t(a.num("seed", ctx.seed));
+    const double depth = a.num("depth", .6);
+    if (!(f.size >= 6 && f.size <= 400)) throw Error("size must be 6..400 metres");
+    if (f.sets < 1 || f.sets > 8) throw Error("sets must be 1..8");
+    if (!(depth >= 0 && depth <= 1) || !(f.round >= 0 && f.round <= 1)) throw Error("depth and round must be 0..1");
+    if (!(f.gentle >= 0 && f.steep > f.gentle && f.steep <= 10)) throw Error("steep must be above gentle, both 0..10");
+    auto& h = ctx.channel("terrain.height").data;
+    int cells = n * n;
+    if (a.has("path") || a.has("circle")) {
+      const Json& c = a.get("circle");
+      const auto path = a.has("circle") ? circle_path(c.num("x", n / 2.0), c.num("z", n / 2.0), std::max(1.0, c.num("r", 10))) : read_path(a.get("path"));
+      if (path.size() < 3) throw Error("gully needs at least 3 points or a circle");
+      const double edge = radius(a, 6);
+      std::vector<float> where(h.size(), 0);
+      cells = 0;
+      for (const Area& p : fill_polygon(n, path)) where[size_t(p.k)] = float(eased(p.d / edge)), ++cells;
+      terrain::cut_gullies(h, n, f, depth, &where);
+    } else terrain::cut_gullies(h, n, f, depth);
+    for (float& v : h) v = clip(v);
+    forget_flow(ctx);
+    return cells;
   }
 
   // Droplets run downhill with inertia, pick up soil where they speed up and

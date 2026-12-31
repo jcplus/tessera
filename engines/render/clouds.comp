@@ -1,5 +1,5 @@
 #version 450
-// The march of march.inl, for Vulkan. Keep the two alike.
+// The march through the clouds for Vulkan; tools/shader_twin.py writes the laws.
 layout(local_size_x=64) in;
 layout(std430,binding=0) readonly buffer Params {
   vec4 eye, look, side, rise, sun, sun_color, sky, ground, tile, form, grid, view, flash;
@@ -9,6 +9,7 @@ layout(std430,binding=2) readonly buffer Noise { uint noise[]; };
 layout(std430,binding=3) readonly buffer Pixels { uint pixels[]; };
 layout(std430,binding=4) writeonly buffer Seen { vec4 seen[]; };
 
+// march.inl begins
 struct Sample { float dense; float sun; float up; float clear; };
 
 int wrapped(int i, int n) { i = i % n; return i < 0 ? i + n : i; }
@@ -77,24 +78,80 @@ float free_path(vec3 ray, float clear) {
   return (clear - 2) / max(max(across, up), 1e-6);
 }
 
+// Light that has gone from droplet to droplet many times before it leaves a
+// cloud: a small network, taught by paths traced through clouds, reads what a
+// ray has met. Three groups of four go in, see bounced(); x is sunlight and y
+// light of the sky and the ground.
+vec4 rectified(vec4 v) { return vec4(max(v.x, 0.0), max(v.y, 0.0), max(v.z, 0.0), max(v.w, 0.0)); }
+vec2 indirect(vec4 f0, vec4 f1, vec4 f2) {
+  vec4 a0 = rectified(vec4(-1.09779, -0.348178, -0.704458, -0.374953) + vec4(0.0674423, 3.80118, 2.812, 4.65962) * f0.x
+      + vec4(0.584846, -0.634405, 0.711132, -0.522824) * f0.y + vec4(1.03, 1.11329, 1.14353, 0.752546) * f0.z
+      + vec4(0.0494704, 0.0369591, 0.0475809, -0.729997) * f0.w + vec4(-0.00107728, 0.0225456, -0.0437094, -0.302118) * f1.x
+      + vec4(-0.729063, 0.521504, -0.737881, -0.333418) * f1.y + vec4(0.0215639, 0.0258305, -0.0647182, 0.4552) * f1.z
+      + vec4(3.48262, 1.34436, -0.0364419, -0.237044) * f1.w + vec4(-0.0757233, -0.0722531, 0.381655, -0.157894) * f2.x
+      + vec4(0.100159, -0.118428, -0.207507, 0.341313) * f2.y + vec4(-0.219904, -0.0106114, -0.195287, -0.133418) * f2.z
+      + vec4(0.339323, -0.0885101, 1.53914, 0.0992602) * f2.w);
+  vec4 a1 = rectified(vec4(-1.40106, 0.281243, 0.311234, -2.3158) + vec4(0.751594, 2.00856, 0.871491, -0.139106) * f0.x
+      + vec4(0.523878, -0.488099, -0.779669, 1.68647) * f0.y + vec4(-0.464508, 0.557331, 1.2179, 2.31195) * f0.z
+      + vec4(0.618218, 0.0597979, -0.0569331, 1.6819) * f0.w + vec4(-0.166156, -0.0138472, 0.0812298, 0.500055) * f1.x
+      + vec4(4.35317, 2.01837, 1.50467, -0.355716) * f1.y + vec4(-0.173642, -0.0872184, 0.0499906, -0.395062) * f1.z
+      + vec4(0.340385, 0.410747, 0.50205, -0.308482) * f1.w + vec4(-0.406339, -0.0785393, 0.174247, 0.57143) * f2.x
+      + vec4(0.46137, 0.0306869, -0.210052, 0.520908) * f2.y + vec4(1.53235, 0.925447, 0.323695, -0.643203) * f2.z
+      + vec4(-1.67704, -0.664502, -1.78779, 1.9395) * f2.w);
+  vec4 b0 = rectified(vec4(-0.285122, 0.0294647, -0.151765, -0.206214) + vec4(-0.236636, -0.194006, 0.132946, -0.479608) * a0.x
+      + vec4(-0.277636, 0.499054, 0.415028, -0.330162) * a0.y + vec4(0.280625, 0.240518, 0.183871, -0.453699) * a0.z
+      + vec4(0.0872347, -0.420459, 0.0146281, -0.212987) * a0.w + vec4(-0.116055, -0.582887, 0.301805, 0.140769) * a1.x
+      + vec4(-0.417771, 0.690171, 0.100624, -0.374081) * a1.y + vec4(0.119279, -0.312274, 0.200063, -0.363523) * a1.z
+      + vec4(0.0183279, 0.0985846, 0.243848, -0.481879) * a1.w);
+  vec4 b1 = rectified(vec4(0.200901, -0.0602735, -0.208505, 0.0253154) + vec4(0.316944, 0.162663, 0.134702, -0.36615) * a0.x
+      + vec4(-0.419106, -0.260287, -0.356465, 0.932521) * a0.y + vec4(-0.654172, 0.0762942, 0.183307, 0.342152) * a0.z
+      + vec4(1.02407, 0.00491754, -0.184179, -1.02569) * a0.w + vec4(0.208484, 0.272256, -0.0811536, -0.0980911) * a1.x
+      + vec4(-0.00930809, 0.395869, -0.460797, 0.200981) * a1.y + vec4(-0.331735, 0.0721249, -0.155776, -0.694417) * a1.z
+      + vec4(0.461325, 0.096687, 0.145007, 0.253654) * a1.w);
+  vec4 s = rectified(vec4(0.243904, 0.315497, 0.0, 0.0) + vec4(-0.148843, -0.214735, 0.0, 0.0) * b0.x
+      + vec4(0.277798, 0.187509, 0.0, 0.0) * b0.y + vec4(0.229957, -0.131518, 0.0, 0.0) * b0.z
+      + vec4(-0.0380888, 0.0368275, 0.0, 0.0) * b0.w + vec4(-0.793029, -0.0162793, 0.0, 0.0) * b1.x
+      + vec4(-0.0885031, 0.297115, 0.0, 0.0) * b1.y + vec4(-0.155461, 0.252921, 0.0, 0.0) * b1.z
+      + vec4(0.81784, -0.0699907, 0.0, 0.0) * b1.w);
+  return vec2(s.x * s.x, s.y * s.y);
+}
+// What a ray has met on its way, each summed by how much of it still shows:
+// how far the sun gets four ways over, and how dense the cloud is there, a
+// step towards the sun and a step before; how high in the layer; and the light
+// that the cloud overhead lets down.
+struct Met { vec4 open; vec3 dense; float high; float roof; };
+vec2 bounced(Met m, float shown, float mu, float sunward) {
+  float k = 1 / max(shown, 1e-4), high = m.high * k;
+  vec3 d = m.dense * k;
+  float cover = 0.19 * d.x + 0.21 * d.y + 0.09 * d.z;
+  vec2 v = indirect(vec4(m.open.y * k, m.open.z * k, m.open.w * k * (1 - 0.42 * cover), 0.14 + 0.25 * cover),
+                      vec4(0.48 * d.x, mix(0.13, 0.86, high), sqrt(max(0.0, 0.5 - 0.5 * mu)), clamp(sunward, 0.13, 0.735)),
+                      vec4(0.31 * (d.x - d.y), 0.24 * (d.z - d.x), 0.32 * (high - 0.35), cover));
+  return vec2(0.42 * m.open.x * k + 0.85 * (0.14 + 0.13 * high) * v.x, (1.35 + 0.5 * high) * m.roof * k * v.y);
+}
+
 // Light of the cloud towards the eye, and the share of the sky it hides.
 vec4 march(uint pixel) {
   float px = float(pixel % uint(a.view[0])) + 0.5, py = float(pixel / uint(a.view[0])) + 0.5;
   vec3 eye = a.eye.xyz, sun = a.sun.xyz;
   vec3 ray = normalize(a.look.xyz + a.side.xyz * (px / a.view[0] * 2 - 1) + a.rise.xyz * (1 - py / a.view[1] * 2));
   if (ray.y < 0.004) return vec4(0, 0, 0, 0);
+  float mu = dot(ray, sun), jitter = fract(52.9829189 * fract(dot(vec2(px, py), vec2(0.06711056, 0.00583715))));
   float t = max(0.0, (a.tile[3] - eye.y) / ray.y), end = (a.tile[3] + a.form[0] - eye.y) / ray.y;
   float level = sqrt(ray.x * ray.x + ray.z * ray.z), haze = exp(-t * level / a.view[2]);
   if (end <= t || haze < 0.01) return vec4(0, 0, 0, 0);
   end = min(end, t + 30000);
-  float mu = dot(ray, sun);
-  float first = 0.45 * mix(lobe(mu, 0.75), lobe(mu, -0.15), 0.4), second = 0.35 * mix(lobe(mu, 0.4), lobe(mu, -0.08), 0.4);
+  float first = min(0.45 * mix(lobe(mu, 0.75), lobe(mu, -0.15), 0.4), 3.2);
   // Steps grow with distance, as a pixel does.
-  float least = clamp(a.form[0] / a.grid[1] * 0.5, 10.0, 40.0), jitter = 52.9829189 * fract(dot(vec2(px, py), vec2(0.06711056, 0.00583715)));
-  jitter = fract(jitter);
+  float least = clamp(a.form[0] / a.grid[1] * 0.5, 10.0, 40.0);
   t += jitter * max(least, t * 0.006);
   vec3 gained = vec3(0, 0, 0);
-  float left = 1;
+  // The network was taught on clouds about thirteen free paths deep.
+  float left = 1, before = 0, scale = min(1.0, 13 / (a.form[0] * a.form[1]));
+  Met met;
+  met.open = vec4(0, 0, 0, 0);
+  met.dense = vec3(0, 0, 0);
+  met.high = 0; met.roof = 0;
   int most = int(a.grid[3]);
   for (int i = 0; i < most && t < end && left > 0.02; ++i) {
     vec3 p = eye + ray * t;
@@ -105,29 +162,57 @@ vec4 march(uint pixel) {
       continue;
     }
     float d = eroded(p, s.dense);
-    if (d > 0.004) {
+    if (d <= 0.004) before = 0;
+    else {
       // Near the point the cloud is looked up in full, so that small lumps
       // shade each other; farther off the voxels have the sum.
-      float near = dense_at(p + sun * 18) * 36 + dense_at(p + sun * 66) * 60;
+      float next = dense_at(p + sun * 66), near = dense_at(p + sun * 18) * 36 + next * 60;
       vec3 q = p + sun * 96;
       float beyond = q.y < a.tile[3] + a.form[0] ? voxel(q).sun : 0;
       float deep = near * a.form[1] + beyond, high = clamp((p.y - a.tile[3]) / a.form[0], 0.0, 1.0);
-      float direct = first * exp(-deep) + second * exp(-0.3 * deep) + 0.7 / (1 + 0.1125 * deep);
-      vec3 light = a.sun_color.xyz * (0.62 * direct) + a.sky.xyz * (0.07 + 0.48 / (1 + 0.1125 * s.up));
+      vec3 light = a.sun_color.xyz * (0.62 * first * exp(-deep));
       // What lies in a hollow of the underside gets less from the ground.
       if (high < 0.4) light = light + a.ground.xyz * (0.14 * (1 - 2.5 * high) * (1 - 0.8 * dense_at(p - vec3(0, a.form[0] * 0.03, 0))));
       // A flash lights the cloud from within, less through more of it.
       vec3 off = p - a.flash.xyz;
       light = light + vec3(0.75, 0.85, 1.0) * (a.flash[3] / (1 + dot(off, off) / 360000.0));
       float kept = exp(-d * a.form[1] * ds);
-      gained = gained + light * (left * (1 - kept));
+      float seen = left * (1 - kept), tau = deep * scale;
+      gained = gained + light * seen;
+      met.open = met.open + vec4(exp(-1.64 * tau), 1 / (1 + tau), exp(-0.55 * tau), exp(-0.34 * tau)) * seen;
+      met.dense = met.dense + vec3(d, next, before) * seen;
+      met.high += high * seen;
+      met.roof += seen / (1 + 0.018 * s.up);
+      before = d;
       left *= kept;
     }
     t += ds;
   }
+  if (left < 1) {
+    vec2 b = bounced(met, 1 - left, mu, sun.y);
+    gained = gained + (a.sun_color.xyz * b.x + a.sky.xyz * b.y) * (1 - left);
+  }
   float hidden = clamp((1 - left) / 0.98, 0.0, 1.0);
   return vec4(gained.x, gained.y, gained.z, 0) * (haze * hidden / max(1 - left, 1e-4)) + vec4(0, 0, 0, hidden * haze);
 }
+
+// Depth of cloud along the sun over a point of the cloud base.
+float depth_towards_sun(vec3 p) {
+  vec3 sun = a.sun.xyz;
+  float most = a.form[0] / sun.y, ds = max(most / 64, 15.0), t = ds * 0.5, sum = 0;
+  for (int i = 0; i < 96 && t < most; ++i) {
+    vec3 q = p + sun * t;
+    Sample s = voxel(q);
+    if (s.clear > 2) {
+      t += max(ds, free_path(sun, s.clear));
+      continue;
+    }
+    sum += eroded(q, s.dense) * ds;
+    t += ds;
+  }
+  return sum * a.form[1];
+}
+// march.inl ends
 
 void main() {
   uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u;

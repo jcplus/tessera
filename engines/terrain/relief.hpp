@@ -43,12 +43,12 @@ struct ReliefOptions {
   int octaves;
   bool ridged;
   double ribs = 0;  // 0..1: how far frost and falling rock have cut the steep faces
+  double gullies = 0;  // 0..1: how far running water has cut the slopes
   char sea = 0;  // n, s, e or w: the side the sea is on; i: all around; 0: none
 };
-// Ribs and gullies on the steep faces, next to nothing on gentle ground. Each
-// finer set stands on the crests of the one before and leaves the hollows
-// smooth. `size`: metres from one great rib to the next.
-void cut_ribs(std::vector<float>& h, int n, double size, double share, uint32_t seed);
+// Gullies down the slopes of land as it stands, `share` of their full depth.
+// `where`: 0..1 for every cell, or everywhere.
+void cut_gullies(std::vector<float>& h, int n, const GullyForm& form, double share, const std::vector<float>* where = nullptr);
 // Heights of a map cut out of a region twice its size, so that rivers enter
 // it already grown. Without sea the middle of the range is 0; with it the
 // waterline is. `inflow` receives, along the border, the area beyond the map that

@@ -19,6 +19,9 @@
 //          what faces it a metre off, and the way it faces (0: all round);
 //          then its beam, its room, and at 23 where its table of what stands in
 //          its light begins, 0 for none, as in lampshade.hpp
+//   32..35 coastal optical field offset (0: absent), grid side, metres per cell,
+//          model metres per world unit. Each cell: bed, surface, albedo RGB, caustic.
+//          The water transmission coefficients follow the last cell.
 #pragma once
 
 #include <vector>
@@ -26,7 +29,7 @@
 namespace tessera::render {
 
 struct Around {
-  static constexpr int kHead = 32, kWide = 128, kHigh = 32, kLamps = 16;
+  static constexpr int kHead = 36, kWide = 128, kHigh = 32, kLamps = 16;
   std::vector<float> q = std::vector<float>(kHead, 0.f);
 };
 

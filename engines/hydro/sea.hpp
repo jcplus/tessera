@@ -40,6 +40,19 @@ double typical_fetch(double speed);     // metres
 double measured_slope(double speed);    // mean square slope of a clean sea
 double whitecap_cover(double speed);    // share of the surface
 
+// Metres of water the wind has blown over when it comes to a place, for every
+// `step`-th sample of the map: the upwind reaches within 42 degrees of the wind
+// weighed by how far they lie off it, so that a headland shelters the bay
+// behind it and the sea wraps round its end. `beyond`: metres of water upwind
+// of the border, by whether the cell there is sea.
+struct WindReach {
+  int n = 0, step = 1;
+  std::vector<float> metres;
+  double most[2] = {0, 0};  // on inland water, on the sea
+  double at(double x, double z) const;
+};
+WindReach wind_reach(int n, const std::vector<float>& depth, const std::vector<float>* sea, double toward, const double beyond[2]);
+
 // The wind sea as height and sideways shift of the surface, from inverse
 // Fourier transforms over two tiles of unlike size and direction.
 class WindSea {

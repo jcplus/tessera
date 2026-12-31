@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 layout(local_size_x=64) in;
 layout(std430,binding=0) readonly buffer Vertices { float v[]; };
 layout(std430,binding=1) readonly buffer Instances { vec4 inst[]; };
@@ -180,7 +181,7 @@ float forward(float mu, float g) { return (1 - g * g) / pow(max(1 + g * g - 2 * 
 vec4 mist(vec3 eye, vec3 ray, float len, vec3 sun) {
   int n = int(around[4]);
   if (n == 0) return vec4(0, 0, 0, 1);
-  float high = around[6] + 3, from = 0, to = len;
+  float high = around[6] + 7.5, from = 0, to = len;
   if (ray.y > 1e-5) to = min(to, (high - eye.y) / ray.y);
   else if (eye.y > high) {
     if (ray.y > -1e-5) return vec4(0, 0, 0, 1);
@@ -214,14 +215,15 @@ vec4 mist(vec3 eye, vec3 ray, float len, vec3 sun) {
     float thick = around[k + 1] * a + around[k + 5] * b + around[m + 1] * c + around[m + 5] * d;
     float lit = around[k + 2] * a + around[k + 6] * b + around[m + 2] * c + around[m + 6] * d;
     float land = around[k + 3] * a + around[k + 7] * b + around[m + 3] * c + around[m + 7] * d;
-    if (thick <= 0 || p.y > top + 3) continue;
+    if (thick <= 0 || p.y > top + 7.5) continue;
     float out_x = max(max(-p.x, p.x - wide), 0.0), out_z = max(max(-p.z, p.z - wide), 0.0);
     thick = thick * (1 - smoothstep(0.0, rim, sqrt(out_x * out_x + out_z * out_z))) * smoothstep(-4.0, -1.0, p.y - land);
-    // Its upper side is heaped by the air that drags over it.
+    // Its upper side is heaped by the air that drags over it. It lies in broad
+    // pools, deeper and thinner by turns, and frays where it is thin.
     vec3 s = vec3(p.x - around[11], p.y * 2.2, p.z - around[12]);
-    float lump = 0.65 * lumpy(s * 0.036) + 0.35 * lumpy(s * 0.12);
-    float below = top + (lump - 0.5) * 5 - p.y;
-    float dense = thick * smoothstep(-0.8, 1.8, below) * (0.4 + 1.2 * lump);
+    float pool = lumpy(s * 0.0105), lump = 0.65 * lumpy(s * 0.036) + 0.35 * lumpy(s * 0.12);
+    float below = top + (lump - 0.5) * 5 + (pool - 0.4) * min(0.6 * max(top - land, 0.0), 9.0) - p.y;
+    float dense = thick * smoothstep(-0.8, 1.8, below) * (0.4 + 1.2 * lump) * (0.75 + 0.6 * smoothstep(0.25, 0.75, pool + 0.35 * (lump - 0.5)));
     if (dense <= 0) continue;
     float over = dense * max(below, 0.0), tau = over / max(sun.y, 0.2);
     float direct = lit * lobe * (0.6 * exp(-tau) + 0.4 * exp(-0.25 * tau)), soft = 0.45 + 0.55 * exp(-0.3 * over);
@@ -640,6 +642,84 @@ vec3 surface_light(vec3 pigment, vec4 mat, vec3 n, vec3 v, vec3 sun, vec3 beam, 
   }
   return c + reflected(pigment, mat, n, v, sun) * beam;
 }
+
+// Loose dry matter: sand that the wind has combed, snow that it has pressed.
+// A fold is a train of ripples, x its height and y its slope along the wind:
+// long and hollow to windward, short and steep to leeward. `blur` is how far
+// a pixel reaches in radians; the crests round off with it.
+vec2 fold(float phase, float blur) {
+  float s = sin(phase), c = cos(phase), soft = blur * blur, crest = sqrt(1.005 - c + soft);
+  return vec2(sqrt(0.82 + soft) - crest - 0.37 * s, -0.5 * s / crest - 0.37 * c);
+}
+// The normal of the ground at p with the ripples too small for its mesh, and
+// how much lighter or darker they leave it. `loose` is the share of such matter,
+// `snow` how much of it is snow. The wind forms them across itself; where it
+// turns, crests of two neighbouring directions run into each other and fork.
+vec4 combed(vec3 p, vec3 n, vec3 view, float away, float loose, float snow) {
+  float foot = away * around[27] / sqrt(max(dot(n, view), 0.05));
+  float broad = 1 - smoothstep(0.10, 0.42, foot), fine = 1 - smoothstep(0.012, 0.055, foot);
+  // On a steep face the grains slide, and nothing is combed into it.
+  float much = loose * smoothstep(0.72, 0.86, n.y);
+  if (much * broad <= 0) return vec4(n.x, n.y, n.z, 0);
+  float part = 0.39269908, turn = around[15] / part + 0.5, near = floor(turn);
+  float bank = lumpy(p * 0.37) - 0.5, bow = lumpy(p * 0.83 + vec3(17, 5, 31)) - 0.5, curl = lumpy(p * 2.9) - 0.5;
+  float share = smoothstep(-0.12, 0.12, (turn - near - 0.5) * 1.3 + bow * 0.9 + curl * 0.25);
+  float ax = cos((near - 0.5) * part), az = sin((near - 0.5) * part), bx = cos((near + 0.5) * part), bz = sin((near + 0.5) * part);
+  // Part of what snow sends back comes off single crystals, see glitter.
+  float dx = mix(ax, bx, share), dz = mix(az, bz, share), sx = 0, sz = 0, tone = -0.16 * snow;
+  // Folds of a metre and more under all.
+  vec2 drift = fold(2.3 * ((ax + bx) * p.x + (az + bz) * p.z) + 7 * bank + 3 * bow, 4.6 * foot);
+  float lies = broad * (0.35 + 0.65 * smoothstep(-0.2, 0.2, bank)) * mix(0.10, 0.07, snow);
+  sx += lies * drift.y * dx;
+  sz += lies * drift.y * dz;
+  tone += lies * 0.55 * drift.x;
+  if (fine > 0) {
+    // Ripples a hand wide, two trains of them mixed as waves are.
+    float warp = 5.5 * bow + 2.6 * curl, one = 41 * (ax * p.x + az * p.z) + warp, two = 41 * (bx * p.x + bz * p.z) + warp + 3 * bank;
+    float c = mix(cos(one), cos(two), share), s = mix(sin(one), sin(two), share), power = c * c + s * s, even = 1 / sqrt(0.008 + 0.992 * power);
+    float soft = 1681 * foot * foot, crest = sqrt(max(1.006 - c * even, 0.0) + soft);
+    float rip = fine * (0.35 + 0.65 * power) * (0.45 + 0.55 * smoothstep(-0.3, 0.15, bank + 0.5 * curl)) * (1 - 0.94 * snow);
+    float slope = rip * 0.27 * (-0.5 * s * even / crest - 0.34 * c * even);
+    sx += slope * dx;
+    sz += slope * dz;
+    tone += rip * 0.085 * (sqrt(0.82 + soft) - crest - 0.34 * s * even);
+    // Grains, finer than which all runs into one.
+    float bits = 1 - smoothstep(0.002, 0.012, foot);
+    if (bits > 0) tone += bits * mix(0.16, 0.05, snow) * (lumpy(p * 210.0) - 0.5 + 0.6 * (lumpy(p * 97.0) - 0.5));
+  }
+  float keep = much / sqrt(1 + 2.8 * (sx * sx + sz * sz));
+  vec3 up = normalize(vec3(n.x - sx * keep * n.y, n.y, n.z - sz * keep * n.y));
+  return vec4(up.x, up.y, up.z, tone * much);
+}
+// Light that the faces of ice crystals throw at the eye, for sunlight of one:
+// each cell holds one crystal, turned its own way for good, so that single
+// ones light up and go out as the eye moves. A spot smaller than a pixel is
+// spread over it and as much weaker.
+float crystals(vec3 p, vec3 middle, float cells, float foot) {
+  float wide = foot * cells;
+  if (wide >= 0.8) return 0;
+  // Askew, or level ground could run along the walls of the cells.
+  float x = p.x * cells, y = (p.y + 0.31 * p.x + 0.17 * p.z) * cells, z = p.z * cells, fx = floor(x), fy = floor(y), fz = floor(z);
+  float a = lattice(int(fx), int(fy), int(fz)), b = fract(a * 409.0), c = fract(a * 6229.0), d = fract(a * 91127.0);
+  vec3 off = vec3(x - fx - 0.5 - 0.43 * (b - 0.5), y - fy - 0.5 - 0.43 * (c - 0.5), z - fz - 0.5 - 0.43 * (a - 0.5));
+  vec3 face = vec3(a - 0.5, b - 0.5, c - 0.5);
+  float turned = abs(dot(face, middle)) / sqrt(max(dot(face, face), 1e-6)), size = 0.132 + 0.097 * d, area = size * size;
+  float spread = min(0.078, area + 0.55 * wide * wide), spot = 1 - smoothstep(0, spread, dot(off, off));
+  spot *= mix(0.28 + 2.16 * spot * spot, 1, smoothstep(0.04, 0.2, wide));
+  return pow(turned, 21.0) * spot * area / spread * (1 - smoothstep(0.4, 0.8, wide));
+}
+// `cloud` is the share of sunlight let down; what comes through cloud is spread
+// out and makes no sparks.
+float glitter(vec3 p, vec3 n, vec3 view, vec3 sun, float away, float cloud) {
+  float foot = away * around[27] / sqrt(max(dot(n, view), 0.05));
+  vec3 middle = normalize(view + sun);
+  // From farther off only the greater crystals tell; sizes pass into each other.
+  float level = clamp(log(0.25 / max(foot, 1e-6)) * 1.442695, 1.0, 7.5), whole = floor(level), cells = exp2(whole);
+  float far = 1 - smoothstep(0.03, 0.16, foot);
+  return 40 * far * smoothstep(0.55, 0.95, cloud) * sqrt(max(0.0, dot(n, sun))) * mix(crystals(p, middle, cells, foot), crystals(p, middle, cells * 2, foot), level - whole);
+}
+// How much of loose matter of a colour is snow: sand holds back the blue.
+float snowy(vec3 own) { return smoothstep(0.55, 0.8, own.z / max(own.x, 1e-3)); }
 // surface.inl ends
 #endif
 
@@ -658,6 +738,16 @@ void corners(uint tri, out uint first, out uint instId, out vec3 wp[3], out vec4
 }
 
 #ifdef PASS_SHADE
+#define COAST_FN
+#define O3 vec3
+#define O4 vec4
+#define OPT_ARGS
+#define OPT_PASS
+#define OPTICS around
+#define OPT_RIPPLES ripples(p.xz*(4.f*model),.04f)
+#define OPT_SKY sky_seen(normalize(refl))
+#include "coastal_appearance.inl"
+
 vec3 seen(uint tri, vec2 pixel) {
   uint first, instId;
   vec3 wp[3];
@@ -685,14 +775,31 @@ vec3 seen(uint tri, vec2 pixel) {
   // whatever hides the sky. In shadow only what the sky gave is left of it.
   Map o       = u.open;
   float rows[16] = float[](o.x.x,o.x.y,o.x.z,o.x.w,o.y.x,o.y.y,o.y.z,o.y.w,o.z.x,o.z.y,o.z.z,o.z.w,o.info.x,o.info.y,o.info.z,o.info.w);
-  float sees  = skylit(at,n), cloud = cloudlit(at);
-  float shade = dot(n,u.sun.xyz) > 0.0 ? sunlit(at,n) : 0.0;
-  vec3 direct = u.sunc.rgb*(max(0.0,u.sun.y)*0.95*cloud), dim = u.sky.rgb*0.434;
-  vec3 thrown = u.ground.rgb*(dim+direct*glow(rows,at,n))/max(dim+direct,vec3(1e-6))*min(0.5+0.5*own/vec3(0.27,0.24,0.20),vec3(1.0));
-  vec3 color  = surface_light(own,mat,n,normalize(view),u.sun.xyz,u.sunc.rgb*(0.95*shade*cloud),u.sky.rgb,thrown,sees,lamplight(rows,at,n));
-  vec3 film   = vec3(v[first*14u+9u],v[(first+1u)*14u+9u],v[(first+2u)*14u+9u]);
-  vec4 wet    = shine(rows,at,n,normalize(view),length(view),dot(film,w)+r2.w,u.sun.xyz,u.sunc.rgb*(shade*cloud),u.ground.rgb*0.3+direct*0.06);
-  color       = (mix(color*wet.w+wet.rgb,far,f3)*fog.w+fog.rgb)*u.eye.w;
+  vec3 film = vec3(v[first*14u+9u],v[(first+1u)*14u+9u],v[(first+2u)*14u+9u]);
+  float water = dot(film,w)+r2.w, loose = min(-water*2.5,1.0), snow = 0.0;
+  vec3 V = normalize(view);
+  if (loose > 0.02) {
+    snow = snowy(own);
+    vec4 fine = combed(at,n,V,length(view),loose,snow);
+    n = fine.xyz;
+    own *= 1.0+fine.w;
+  }
+  float cloud = cloudlit(at), shade = dot(n,u.sun.xyz) > 0.0 ? sunlit(at,n) : 0.0;
+  vec4 optical = vec4(0);
+  if (water >= 1.54 && around[32] != 0) {
+    optical = coast_shade(at,n,V,water,u.sun.xyz,u.sunc.rgb*(shade*cloud),u.sky.rgb);
+  }
+  vec3 color = optical.rgb;
+  if (optical.a == 0) {
+    float sees = skylit(at,n);
+    vec3 direct = u.sunc.rgb*(max(0.0,u.sun.y)*0.95*cloud), dim = u.sky.rgb*0.434;
+    vec3 thrown = u.ground.rgb*(dim+direct*glow(rows,at,n))/max(dim+direct,vec3(1e-6))*min(0.5+0.5*own/vec3(0.27,0.24,0.20),vec3(1.0));
+    color = surface_light(own,mat,n,V,u.sun.xyz,u.sunc.rgb*(0.95*shade*cloud),u.sky.rgb,thrown,sees,lamplight(rows,at,n));
+    vec4 wet = shine(rows,at,n,V,length(view),water,u.sun.xyz,u.sunc.rgb*(shade*cloud),u.ground.rgb*0.3+direct*0.06);
+    color = color*wet.w+wet.rgb;
+    if (loose > 0.02 && snow*shade > 0.0) color += u.sunc.rgb*(loose*snow*shade*cloud*glitter(at,n,V,u.sun.xyz,length(view),cloud));
+  }
+  color = (mix(color,far,f3)*fog.w+fog.rgb)*u.eye.w;
   return pow(clamp(color,0.0,1.0),vec3(1.0/2.2));
 }
 #endif

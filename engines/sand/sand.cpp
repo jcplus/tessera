@@ -208,6 +208,8 @@ class Sand : public Engine {
     o["reset"] = op_spec("Turn all sand into solid ground; the surface stays.", Json());
     o["lay"] = op_spec("Make the top of the ground sand. The surface stays as it is.",
                        Json::parse(R"({"where":"shore|all|region; shore is the default without a region","circle":"{x,z,r}","path":"[[x,z],...] closed, or with radius a band along it","radius":"half width of a band, metres","depth":"metres of sand, 0..50, default 2; 0 takes the layer away","band":"shore: metres above the sea that still are beach, 0..20, default 2.5","packing":"-1 stamped .. 0 as it grew .. 1 just poured, default 0"})"));
+    o["dunes"] = op_spec("Heap dry sand into dunes that lie across the wind: long slopes to windward, slip faces at the slope of rest to leeward, their ridges bent and broken into tongues. Comes on top of the ground.",
+                         Json::parse(R"({"height":"metres from the floor to the highest crests, 0.5..40, default length/14; at most length/6","length":"metres from crest to crest, 12..400, default 60","wind":"degrees the wind blows to, 0 = +x, 90 = +z; default the wind of the weather, else 0","cover":"share of the ground that dunes hold, 0..1, default 0.7; the rest is a thin sheet","sheet":"metres of sand between them, 0..5, default 0.3","circle":"{x,z,r}","path":"[[x,z],...] closed, or with radius a band along it; default the whole map","radius":"half width of a band, metres","seed":"default 1"})"));
     o["pour"] = op_spec("Pour sand: it fills the ground up to a heap that rests at its own slope.", Json::parse(R"({"x":"metres","z":"metres","volume":"cubic metres, 0..100000, default 5","radius":"width of the stream, 0.5..30, default 1","moisture":"0 dry .. 1 soaked, default 0.05"})"));
     o["dig"] = op_spec("Dig sand out. The walls stand as steep as the sand they lay bare, so a deeper hole is a wider one; returns the volume that came out.", Json::parse(R"({"x":"metres","z":"metres","volume":"cubic metres, 0..100000, default 2","radius":"of the floor, 0.5..30, default 1.5"})"));
     o["press"] = op_spec("Stamp or loosen the surface.", Json::parse(R"({"x":"metres","z":"metres","radius":"0.5..100, default 2","packing":"-1..1, default -1"})"));
@@ -227,6 +229,7 @@ class Sand : public Engine {
       return Json::object();
     }
     if (op == "lay") return lay(ctx, a);
+    if (op == "dunes") return dunes(ctx, a);
     if (op == "flow") {
       const double pace = a.num("pace", 1);
       if (!(pace >= 0 && pace <= 1000)) throw Error("pace must be 0..1000");
@@ -449,6 +452,94 @@ class Sand : public Engine {
     if (!fresh) return;
     settle_table(ctx);
     for (size_t k = 0; k < g.h.size(); ++k) g.table[k] = rest_[k], g.wet[k] = float(surface_moisture(g.h[k] - g.table[k]));
+  }
+
+  Json dunes(Context& ctx, const Json& a) {
+    if (!ctx.find("terrain.height")) throw Error("sand needs terrain.height");
+    const int n = ctx.n;
+    const double length = a.num("length", 60), height = a.num("height", length / 14), cover = a.num("cover", .7), sheet = a.num("sheet", .3), seed = a.num("seed", 1);
+    if (!(length >= 12 && length <= 400)) throw Error("length must be 12..400");
+    if (!(height >= .5 && height <= 40)) throw Error("height must be 0.5..40");
+    if (height > length / 6 + 1e-9) throw Error("dunes stand at most a sixth of their length high");
+    if (!(cover >= 0 && cover <= 1)) throw Error("cover must be 0..1");
+    if (!(sheet >= 0 && sheet <= 5)) throw Error("sheet must be 0..5");
+    if (!(std::abs(seed) <= 1e9)) throw Error("seed out of range");
+    double wx = 1, wz = 0;
+    if (a.has("wind")) {
+      const double deg = a.num("wind", 0);
+      if (!(std::abs(deg) <= 3600)) throw Error("wind must be an angle in degrees");
+      wx = std::cos(deg * M_PI / 180), wz = std::sin(deg * M_PI / 180);
+    } else if (const Channel* wind = ctx.find("weather.wind"); wind && wind->comps == 2 && !wind->data.empty()) {
+      double x = 0, z = 0;
+      for (size_t k = 0; k + 1 < wind->data.size(); k += 2) x += wind->data[k], z += wind->data[k + 1];
+      if (const double l = std::hypot(x, z); l > 1e-3 * double(wind->data.size())) wx = x / l, wz = z / l;
+    }
+    std::vector<float> share(size_t(n) * n, 1);
+    if (a.has("circle") || a.has("path")) {
+      std::fill(share.begin(), share.end(), 0.f);
+      for (const auto& c : read_area(n, a, 4)) share[c.k] = float(eased((c.d + .5) / (.4 * length)));  // runs out towards the rim
+    }
+    if (const Channel* water = ctx.find("hydro.depth"); water && water->n == n)
+      for (size_t k = 0; k < share.size(); ++k)
+        if (water->data[k] > .05f) share[k] = 0;
+    start(ctx);
+    Ground g(ctx);
+    // A slip face as steep as dry sand rests, a little less so that it stays.
+    const double rest = .94 * kRepose, salt = std::fmod(seed, 1000.) * 7.31;
+    // Height, 0..1, of a train of ridges `size` high where its phase is `at`
+    // cycles and runs `fast` cycles a metre.
+    const auto ridge = [&](double at, double fast, double size) {
+      const double t = at - std::floor(at), lee = clamp(size * fast / rest, .02, .6), windward = 1 - lee;
+      if (t > windward) return (1 - t) / lee;
+      const double u = t / windward;  // hollow at its foot, straight and then round at its top
+      return u * (.55 + u * (1.35 - .9 * u));
+    };
+    double added = 0, tallest = 0;
+    int cells = 0;
+    for (int k = 0; k < n * n; ++k) {
+      if (!share[k]) continue;
+      const double x = k % n, z = k / n, along = x * wx + z * wz;
+      const Knoll bank = knolls({x / (4.2 * length), salt, z / (4.2 * length)}), bend = knolls({x / (1.04 * length), salt + 40, z / (1.04 * length)});
+      const auto speed = [&](double base, double b, double c) {
+        const double gx = base * wx + b * bank.slope.x / (4.2 * length) + c * bend.slope.x / (1.04 * length), gz = base * wz + b * bank.slope.z / (4.2 * length) + c * bend.slope.z / (1.04 * length);
+        return std::hypot(gx, gz);
+      };
+      const double held = eased((cover * 1.7 - .85 + bank.value + .61 * bend.value) / .6 + .5) * share[k];
+      const double big = height * held, small = .16 * height * held * (.5 + .5 * bend.value);
+      const double dune = ridge(along / length + 1.24 * bank.value + .27 * bend.value, speed(1 / length, 1.24, .27), big);
+      // Drifts ride up the windward side of the dunes and never over the crest.
+      const double drift = small > .02 ? ridge(3.4 * along / length + 2.5 * bank.value + .92 * bend.value, speed(3.4 / length, 2.5, .92), small) * (1 - dune) * std::min(1., 4 * dune) : 0;
+      const double add = sheet * share[k] + big * dune + small * drift;
+      if (add <= 1e-4) continue;
+      g.wet[k] = float(std::min<double>(g.wet[k], .02 + g.wet[k] * std::exp(-add / kSkin)));
+      g.pack[k] = 0;
+      g.h[k] += float(add), g.deep[k] += float(add), seen_[k] = g.h[k];
+      added += add, tallest = std::max(tallest, add), ++cells;
+    }
+    // Where ridges bend sharply or meet, what stands too steep slides at once.
+    std::vector<float> moved(g.h.size());
+    for (int pass = 0; pass < 400; ++pass) {
+      std::fill(moved.begin(), moved.end(), 0.f);
+      bool slid = false;
+      for (int k = 0; k < n * n; ++k) {
+        if (g.deep[k] < kSome) continue;
+        const int x = k % n, z = k / n;
+        const auto lower = [&](int back, int on) { return back >= 0 && (on < 0 || g.h[back] < g.h[on]) ? back : on; };
+        const int i = lower(x > 0 ? k - 1 : -1, x < n - 1 ? k + 1 : -1), j = lower(z > 0 ? k - n : -1, z < n - 1 ? k + n : -1);
+        const double a_x = std::max(0.f, g.h[k] - g.h[i]), a_z = std::max(0.f, g.h[k] - g.h[j]), fall = std::hypot(a_x, a_z);
+        if (fall <= rest * 1.01) continue;
+        const double go = std::min(1., g.deep[k] / (.4 * (fall - rest))) * .2 * (fall - rest) / fall;
+        moved[i] += float(go * a_x), moved[j] += float(go * a_z), moved[k] -= float(go * (a_x + a_z)), slid = true;
+      }
+      if (!slid) break;
+      for (size_t k = 0; k < moved.size(); ++k)
+        if (moved[k]) g.h[k] += moved[k], g.deep[k] = std::max(0.f, g.deep[k] + moved[k]), seen_[k] = g.h[k];
+    }
+    wake_all(ctx);
+    ctx.touch("terrain.height");
+    Json out = Json::object();
+    out["laid"] = cells, out["heaped"] = added, out["tallest"] = tallest, out["wind"] = std::atan2(wz, wx) * 180 / M_PI, out["volume"] = total(g);
+    return out;
   }
 
   // Level at which a shape over or under the ground holds a given volume.

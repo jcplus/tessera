@@ -306,7 +306,8 @@ double wanted_stride(const std::string& gait, double v) {
 }  // namespace
 
 Pace pace_of(const Design& d, double speed) {
-  if (d.type != "equine") throw Error("only an equine body has paces");
+  if (d.type == "hexapod") return hexapod_pace(d, speed);
+  if (d.type != "equine") throw Error("only an equine or hexapod body has paces");
   const double H = d.get("height"), v = speed / std::sqrt(kG * H);
   Pace o;
   o.clip = o.gait = "idle";

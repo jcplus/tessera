@@ -18,6 +18,7 @@ const Kind& kind(const std::string& type) {
   if (type == "medusa") return medusa_kind();
   if (type == "cetacean") return cetacean_kind();
   if (type == "roe") return roe_kind();
+  if (type == "hexapod") return hexapod_kind();
   catalogue().archetype(type);  // throws with the list
   return biped_kind();
 }
@@ -26,8 +27,8 @@ const Catalogue& catalogue() {
   static const Catalogue c = [] {
     Catalogue k;
     k.family = "body";
-    for (const Kind* x : {&biped_kind(), &equine_kind(), &quadruped_kind(), &winged_kind(), &finned_kind(), &larva_kind(), &medusa_kind(), &cetacean_kind(), &roe_kind()}) k.types.push_back(x->spec);
-    k.follow = {{"face", "base"}, {"legs", "base"}, {"fins", "base"}, {"sleeves", "shirt"}};
+    for (const Kind* x : {&biped_kind(), &equine_kind(), &quadruped_kind(), &winged_kind(), &finned_kind(), &larva_kind(), &medusa_kind(), &cetacean_kind(), &roe_kind(), &hexapod_kind()}) k.types.push_back(x->spec);
+    k.follow = {{"face", "base"}, {"legs", "base"}, {"fins", "base"}, {"head", "base"}, {"abdomen", "base"}, {"sleeves", "shirt"}};
     k.patterns = {"none", "stripes", "spots", "patches"};
     k.presets = {
       {"man", "biped", {}, {}, "none"},
@@ -77,6 +78,14 @@ const Catalogue& catalogue() {
       {"bio_whale_young", "cetacean", {{"length", 34}, {"girth", .215}, {"calf", .5}, {"fins", .27}, {"number", 7}}, {}, "none"},
       {"bio_whale_calf", "cetacean", {{"length", 12}, {"girth", .235}, {"calf", 1}, {"fins", .24}, {"number", 12}}, {{"base", 0x59636f}}, "none"},
       {"silk_egg", "roe", {}, {}, "none"},
+      {"ant", "hexapod", {{"length", .012}}, {}, "none"},
+      {"giant_ant", "hexapod", {}, {}, "none"},
+      {"beetle", "hexapod", {{"length", .03}, {"stand", .20}, {"head", .15}, {"head_girth", .26}, {"thorax", .25}, {"thorax_girth", .43}, {"abdomen_girth", .56}, {"waist", .1}, {"flat", .8}, {"droop", .03}, {"cases", 1}, {"legs", .78}, {"leg_girth", .025}, {"jaws", .07}, {"feelers", .24}, {"eyes", .024}},
+       {{"base", 0x1d3b2c}, {"abdomen", 0x22503a}, {"legs", 0x1a1c18}, {"joints", 0x14120f}, {"belly", 0x1a1814}}, "none"},
+      {"giant_beetle", "hexapod", {{"length", 2.2}, {"stand", .20}, {"head", .15}, {"head_girth", .24}, {"thorax", .25}, {"thorax_girth", .43}, {"abdomen_girth", .56}, {"waist", .1}, {"flat", .8}, {"droop", .03}, {"cases", 1}, {"legs", .78}, {"leg_girth", .030}, {"jaws", .28}, {"feelers", .24}, {"eyes", .022}},
+       {{"base", 0x2a1c16}, {"abdomen", 0x4a2417}, {"legs", 0x1c1512}, {"joints", 0x120e0c}, {"belly", 0x1c1512}}, "none"},
+      {"cricket", "hexapod", {{"length", .025}, {"stand", .20}, {"head", .17}, {"head_girth", .22}, {"thorax", .26}, {"thorax_girth", .22}, {"abdomen_girth", .24}, {"waist", .15}, {"flat", 0}, {"droop", .08}, {"plates", 7}, {"legs", 1.05}, {"jump", 1}, {"jaws", .04}, {"feelers", .95}, {"eyes", .032}},
+       {{"base", 0x6b4a26}, {"abdomen", 0x7c5a30}, {"legs", 0x6b4a26}, {"joints", 0x3a2817}, {"belly", 0x9b7b4c}, {"accent", 0x2e1e12}}, "stripes"},
       {"carp", "finned", {{"length", .5}, {"depth", .32}, {"width", .15}, {"tail", .22}, {"fins", .14}},
        {{"base", 0xb08a3c}, {"belly", 0xe3d3a6}, {"accent", 0x7d5f24}}, "none"},
 };

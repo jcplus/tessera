@@ -33,7 +33,7 @@ static inline float forward(float mu, float g) { return (1 - g * g) / pow(max(1 
 static inline float4 mist(device const float* q, float3 eye, float3 ray, float len, float3 sun) {
   int n = int(q[4]);
   if (n == 0) return float4(0, 0, 0, 1);
-  float high = q[6] + 3, from = 0, to = len;
+  float high = q[6] + 7.5f, from = 0, to = len;
   if (ray.y > 1e-5f) to = min(to, (high - eye.y) / ray.y);
   else if (eye.y > high) {
     if (ray.y > -1e-5f) return float4(0, 0, 0, 1);
@@ -67,14 +67,15 @@ static inline float4 mist(device const float* q, float3 eye, float3 ray, float l
     float thick = q[k + 1] * a + q[k + 5] * b + q[m + 1] * c + q[m + 5] * d;
     float lit = q[k + 2] * a + q[k + 6] * b + q[m + 2] * c + q[m + 6] * d;
     float land = q[k + 3] * a + q[k + 7] * b + q[m + 3] * c + q[m + 7] * d;
-    if (thick <= 0 || p.y > top + 3) continue;
+    if (thick <= 0 || p.y > top + 7.5f) continue;
     float out_x = max(max(-p.x, p.x - wide), 0.f), out_z = max(max(-p.z, p.z - wide), 0.f);
     thick = thick * (1 - smoothstep(0.f, rim, sqrt(out_x * out_x + out_z * out_z))) * smoothstep(-4.f, -1.f, p.y - land);
-    // Its upper side is heaped by the air that drags over it.
+    // Its upper side is heaped by the air that drags over it. It lies in broad
+    // pools, deeper and thinner by turns, and frays where it is thin.
     float3 s = float3(p.x - q[11], p.y * 2.2f, p.z - q[12]);
-    float lump = .65f * lumpy(s * .036f) + .35f * lumpy(s * .12f);
-    float below = top + (lump - .5f) * 5 - p.y;
-    float dense = thick * smoothstep(-.8f, 1.8f, below) * (.4f + 1.2f * lump);
+    float pool = lumpy(s * .0105f), lump = .65f * lumpy(s * .036f) + .35f * lumpy(s * .12f);
+    float below = top + (lump - .5f) * 5 + (pool - .4f) * min(.6f * max(top - land, 0.f), 9.f) - p.y;
+    float dense = thick * smoothstep(-.8f, 1.8f, below) * (.4f + 1.2f * lump) * (.75f + .6f * smoothstep(.25f, .75f, pool + .35f * (lump - .5f)));
     if (dense <= 0) continue;
     float over = dense * max(below, 0.f), tau = over / max(sun.y, .2f);
     float direct = lit * lobe * (.6f * exp(-tau) + .4f * exp(-.25f * tau)), soft = .45f + .55f * exp(-.3f * over);
@@ -493,4 +494,82 @@ static inline float3 surface_light(device const float* q, float3 pigment, float4
   }
   return c + reflected(q, pigment, mat, n, v, sun) * beam;
 }
+
+// Loose dry matter: sand that the wind has combed, snow that it has pressed.
+// A fold is a train of ripples, x its height and y its slope along the wind:
+// long and hollow to windward, short and steep to leeward. `blur` is how far
+// a pixel reaches in radians; the crests round off with it.
+static inline float2 fold(float phase, float blur) {
+  float s = sin(phase), c = cos(phase), soft = blur * blur, crest = sqrt(1.005f - c + soft);
+  return float2(sqrt(.82f + soft) - crest - .37f * s, -.5f * s / crest - .37f * c);
+}
+// The normal of the ground at p with the ripples too small for its mesh, and
+// how much lighter or darker they leave it. `loose` is the share of such matter,
+// `snow` how much of it is snow. The wind forms them across itself; where it
+// turns, crests of two neighbouring directions run into each other and fork.
+static inline float4 combed(device const float* q, float3 p, float3 n, float3 view, float away, float loose, float snow) {
+  float foot = away * q[27] / sqrt(max(dot(n, view), .05f));
+  float broad = 1 - smoothstep(.10f, .42f, foot), fine = 1 - smoothstep(.012f, .055f, foot);
+  // On a steep face the grains slide, and nothing is combed into it.
+  float much = loose * smoothstep(.72f, .86f, n.y);
+  if (much * broad <= 0) return float4(n.x, n.y, n.z, 0);
+  float part = .39269908f, turn = q[15] / part + .5f, near = floor(turn);
+  float bank = lumpy(p * .37f) - .5f, bow = lumpy(p * .83f + float3(17, 5, 31)) - .5f, curl = lumpy(p * 2.9f) - .5f;
+  float share = smoothstep(-.12f, .12f, (turn - near - .5f) * 1.3f + bow * .9f + curl * .25f);
+  float ax = cos((near - .5f) * part), az = sin((near - .5f) * part), bx = cos((near + .5f) * part), bz = sin((near + .5f) * part);
+  // Part of what snow sends back comes off single crystals, see glitter.
+  float dx = mix(ax, bx, share), dz = mix(az, bz, share), sx = 0, sz = 0, tone = -.16f * snow;
+  // Folds of a metre and more under all.
+  float2 drift = fold(2.3f * ((ax + bx) * p.x + (az + bz) * p.z) + 7 * bank + 3 * bow, 4.6f * foot);
+  float lies = broad * (.35f + .65f * smoothstep(-.2f, .2f, bank)) * mix(.10f, .07f, snow);
+  sx += lies * drift.y * dx;
+  sz += lies * drift.y * dz;
+  tone += lies * .55f * drift.x;
+  if (fine > 0) {
+    // Ripples a hand wide, two trains of them mixed as waves are.
+    float warp = 5.5f * bow + 2.6f * curl, one = 41 * (ax * p.x + az * p.z) + warp, two = 41 * (bx * p.x + bz * p.z) + warp + 3 * bank;
+    float c = mix(cos(one), cos(two), share), s = mix(sin(one), sin(two), share), power = c * c + s * s, even = 1 / sqrt(.008f + .992f * power);
+    float soft = 1681 * foot * foot, crest = sqrt(max(1.006f - c * even, 0.f) + soft);
+    float rip = fine * (.35f + .65f * power) * (.45f + .55f * smoothstep(-.3f, .15f, bank + .5f * curl)) * (1 - .94f * snow);
+    float slope = rip * .27f * (-.5f * s * even / crest - .34f * c * even);
+    sx += slope * dx;
+    sz += slope * dz;
+    tone += rip * .085f * (sqrt(.82f + soft) - crest - .34f * s * even);
+    // Grains, finer than which all runs into one.
+    float bits = 1 - smoothstep(.002f, .012f, foot);
+    if (bits > 0) tone += bits * mix(.16f, .05f, snow) * (lumpy(p * 210.f) - .5f + .6f * (lumpy(p * 97.f) - .5f));
+  }
+  float keep = much / sqrt(1 + 2.8f * (sx * sx + sz * sz));
+  float3 up = normalize(float3(n.x - sx * keep * n.y, n.y, n.z - sz * keep * n.y));
+  return float4(up.x, up.y, up.z, tone * much);
+}
+// Light that the faces of ice crystals throw at the eye, for sunlight of one:
+// each cell holds one crystal, turned its own way for good, so that single
+// ones light up and go out as the eye moves. A spot smaller than a pixel is
+// spread over it and as much weaker.
+static inline float crystals(float3 p, float3 middle, float cells, float foot) {
+  float wide = foot * cells;
+  if (wide >= .8f) return 0;
+  // Askew, or level ground could run along the walls of the cells.
+  float x = p.x * cells, y = (p.y + .31f * p.x + .17f * p.z) * cells, z = p.z * cells, fx = floor(x), fy = floor(y), fz = floor(z);
+  float a = lattice(int(fx), int(fy), int(fz)), b = fract(a * 409.f), c = fract(a * 6229.f), d = fract(a * 91127.f);
+  float3 off = float3(x - fx - .5f - .43f * (b - .5f), y - fy - .5f - .43f * (c - .5f), z - fz - .5f - .43f * (a - .5f));
+  float3 face = float3(a - .5f, b - .5f, c - .5f);
+  float turned = abs(dot(face, middle)) / sqrt(max(dot(face, face), 1e-6f)), size = .132f + .097f * d, area = size * size;
+  float spread = min(.078f, area + .55f * wide * wide), spot = 1 - smoothstep(0, spread, dot(off, off));
+  spot *= mix(.28f + 2.16f * spot * spot, 1, smoothstep(.04f, .2f, wide));
+  return pow(turned, 21.f) * spot * area / spread * (1 - smoothstep(.4f, .8f, wide));
+}
+// `cloud` is the share of sunlight let down; what comes through cloud is spread
+// out and makes no sparks.
+static inline float glitter(device const float* q, float3 p, float3 n, float3 view, float3 sun, float away, float cloud) {
+  float foot = away * q[27] / sqrt(max(dot(n, view), .05f));
+  float3 middle = normalize(view + sun);
+  // From farther off only the greater crystals tell; sizes pass into each other.
+  float level = clamp(log(.25f / max(foot, 1e-6f)) * 1.442695f, 1.f, 7.5f), whole = floor(level), cells = exp2(whole);
+  float far = 1 - smoothstep(.03f, .16f, foot);
+  return 40 * far * smoothstep(.55f, .95f, cloud) * sqrt(max(0.f, dot(n, sun))) * mix(crystals(p, middle, cells, foot), crystals(p, middle, cells * 2, foot), level - whole);
+}
+// How much of loose matter of a colour is snow: sand holds back the blue.
+static inline float snowy(float3 own) { return smoothstep(.55f, .8f, own.z / max(own.x, 1e-3f)); }
 )

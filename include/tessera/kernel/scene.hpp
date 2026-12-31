@@ -53,6 +53,7 @@ struct Skin {
 };
 
 constexpr float kOpenWater = 2;
+constexpr float kLoose = .4f;  // how far below 0 the film of loose dry ground goes; shaders hold 1 / kLoose
 constexpr uint32_t kNewVertex = 0xffffffffu;
 
 // How a surface reflects, 0..1 each. Roughness is perceptual: its square is
@@ -72,6 +73,9 @@ struct Mesh {
   std::vector<float> colors;     // linear rgb
   // Water that mirrors the sky, one value a vertex, or none: 0 dry .. 1 a full
   // film on a surface; open water is kOpenWater, down to 1.55 under foam.
+  // Below 0, down to -kLoose, loose dry ground: sand or snow, told apart by colour,
+  // with the ripples of the wind and the glitter of ice that a mesh cannot hold.
+  // From -0.5 down hosts mark surfaces of their own.
   std::vector<float> film;
   // Material of each vertex, four values as in Material, or none: then
   // `material` holds for the whole mesh.

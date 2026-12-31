@@ -39,6 +39,22 @@ def agree(a, b):
     return sum((x - p) * (y - q) for x, y in zip(a, b)) / math.sqrt(sum((x - p) ** 2 for x in a) * sum((y - q) ** 2 for y in b))
 
 
+def in_the_calm(device):
+    """A ship pushed at a steady 4 m/s through still water: how far the sea about it leaves its level, m, and how
+    fast the ship ends up. Its waves must not tower up astern and carry it off."""
+    with open_sea(97, 14, device=device) as w:
+        w.call("weather.set", wind_speed=0)
+        ship = launch(w, position=[48, -.43, 20], velocity=[0, 0, 4])
+        w.call("physics.force", id=ship, force=[0, 0, 14000], turns=True)
+        w.call("simulate", seconds=3, dt=.05)
+        far = 0
+        for _ in range(15):
+            w.call("simulate", seconds=.6, dt=.05)
+            draught = w.channel("physics.hull")[0][::2]
+            far = max(far, max(abs(d + p - 14) for d, p in zip(w.channel("hydro.depth")[0], draught)))
+        return far, record(w, "physics.bodies")[0]["velocity"][2]
+
+
 def aboard(w):
     records = w.call("record")["records"]
     return {r["body"]: r for r in record(w, "hydro.washes")} if "hydro.washes" in records else {}
@@ -129,6 +145,12 @@ def measure():
         Measure("water left on deck when the bow comes up, m3", most, least=5, most=40),
         Measure("share of it still there ten seconds later", rest, most=.3),
     ]
+    for device in ("cpu", "auto"):
+        far, pace = in_the_calm(device)
+        out += [
+            Measure("height of a ship's own waves in still water, %s, m" % device, far, most=1.1),
+            Measure("speed it keeps there, %s, m/s" % device, pace, least=3.2, most=4.5),
+        ]
     for degrees in (0, 90, 180):
         same, wet = under_way(degrees)
         out += [

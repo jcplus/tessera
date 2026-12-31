@@ -50,7 +50,7 @@ double seconds_of(const Design& d, const std::string& clip) {
 }
 
 // Metres that its size is told by.
-double size_of(const Design& d) { return d.type == "medusa" ? d.get("width") : d.type == "larva" || d.type == "cetacean" || d.type == "roe" ? d.get("length") : 1.7; }
+double size_of(const Design& d) { return d.type == "medusa" ? d.get("width") : d.type == "larva" || d.type == "cetacean" || d.type == "roe" || d.type == "hexapod" ? d.get("length") : 1.7; }
 // Seconds from one breath of the machinery in it to the next.
 double breath_of(const Design& d) { return 1.6 * std::sqrt(std::max(4., size_of(d))); }
 

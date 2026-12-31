@@ -1,0 +1,7 @@
+#pragma once
+inline constexpr char kCoastalCaustics[] = R"TESSERA(
+@caustic_source@
+)TESSERA";
+inline constexpr char kCoastalAppearance[] = R"TESSERA(
+@appearance_source@
+)TESSERA";

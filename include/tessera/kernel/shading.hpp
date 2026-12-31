@@ -14,11 +14,13 @@ struct float2 {
   float2(float a, float b) : x(a), y(b) {}
 };
 struct float3 {
-  float x, y, z;
+  float x = 0, y = 0, z = 0;
+  float3() = default;
   float3(float a, float b, float c) : x(a), y(b), z(c) {}
 };
 struct float4 {
-  float x, y, z, w;
+  float x = 0, y = 0, z = 0, w = 0;
+  float4() = default;
   float4(float a, float b, float c, float d) : x(a), y(b), z(c), w(d) {}
 };
 inline float3 operator+(float3 a, float3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }

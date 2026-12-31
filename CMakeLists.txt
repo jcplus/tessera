@@ -33,7 +33,7 @@ if(TESSERA_VULKAN)
   set(spirv "${CMAKE_CURRENT_BINARY_DIR}/pipelines.inc")
   add_custom_command(OUTPUT "${spirv}"
     COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spirv.py" "${TESSERA_GLSLC}" "${spirv}"
-    DEPENDS tools/embed_spirv.py src/kernel/vulkan/probe.comp engines/hydro/transport.comp engines/render/raster.comp engines/render/clouds.comp engines/fire/flow.comp engines/render/smoke.comp engines/hydro/spray.comp engines/hydro/deep.comp engines/sand/sand.comp
+    DEPENDS tools/embed_spirv.py src/kernel/vulkan/probe.comp engines/hydro/transport.comp engines/hydro/coastal.comp engines/hydro/coastal_compute.inl engines/render/raster.comp engines/render/coastal_appearance.inl engines/render/coastal_caustics.comp engines/render/coastal_caustics.inl engines/render/clouds.comp engines/fire/flow.comp engines/render/smoke.comp engines/hydro/spray.comp engines/hydro/deep.comp engines/sand/sand.comp
     VERBATIM)
   list(APPEND KERNEL_SOURCES src/kernel/vulkan/backend.cpp "${spirv}")
 elseif(APPLE AND TESSERA_GPU)
@@ -115,6 +115,38 @@ function(tessera_link target)
   endif()
 endfunction()
 
+# One coastal stencil is shared by the Metal and SPIR-V front ends.
+set(coastal_stencil "${CMAKE_CURRENT_SOURCE_DIR}/engines/hydro/coastal_compute.inl")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${coastal_stencil}")
+file(READ "${coastal_stencil}" coastal_shader)
+configure_file(engines/hydro/coastal_shader.inc.in "${CMAKE_CURRENT_BINARY_DIR}/coastal_shader.inc" @ONLY)
+
+# A local build packages the water model found here; without one the feature stays off.
+set(water_model "${CMAKE_CURRENT_SOURCE_DIR}/build/water-model.json")
+if(EMSCRIPTEN)
+  # Browser builds never contain local model data.
+  set(water_model "${CMAKE_CURRENT_BINARY_DIR}/no-local-water-model.json")
+else()
+  file(GLOB water_model_input CONFIGURE_DEPENDS "${water_model}")
+endif()
+set(water_model_deps "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_water_model.py")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${water_model_input} "${water_model_deps}")
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+execute_process(
+  COMMAND "${Python3_EXECUTABLE}" "${water_model_deps}" "${water_model}" "${CMAKE_CURRENT_BINARY_DIR}/water_model.inc"
+  RESULT_VARIABLE water_model_result)
+if(NOT water_model_result EQUAL 0)
+  message(FATAL_ERROR "Could not package the local water model")
+endif()
+
+foreach(part caustics appearance)
+  set(part_file "${CMAKE_CURRENT_SOURCE_DIR}/engines/render/coastal_${part}.inl")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${part_file}")
+  file(READ "${part_file}" ${part}_source)
+endforeach()
+set(caustic_source "${caustics_source}")
+configure_file(engines/render/coastal_sources.inc.in "${CMAKE_CURRENT_BINARY_DIR}/coastal_sources.inc" @ONLY)
+
 foreach(engine ${TESSERA_ENGINES})
   file(GLOB engine_sources CONFIGURE_DEPENDS engines/${engine}/*.cpp)
   add_library(tessera_engine_${engine} OBJECT ${engine_sources})
@@ -146,8 +178,17 @@ if(EMSCRIPTEN)
     -sEXPORTED_RUNTIME_METHODS=ccall,UTF8ToString,getValue,setValue,stringToNewUTF8,HEAPF32,HEAPU32)
   configure_file(bindings/wasm/host.mjs host.mjs COPYONLY)
   configure_file(bindings/wasm/three.mjs three.mjs COPYONLY)
-  foreach(part live laws styles snow draw post math sheets pace grime)
+  foreach(part live laws styles snow draw post math sheets pace grime water-model coastal-gpu coastal-fields coastal-optics coastal-world)
     configure_file(engines/render/live/${part}.mjs live/${part}.mjs COPYONLY)
+  endforeach()
+  # Keep both browser water modules in the flat live package.
+  foreach(module engines/hydro/live/coastal-transport engines/render/live/default-water)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${module}.mjs")
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/${module}.mjs" water_js)
+    string(REPLACE "../../hydro/live/" "./" water_js "${water_js}")
+    string(REPLACE "../../render/live/" "./" water_js "${water_js}")
+    get_filename_component(water_name "${module}" NAME)
+    file(CONFIGURE OUTPUT "live/${water_name}.mjs" CONTENT "${water_js}" @ONLY)
   endforeach()
   find_program(TESSERA_NODE node NO_CMAKE_FIND_ROOT_PATH)
   if(TESSERA_NODE)

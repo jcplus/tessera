@@ -30,6 +30,7 @@ from stage import SHIP, open_sea, record  # noqa: E402
 parser = argparse.ArgumentParser()
 parser.add_argument("--bin", default=os.path.join(HERE, "..", "build"))
 parser.add_argument("--gpu-check", choices=["metal", "vulkan"], help="run GPU tests only, requiring this backend")
+parser.add_argument("--only", help="run only the tests whose names contain one of these words, comma separated")
 parser.add_argument("--part", default="1/1", help="k/n: every n-th test from the k-th, to run parts side by side")
 options = parser.parse_args()
 PART, PARTS = map(int, options.part.split("/"))
@@ -44,6 +45,8 @@ results = []
 
 def test(fn):
     if options.gpu_check and not fn.__name__.startswith("gpu_"):
+        return fn
+    if options.only and not any(word in fn.__name__ for word in options.only.split(",")):
         return fn
     seen.append(fn)
     if (len(seen) - PART) % PARTS:
@@ -138,6 +141,83 @@ def gpu_matches_cpu():
 
 
 @test
+def coastal_solver_keeps_the_shared_water_surface():
+    n = 17
+    model = [{"i": i, "o": o, "w": [0.] * (i * o), "b": [0.] * o}
+             for i, o in ((18, 28), (28, 28), (28, 6))]
+    # Pass only the normalized left-to-right height jump to the mass output.
+    model[0]["w"][0], model[1]["w"][0], model[2]["w"][0] = 1., 1., -1.
+    with Tessera(size=n, seed=4, device="cpu") as w:
+        assert w.call("hydro.solver")["selection"] == "default"
+        w.call("channel", name="terrain.height", fill=-2)
+        w.call("hydro.edge", side="all", kind="wall")
+        w.call("hydro.solver", kind="coastal", layers=model)
+        try:
+            w.call("hydro.solver", kind="coastal", layers=model[:2])
+        except TesseraError:
+            pass
+        else:
+            raise AssertionError("accepted an incomplete flux model")
+        assert w.call("hydro.solver") == {"kind": "coastal", "device": "cpu", "selection": "coastal"}
+
+        w.call("channel", name="hydro.depth", fill=2)
+        still = w.call("hydro.simulate", seconds=.10)
+        assert still["volume"] == 2 * n * n and still["solver"] == "coastal"
+        initial = [2.5 if x == 8 and z == 8 else 2. for z in range(n) for x in range(n)]
+        w.call("channel", name="hydro.depth", values=initial)
+        first = w.call("hydro.simulate", seconds=.10)
+        depth = list(w.channel("hydro.depth")[0])
+        assert min(depth) >= 0 and 2 < depth[8 * n + 8] < 2.5 and depth[8 * n + 9] > 2
+        assert abs(first["volume"] - sum(initial)) < .001
+        hit = w.call("world.raycast", rays=[[8, 5, 8, 0, -1, 0]], of=["water"])["hits"][0]
+        assert abs(hit[4] - (depth[8 * n + 8] - 2)) < .001, hit
+
+        saved = w.call("save")
+        w.call("hydro.simulate", seconds=.10)
+        continued = list(w.channel("hydro.depth")[0])
+        w.call("load", data=saved)
+        assert w.call("hydro.solver")["kind"] == "coastal"
+        w.call("hydro.simulate", seconds=.10)
+        assert continued == list(w.channel("hydro.depth")[0])
+        assert w.call("hydro.solver", kind="native")["kind"] == "native"
+
+
+@test
+def gpu_coastal_matches_cpu():
+    with Tessera(size=17, device="auto") as probe:
+        devices = probe.call("devices")
+    if options.gpu_check:
+        assert devices["gpu"]["backend"] == options.gpu_check and devices["in_use"] == "gpu", devices
+    elif devices["in_use"] != "gpu":
+        return
+
+    n = 17
+    model = [{"i": i, "o": o, "w": [0.] * (i * o), "b": [0.] * o}
+             for i, o in ((18, 28), (28, 28), (28, 6))]
+    model[0]["w"][0], model[1]["w"][0], model[2]["w"][0] = 1., 1., -1.
+    model[2]["w"][1], model[2]["b"][5] = .12, .15
+    initial = [3.8 if 7 <= x <= 9 and 7 <= z <= 9 else 3. for z in range(n) for x in range(n)]
+    bed = [-3. + x * .007 + z * .003 for z in range(n) for x in range(n)]
+    results = []
+    for device in ("cpu", "gpu"):
+        with Tessera(size=n, device=device) as w:
+            w.call("channel", name="terrain.height", values=bed)
+            w.call("hydro.edge", side="all", kind="wall")
+            w.call("channel", name="hydro.depth", values=initial)
+            w.call("hydro.solver", kind="coastal", layers=model)
+            for _ in range(4):
+                stats = w.call("hydro.simulate", seconds=.08)
+                assert stats["device"] == device and stats["solver"] == "coastal", stats
+                assert abs(stats["volume"] - sum(initial)) < .001, stats
+            results.append([list(w.channel("hydro." + field)[0]) for field in ("depth", "current", "foam")])
+    assert results[0][0] != initial and max(results[0][1]) > 0 and max(results[0][2]) > 0
+    for field, cpu, gpu in zip(("depth", "current", "foam"), *results):
+        assert len(cpu) == len(gpu)
+        error = max(abs(a - b) for a, b in zip(cpu, gpu))
+        assert error < 3e-5, (field, error)
+
+
+@test
 def bare_pixels_are_those_of_the_png():
     with Tessera(size=33, seed=3, device="cpu") as w:
         w.call("channel", name="terrain.height", fill=-1)
@@ -210,6 +290,65 @@ def water_whitens_where_it_drops():
     assert row(14) < .1, row(14)
     for at in (20, 34, 48):
         assert row(at) > .5, (at, row(at))
+
+
+@test
+def gpu_packaged_coastal_water():
+    n = 33
+    bed = [-2 + max(0, 3.2 - .7 * math.hypot(x - 12, z - 16),
+                    2.6 - .8 * math.hypot(x - 21, z - 14)) for z in range(n) for x in range(n)]
+    water = [max(0, .7 * math.exp(-((i // n - 24) / 3) ** 2) - b) for i, b in enumerate(bed)]
+    with Tessera(size=n, device="auto") as probe:
+        assert probe.call("hydro.solver")["kind"] == "native", "the default follows the laws, with or without local weights"
+        devices = probe.call("devices")
+        try:
+            probe.call("hydro.solver", kind="coastal")
+        except TesseraError:
+            assert not os.environ.get("TESSERA_EXPECT_LOCAL_WATER")
+            return
+    if options.gpu_check:
+        assert devices["in_use"] == "gpu" and devices["gpu"]["backend"] == options.gpu_check, devices
+
+    checks = []
+    for device in ["cpu"] + (["gpu"] if devices["in_use"] == "gpu" else []):
+        with Tessera(size=n, device=device) as w:
+            assert w.call("hydro.solver", kind="coastal")["kind"] == "coastal"
+            w.call("channel", name="terrain.height", values=bed)
+            w.call("channel", name="hydro.depth", values=water)
+            w.call("hydro.edge", side="all", kind="wall")
+            # A save names the packaged model without its weights; without its state it starts from the flow.
+            saved = w.call("save")
+            hydro = saved["engines"]["engines"]["hydro"]["state"]
+            assert "layers" not in hydro.pop("coastal")
+            assert hydro["solver_mode"] == "coastal"
+            # A uniform velocity must not accelerate in deeper cells on import.
+            hydro["motion"][:2*n*n] = [1., -.5] * (n*n)
+            w.call("load", data=saved)
+            momentum = w.call("save")["engines"]["engines"]["hydro"]["state"]["coastal"]["momentum"]
+            for k in (0, 24*n, 16*n+12):
+                expected = water[k] * math.sqrt(32) / (32*32)
+                assert abs(momentum[2*k]-expected) < 1e-7
+                assert abs(momentum[2*k+1]+.5*expected) < 1e-7
+            hydro["motion"][:2*n*n] = [0.] * (2*n*n)
+            w.call("load", data=saved)
+            stats = w.call("hydro.simulate", seconds=.20)
+            assert stats["solver"] == "coastal" and stats["device"] == device, stats
+            assert abs(stats["volume"] - sum(water)) < .002, stats
+            image = w.call("render.image", width=96, height=64, target=[16, 0, 17], distance=23,
+                           shadows=0, occlusion=0, supersample=1, encode="rgb8")
+            assert image["water_optics"] == "coastal" and image["device"] == image["caustic_device"] == device
+            pixels = base64.b64decode(image["rgb8_base64"])
+            assert len(pixels) == 96 * 64 * 3
+            assert max(pixels) > min(pixels)
+            fields = [list(w.channel("hydro." + k)[0]) for k in ("depth", "current", "foam")]
+            assert min(fields[0]) >= 0 and max(fields[2]) > 0
+            checks.append((fields, pixels))
+    if len(checks) == 2:
+        for cpu, gpu in zip(checks[0][0], checks[1][0]):
+            assert max(abs(a-b) for a, b in zip(cpu, gpu)) < 3e-5
+        cpu, gpu = checks[0][1], checks[1][1]
+        mean_error = sum(abs(a-b) for a,b in zip(cpu,gpu))/len(cpu)
+        assert mean_error < 4.5, mean_error
 
 
 def shore(size=129, device="cpu", swell=True):
@@ -327,6 +466,27 @@ def wind_raises_the_sea():
     assert calm < .05 < breeze < .5 * gale and gale < 6, (calm, breeze, gale)
 
 
+@test
+def headlands_shelter_the_bay_behind_them():
+    n = 129  # a wall of rock across half the map, wind along +x
+    with Tessera(size=n, seed=3, device="cpu") as w:
+        w.call("planet.configure", tide=0)
+        w.call("channel", name="terrain.height", values=[6 if 60 <= x <= 64 and z < 64 else -20 for z in range(n) for x in range(n)])
+        w.call("hydro.edge", side="all", kind="sea", level=0)
+        w.call("hydro.fill", x=10, z=100, level=0)
+        w.call("weather.set", wind_speed=14, wind_dir=0, rain=0)
+        w.call("present", engines=["hydro"])
+        c, _ = w.channel("hydro.surface")
+
+        def rough(x0, x1, z0, z1):
+            v = [c[4 * (z * n + x) + 1] for z in range(z0, z1) for x in range(x0, x1)]
+            mean = sum(v) / len(v)
+            return 4 * (sum((a - mean) ** 2 for a in v) / len(v)) ** .5
+        open_, lee, end = rough(4, 56, 4, 56), rough(68, 90, 4, 34), rough(68, 90, 56, 80)
+        assert lee < .3 * open_, (lee, open_)
+        assert lee < end < open_, "waves come round the end of the headland"
+
+
 def sand_box(height=lambda x, z: 5, depth=3, size=49, **lay):
     w = Tessera(size=size, device="cpu")
     w.call("channel", name="terrain.height", values=[height(x, z) for z in range(size) for x in range(size)])
@@ -390,6 +550,34 @@ def sand_digs_by_volume():
                 raise AssertionError(op + " should fail")
             except TesseraError:
                 pass
+
+
+@test
+def dunes_lie_across_the_wind_and_rest():
+    n = 129
+    with Tessera(size=n, seed=4, device="cpu") as w:
+        w.call("terrain.reset", height=3)
+        r = w.call("sand.dunes", length=40, height=3, wind=90, cover=1, sheet=.2)
+        deep, land = w.channel("sand.depth")[0], w.channel("terrain.height")[0]
+        assert abs(sum(deep) - r["volume"]) < .01 * r["volume"] and all(abs(h - 3 - d) < 1e-3 for h, d in zip(land, deep)), "sand on the ground, nothing else"
+        assert 1.8 < r["tallest"] <= 3.8 and w.call("sand.stats")["steepest"] < 34.5, r
+        # Down the wind (+z) it climbs slowly and drops at once; across it, it hardly changes.
+        on = [land[(z + 1) * n + x] - land[z * n + x] for z in range(n - 1) for x in range(n)]
+        side = [land[z * n + x + 1] - land[z * n + x] for z in range(n) for x in range(n - 1)]
+        up, down = [v for v in on if v > .02], [v for v in on if v < -.02]
+        assert len(up) > 1.5 * len(down) and sorted(down)[len(down) // 10] < -2 * sorted(up)[-len(up) // 10], (len(up), len(down))
+        assert sum(map(abs, on)) > 1.5 * sum(map(abs, side))
+        w.call("sand.simulate", seconds=2)
+        after = w.channel("terrain.height")[0]
+        assert max(abs(a - b) for a, b in zip(land, after)) < .25, "they stand as they were heaped"
+        before = w.call("save")
+        for bad in ({"length": 5}, {"length": 40, "height": 20}, {"cover": 2}, {"sheet": -1}):
+            try:
+                w.call("sand.dunes", **bad)
+            except TesseraError:
+                assert w.call("save") == before
+                continue
+            raise AssertionError(bad)
 
 
 @test
@@ -2647,7 +2835,7 @@ def planet_places_the_map():
         assert north["longitude"] > 10 and abs(north["latitude"] - 64) < 1e-6, "heading 90 turns the map top to the east"
         # Planet shape.
         assert abs(w.call("planet.configure", mass=5.972e24)["gravity"] - 9.82) < 0.02
-        for bad in ({"mode": "real"}, {"radius": 60}, {"gravity": 0}):
+        for bad in ({"mode": "flat"}, {"sea": .5}, {"radius": 60}, {"gravity": 0}):
             try:
                 w.call("planet.configure", **bad)
                 raise AssertionError("must reject %r" % bad)
@@ -4245,7 +4433,7 @@ def bodies_follow_archetypes():
     r = Tessera("render")
     looks = Tessera(size=33).call("fauna.look")
     cat = looks["archetypes"]
-    assert set(cat) == {"biped", "quadruped", "equine", "winged", "finned", "larva", "medusa", "cetacean", "roe"}
+    assert set(cat) == {"biped", "quadruped", "equine", "winged", "finned", "larva", "medusa", "cetacean", "roe", "hexapod"}
     assert {"idle", "walk", "run", "work"} <= set(cat["biped"]["clips"])
     assert {"walk", "trot", "run", "graze"} <= set(cat["quadruped"]["clips"])
     assert {"walk", "trot", "run", "gallop", "graze", "jump"} <= set(cat["equine"]["clips"])
@@ -4449,6 +4637,79 @@ def woodland_grows_in_layers():
             except TesseraError:
                 pass
         assert w.call("flora.stats")["total"] == total
+
+
+def ride_rows(w, name, part="positions"):
+    rows, (count, comps, _) = w.view(name, part)
+    return [tuple(rows[i * comps:i * comps + comps]) for i in range(count)]
+
+
+def silhouette(points, faces, row, way, step):
+    """Cells of a picture that a mesh covers, seen along a level way from far off."""
+    c, s, seen = math.cos(row[3]), math.sin(row[3]), set()
+    rx, rz = way[1], -way[0]
+    flat = []
+    for x, y, z in points:
+        x, y, z = x * row[4], y * row[5], z * row[6]
+        flat.append((((c * x + s * z) * rx + (c * z - s * x) * rz) / step, y / step))
+    for i in range(0, len(faces), 3):
+        p, q, r = (flat[k] for k in faces[i:i + 3])
+        area = (q[0] - p[0]) * (r[1] - p[1]) - (r[0] - p[0]) * (q[1] - p[1])
+        if abs(area) < 1e-9:
+            continue
+        for py in range(math.ceil(min(p[1], q[1], r[1]) - .5), math.floor(max(p[1], q[1], r[1]) - .5) + 1):
+            for px in range(math.ceil(min(p[0], q[0], r[0]) - .5), math.floor(max(p[0], q[0], r[0]) - .5) + 1):
+                x, y = px + .5, py + .5
+                u = ((q[0] - x) * (r[1] - y) - (r[0] - x) * (q[1] - y)) / area
+                v = ((r[0] - x) * (p[1] - y) - (p[0] - x) * (r[1] - y)) / area
+                if u >= 0 and v >= 0 and u + v <= 1:
+                    seen.add((px, py))
+    return seen
+
+
+@test
+def far_plants_are_sheets_that_look_alike():
+    def shown(w, eye):
+        names = [m["name"] for m in w.call("present", engines=["flora"], eye=eye)["meshes"]]
+        assert len(names) == 1, names
+        return names[0], ride_rows(w, names[0]), list(w.view(names[0], "indices")[0]), ride_rows(w, names[0], "instances")[0]
+
+    for kind in ("oak", "birch", "spruce", "pine", "willow", "bush"):
+        with Tessera(size=129, seed=2) as w:
+            w.call("flora.detail", level=.15)
+            w.call("flora.plant", points=[[64, 64]], kind=kind, size=10)
+            for turn in (0.3, 2.1, 4.4):
+                far = [64 + 143 * math.cos(turn), 5, 64 + 143 * math.sin(turn)]
+                w.call("flora.detail", far=0)
+                name, points, faces, row = shown(w, far)
+                w.call("flora.detail", far=14)
+                near = [64 + 100 * math.cos(turn), 5, 64 + 100 * math.sin(turn)]
+                assert shown(w, near)[0] == name
+                other, sheet, few, there = shown(w, far)
+                assert other.startswith(name + ".far") and len(few) * 2 < len(faces), (other, len(few), len(faces))
+                assert row[:7] == there[:7]
+                way = (math.cos(turn), math.sin(turn))
+                a, b = silhouette(points, faces, row, way, .1), silhouette(sheet, few, there, way, .1)
+                assert abs(len(b) / len(a) - 1) < .05 and len(a & b) > .7 * len(a), (kind, turn, len(a), len(b), len(a & b))
+    with Tessera(size=65, seed=2) as w:
+        for bad in (2, -1, 5000):
+            try:
+                w.call("flora.detail", far=bad)
+            except TesseraError:
+                continue
+            raise AssertionError(bad)
+        # A wood seen from afar has less than half the triangles.
+        w.call("flora.forest", circle={"x": 32, "z": 32, "r": 26})
+
+        def count(far):
+            w.call("flora.detail", far=far)
+            return sum(len(w.view(m["name"], "indices")[0]) // 3 * m["instances"] for m in w.call("present", engines=["flora"], eye=[32, 60, 260])["meshes"])
+
+        assert count(14) * 2 < count(0), (count(14), count(0))
+        w.call("flora.detail", far=30)
+        kept = w.call("save")
+        w.call("flora.detail", far=0), w.call("load", data=kept)
+        assert w.call("flora.detail")["far"] == 30
 
 
 @test
@@ -5917,7 +6178,7 @@ def engines_declare_what_they_share():
     branches["weather"]["reads"] = [r for r in kept if r != "settlement.roof"]
     assert any("weather uses settlement.roof" in f for f in wiring.faults(branches))
     branches["weather"]["reads"] = kept
-    for e in ("stone", "terrain"):  # the only ones that read the moisture of the sand
+    for e in ("stone", "terrain", "planet"):  # the only ones that read the moisture of the sand
         branches[e]["reads"] = [r for r in branches[e]["reads"] if not r.startswith("sand.moisture")]
     assert any("sand.moisture is for engines and none reads it" in f for f in wiring.faults(branches))
 
@@ -6486,6 +6747,143 @@ def snowed_in(w, hours=20):
     w.tick(1 / 60)
 
 
+def planet_mesh(w):
+    points, faces = glb_meshes(w)["planet.land"]
+    return points, faces
+
+
+@test
+def a_real_planet_has_land_all_round():
+    n, R = 65, 2000
+    with Tessera(size=n, seed=3, device="cpu") as w:
+        w.call("planet.state")
+        before = w.call("save")
+        for bad in ({"relief": 1e6}, {"sea": 2}, {"detail": 5}):
+            try:
+                w.call("planet.configure", mode="real", radius=R, **bad)
+            except TesseraError:
+                assert w.call("save") == before
+                continue
+            raise AssertionError(bad)
+        w.call("terrain.reset", min=-200, max=200)
+        w.call("planet.configure", mode="real", radius=R, sea=.55, detail=128)
+        a = w.call("planet.anchor", latitude=40, longitude=-20)
+        assert a["elevation"] > 0 and a["mean_sea_level"] == -a["elevation"], a
+        w.call("terrain.generate", preset="planet", paint=False)
+        land = list(w.channel("terrain.height")[0])
+        assert abs(land[n * (n // 2) + n // 2]) < .2, "the middle of the map lies at 0"
+        points, faces = planet_mesh(w)
+        # Closed but for the hole that the map fills, whose border it shares.
+        sides = {}
+        for i in range(0, len(faces), 3):
+            t = faces[i:i + 3]
+            for p, q in ((t[0], t[1]), (t[1], t[2]), (t[2], t[0])):
+                assert (p, q) not in sides, "every side once each way"
+                sides[p, q] = True
+        open_ = [p for p, q in sides if (q, p) not in sides]
+        assert len(open_) == 4 * (n - 1), len(open_)
+        mid = (n - 1) / 2
+        for p in open_:
+            x, y, z = points[p * 3:p * 3 + 3]
+            drop = R - math.sqrt(R * R - (x - mid) ** 2 - (z - mid) ** 2)
+            assert abs(y + drop - max(land[round(z) * n + round(x)], -a["elevation"])) < .02, (x, y, z)
+        # Its size, the share of the sea, and faces that look outwards.
+        far = [math.dist(points[i:i + 3], (mid, -R, mid)) - R + a["elevation"] for i in range(0, len(points), 3)]
+        assert -1 < min(far) and max(far) < 1.6 * a["relief"], (min(far), max(far))
+        area = wet = 0
+        for i in range(0, len(faces), 3):
+            p, q, r = ([points[k * 3 + c] - (mid, -R, mid)[c] for c in range(3)] for k in faces[i:i + 3])
+            u, v = [q[c] - p[c] for c in range(3)], [r[c] - p[c] for c in range(3)]
+            cross = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+            out = sum(cross[c] * p[c] for c in range(3)) / R
+            area += out / 2
+            wet += out / 6 * sum(far[k] < .01 for k in faces[i:i + 3])
+        assert abs(area / (4 * math.pi * R * R) - 1) < .04 and abs(wet / area - .55) < .08, (area, wet / area)
+        w2 = w.call("save")
+        # Neighbouring maps have the same land where they overlap.
+        w.call("planet.anchor", latitude=40 + math.degrees(24 / R), longitude=-20)
+        up = w.call("planet.state")["elevation"]
+        w.call("terrain.generate", preset="planet", paint=False)
+        north = w.channel("terrain.height")[0]
+        off = [abs(north[(z + 24) * n + x] + up - land[z * n + x] - a["elevation"]) for z in range(4, 36) for x in range(20, 45)]
+        assert sum(off) / len(off) < .15, sum(off) / len(off)
+        w.call("load", data=w2)
+        again = planet_mesh(w)[0]
+        assert len(again) == len(points) and max(abs(a - b) for a, b in zip(again, points)) < .1, max(abs(a - b) for a, b in zip(again, points))
+        w.call("planet.configure", mode="virtual")
+        assert "planet.land" not in glb_meshes(w)
+        try:
+            w.call("terrain.generate", preset="planet")
+        except TesseraError:
+            return
+        raise AssertionError("no planet, no land")
+
+
+@test
+def plants_belong_to_the_planet():
+    # Two maps of one planet, the second 40 m north and 25 m east of the first and turned a little.
+    n, R, lat, lon = 129, 20000, 40, -20
+    for op, args in (("flora.forest", {"climate": "temperate"}), ("flora.scatter", {"style": "mixed"})):
+        got = []
+        for north, east, turn in ((0, 0, 0), (40, 25, 20)):
+            with Tessera(size=n, seed=3, device="cpu") as w:
+                w.call("terrain.reset", min=-500, max=500)
+                w.call("planet.configure", mode="real", radius=R, sea=.3, relief=300, detail=64)
+                w.call("planet.anchor", latitude=lat + math.degrees(north / R), longitude=lon + math.degrees(east / R / math.cos(math.radians(lat))), heading=turn)
+                w.call("terrain.generate", preset="planet", paint=False)
+                w.call(op, circle={"x": 64, "z": 64, "r": 90}, seed=9, **args)
+                c, s, out = math.cos(math.radians(turn)), math.sin(math.radians(turn)), []
+                for kind, x, z, size in record(w, "flora.instances"):
+                    x, z = x - 64, z - 64
+                    out.append((kind, east + x * c - z * s, -north + x * s + z * c, size, max(abs(x), abs(z))))
+                got.append((out, c, s, north, east))
+        assert min(len(g[0]) for g in got) > 200, [len(g[0]) for g in got]
+        for (a, _, _, _, _), (b, c, s, north, east) in (got, got[::-1]):
+            inner = [t for t in a if t[4] < 52 and max(abs((t[1] - east) * c + (t[2] + north) * s), abs(-(t[1] - east) * s + (t[2] + north) * c)) < 52]
+            same = sum(any(t[0] == q[0] and abs(t[3] - q[3]) < .02 and math.hypot(t[1] - q[1], t[2] - q[2]) < .15 for q in b) for t in inner)
+            assert len(inner) > 60 and same > .96 * len(inner), (op, same, len(inner))
+
+
+@test
+def wind_combs_the_sand_and_snow_glitters():
+    view = dict(width=320, height=200, target=[32, 5, 32], distance=2.5, pitch=35, yaw=30, fog=0)
+    devices = ["cpu"]
+    with Tessera(size=33, device="auto") as probe:
+        if probe.call("devices")["in_use"] == "gpu":
+            devices.append("gpu")
+
+    def spread(rows, tones=lambda p: sum(p) / 3):  # from each pixel to the next one up
+        return mean_of([[(abs(tones(a) - tones(b)),) for a, b in zip(p, q)] for p, q in zip(rows, rows[1:])])
+    sand, snow = [], []
+    for device in devices:
+        with Tessera(size=65, device=device) as w:
+            w.call("terrain.reset", height=5)
+            fair_sky(w, cloud=0, wind_speed=1)
+            bare = sky_shot(w, **view)[0]
+            w.call("sand.lay", where="all", depth=1)
+            w.call("channel", name="sand.moisture", values=[0] * 65 * 65)
+            sand.append(sky_shot(w, **view)[0])
+            assert spread(sand[-1]) > 2 * spread(bare), (spread(sand[-1]), spread(bare))
+            loose = min(min(w.view(m["name"], "film")[0]) for m in w.call("present", engines=["terrain"])["meshes"] if "film" in m["parts"])
+            assert -.45 < loose < -.3, ("clear of the marks hosts set from -0.5 down", loose)
+        with Tessera(size=65, device=device) as w:
+            snowed_in(w)
+            w.call("weather.set", hour=14, cloud=0)
+            view_ = dict(view, target=[32, 2, 32])
+            snow.append(sky_shot(w, **view_)[0])
+            def sparks(rows):  # pixels far brighter than those on both sides
+                tone = [[sum(p) / 3 for p in r] for r in rows]
+                return sum(r[x] > max(r[x - 2], r[x + 2]) + 10 for r in tone for x in range(2, len(r) - 2)) / sum(map(len, tone))
+            lit = sparks(snow[-1])
+            w.call("weather.set", cloud=1)
+            dull = sparks(sky_shot(w, **view_)[0])
+            assert .0005 < lit < .1 and dull < .2 * lit, ("no sun, no sparks", lit, dull)
+    for shots in (sand, snow):
+        if len(shots) > 1:
+            off = [abs(a - b) for p, q in zip(*shots) for x, y in zip(p, q) for a, b in zip(x, y)]
+            assert sum(off) / len(off) < 3 and sum(v > 24 for v in off) < .02 * len(off), (sum(off) / len(off), max(off))
+
+
 @test
 def outputs_are_what_is_declared():
     seen, found = set(), []
@@ -6548,6 +6946,11 @@ def outputs_are_what_is_declared():
         w.call("effects.burst", x=60, z=20)
         w.call("simulate", seconds=.5, dt=.05)
         w.call("render.image", width=48, height=32, exposure="auto")
+        look(w)
+    with Tessera(size=65, seed=3) as w:  # a map on a planet with land of its own, and a river through it
+        w.call("terrain.reset", min=-200, max=200)
+        w.call("planet.configure", mode="real", radius=2000, detail=64)
+        w.call("terrain.river", path=[[4, 32], [60, 32]], width=4)
         look(w)
     with open_sea(97, 4) as w:  # a ship in a swell that breaks, a fall beside it
         w.call("hydro.swell", height=2.5, period=7, direction=0)
@@ -7080,11 +7483,6 @@ def fire_hands_its_smoke_to_hosts():
         assert comps == 7 and count > 0 and any(rows[i * 7 + 5] > 0 for i in range(count)), (count, comps)
 
 
-def ride_rows(w, name, part="positions"):
-    rows, (count, comps, _) = w.view(name, part)
-    return [tuple(rows[i * comps:i * comps + comps]) for i in range(count)]
-
-
 @test
 def a_mount_keeps_its_route_and_takes_the_gait_of_its_speed():
     with Tessera(size=129) as w:
@@ -7239,6 +7637,83 @@ def horses_are_one_closed_skin_of_the_size_asked_for():
         seen[name] = (withers, len(tri) // 3)
     assert abs(seen["horse"][0] - 1.6) < 0.05 and seen["pony"][0] < 1.35 and seen["draft_horse"][0] > 1.68, seen
     assert 14000 < seen["horse"][1] < 19000, seen
+
+
+@test
+def six_legs_stand_where_they_are_set_down():
+    # Slowly one leg after the other, fast three and three; no foot slides, and there are always three down.
+    def go(length, speed):
+        with Tessera(size=129) as w:
+            w.call("fauna.species", add={"name": "bug", "habitat": "land", "body": "giant_ant", "walk": speed, "run": speed, "herd_min": 1, "herd_max": 1, "fear": 0})
+            w.call("fauna.look", kind="bug", body={"preset": "giant_ant", "params": {"length": length}})
+            w.call("fauna.spawn", kind="bug", x=64, z=64, count=1, radius=1)
+            feet, last, fewest, slid, landed, seen, straight = None, None, 6, 0.0, 0, set(), 0
+            for _ in range(700):
+                w.tick(0.01)
+                w.call("present", engines=["fauna"], eye=[64, 60, 64])
+                name = "animal_bug_far"
+                if feet is None:
+                    p = ride_rows(w, name)
+                    low = [i for i, q in enumerate(p) if q[1] < .014 * length and math.hypot(q[0], q[2]) > .3 * length]
+                    feet = [[i for i in low if (p[i][0] > 0) == left and int(p[i][2] > -.16 * length) + int(p[i][2] > .30 * length) == pair] for pair in range(3) for left in (True, False)]
+                    assert all(feet), [len(f) for f in feet]
+                    feet = [min(f, key=lambda i: p[i][1]) for f in feet]
+                    ground = [p[i][1] + .001 * length for i in feet]
+                row = ride_rows(w, name, "instances")[0]
+                posed = ride_rows(w, name, "posed")
+                c, s = math.cos(row[3]), math.sin(row[3])
+                now = [(row[0] + c * posed[i][0] + s * posed[i][2], posed[i][1], row[2] + c * posed[i][2] - s * posed[i][0]) for i in feet]
+                down = [q[1] < g for q, g in zip(now, ground)]
+                if last and abs(last[2] - row[3]) < 1e-5 and math.hypot(row[0] - last[3][0], row[2] - last[3][1]) > .003 * speed:
+                    straight += 1
+                    fewest = min(fewest, sum(down))
+                    seen.add(tuple(down))
+                    for k, (q, d, e) in enumerate(zip(now, down, last[1])):
+                        landed += d and not e
+                        if d:
+                            stood[k] = stood[k] or q
+                            slid = max(slid, math.hypot(q[0] - stood[k][0], q[2] - stood[k][2]))
+                        else:
+                            stood[k] = None
+                else:
+                    stood = [None] * 6
+                last = (now, down, row[3], (row[0], row[2]))
+            return fewest, slid / length, landed, seen, straight
+
+    slow, fast = go(1.2, .25), go(1.2, 1.6)
+    for fewest, slid, landed, seen, straight in (slow, fast):
+        assert straight > 100 and landed > 5 and fewest >= 3 and slid < .012, (fewest, slid, landed, straight)
+    assert slow[0] == 5, slow[0]
+    assert (True, False, False, True, True, False) in fast[3] and (False, True, True, False, False, True) in fast[3], fast[3]
+
+
+@test
+def insects_are_one_closed_skin():
+    for name in ("giant_ant", "giant_beetle", "cricket"):
+        with Tessera(size=33) as w:
+            w.call("fauna.embody", position=[16, 0, 16], body={"preset": name, "params": {"length": 1}})
+            w.call("present", engines=["fauna"], eye=[16, 1, 18])
+            pts, tri = ride_rows(w, "form_1_near"), list(w.view("form_1_near", "indices")[0])
+        ids, at = {}, []
+        for p in pts:
+            at.append(ids.setdefault(tuple(round(v * 1e6) for v in p), len(ids)))
+        root = list(range(len(ids)))
+
+        def top(i):
+            while root[i] != i:
+                root[i] = root[root[i]]
+                i = root[i]
+            return i
+
+        edges = {}
+        for i in range(0, len(tri), 3):
+            a, b, c = (at[k] for k in tri[i:i + 3])
+            root[top(a)] = top(b)
+            root[top(b)] = top(c)
+            for e in ((a, b), (b, c), (c, a)):
+                edges[e] = edges.get(e, 0) + 1
+        assert all(edges.get((b, a), 0) == n for (a, b), n in edges.items()), name + " is open"
+        assert len({top(a) for a in at}) == 1, (name, len({top(a) for a in at}))
 
 
 @test
@@ -7725,6 +8200,7 @@ def low_wave_shore_foam_gain_does_not_change_water_motion():
     def sample(gain):
         with Tessera(size=n, seed=812) as w:
             w.call("channel", name="terrain.height", values=[max(-4., (28.4 - z)*.33) if z < 34 else -6 for z in range(n) for x in range(n)])
+            w.call("hydro.solver", kind="native")
             w.call("hydro.fill", x=32, z=60, level=0)
             w.call("hydro.edge", side="all", kind="sea", level=0)
             w.call("hydro.swell", height=.36, period=5.8, direction=-1.6)
@@ -7749,6 +8225,7 @@ def low_wave_shore_foam_gain_does_not_change_water_motion():
 def native_coastal_foam_drifts_offshore_spreads_and_fades():
     n = 49
     with Tessera(size=n, seed=233) as w:
+        w.call("hydro.solver", kind="native")
         w.call("channel", name="terrain.height", values=[-.10*z for z in range(n) for _ in range(n)])
         w.call("channel", name="hydro.depth", fill=.7)
         w.call("hydro.edge", side="west", kind="wall")
@@ -7783,6 +8260,7 @@ def rising_coastal_waves_throw_engine_drops():
     n = 65
     with Tessera(size=n, seed=812) as w:
         w.call("channel", name="terrain.height", values=[max(-4, (28.4 - z)*.33) if z < 34 else -6 for z in range(n) for x in range(n)])
+        w.call("hydro.solver", kind="native")
         w.call("hydro.fill", x=32, z=60, level=0)
         w.call("hydro.edge", side="all", kind="sea", level=0)
         w.call("hydro.ripples", x=32, z=29, size=64, cell=.5, shore_spray=True)
@@ -8901,6 +9379,95 @@ def ribs_cut_steep_faces_and_leave_gentle_ground():
             (steep if slope > .7 else gentle if slope < .1 else []).append(bend(land[1]) - bend(h))
     assert len(steep) > 300 and len(gentle) > 100, (len(steep), len(gentle))
     assert sum(steep) / len(steep) > .1 and sum(gentle) / len(gentle) < .25 * sum(steep) / len(steep), (sum(steep) / len(steep), sum(gentle) / len(gentle))
+
+
+@test
+def gullies_run_downhill_fork_and_do_not_depend_on_the_map():
+    # A plane that falls 0.5 per metre along +x: beds follow x, so the land
+    # changes much faster across the slope than along it.
+    def plane(n, cut, **more):
+        with Tessera(size=n, seed=5) as w:
+            w.call("terrain.reset", min=-200, max=200)
+            w.call("terrain.set", heights=[-.5 * (k % n) for k in range(n * n)])
+            if cut:
+                w.call("terrain.gully", size=20, **more)
+            return list(w.channel("terrain.height")[0])
+
+    n, flat = 129, plane(129, False)
+    cut = [a - b for a, b in zip(plane(n, True), flat)]
+    inner = [z * n + x for z in range(20, n - 20) for x in range(20, n - 20)]
+    down = sum(abs(cut[k + 1] - cut[k]) for k in inner) / len(inner)
+    across = sum(abs(cut[k + n] - cut[k]) for k in inner) / len(inner)
+    assert across > 1.25 * down and max(cut[k] for k in inner) - min(cut[k] for k in inner) > 2, (across, down)
+    one = [a - b for a, b in zip(plane(n, True, sets=1), flat)]
+    ups = lambda f: sum((f[k + n] - f[k]) * (f[k] - f[k - n]) < 0 for k in inner)  # noqa: E731
+    assert ups(cut) > 1.5 * ups(one), "finer sets add side gullies"
+    # A larger map holds the same gullies in the same places.
+    m = 161
+    wide = [a - b for a, b in zip(plane(m, True), plane(m, False))]
+    gap = max(abs(cut[z * n + x] - wide[z * m + x]) for z in range(40, 88) for x in range(40, 88))
+    assert gap < .02, gap
+    with Tessera(size=65, seed=5) as w:  # level ground keeps still, and an area ends where it is told to
+        w.call("terrain.gully", size=20)
+        assert max(map(abs, w.channel("terrain.height")[0])) < 1e-6
+        w.call("terrain.set", heights=[-.4 * (k % 65) + 10 for k in range(65 * 65)])
+        was = list(w.channel("terrain.height")[0])
+        w.call("terrain.gully", size=12, circle={"x": 32, "z": 32, "r": 12})
+        now = w.channel("terrain.height")[0]
+        moved = [math.hypot(k % 65 - 32, k // 65 - 32) for k in range(65 * 65) if abs(now[k] - was[k]) > 1e-4]
+        assert moved and max(moved) <= 13
+        for bad in ({"size": 2}, {"depth": 2}, {"sets": 0}, {"steep": .1, "gentle": .2}):
+            refused(lambda: w.call("terrain.gully", **bad))
+
+
+@test
+def rivers_wander_on_plains_and_fall_all_the_way():
+    n = 257
+    slope = [6 - .012 * (k % n) for k in range(n * n)]
+    with Tessera(size=n, seed=5) as w:
+        w.call("terrain.set", heights=slope)
+        r = w.call("terrain.river", path=[[0, 128], [256, 128]], width=5, wander=900, sinuosity=4, seed=1)
+        rows = record(w, "terrain.rivers")
+        main, old = [p for p in rows if not p[5]], [p for p in rows if p[5]]
+        assert r["sinuosity"] > 1.5 and r["old_loops"] >= 1 and old, r
+        assert all(b[3] <= a[3] + 1e-9 for a, b in zip(main, main[1:])), "water never rises downstream"
+        steps = [math.hypot(b[1] - a[1], b[2] - a[2]) for a, b in zip(main, main[1:])]
+        assert max(steps) < 1.6 * min(steps), "evenly spaced, no jumps where loops were cut"
+        for i, a in enumerate(main):  # no reach runs into another
+            assert all(math.hypot(a[1] - b[1], a[2] - b[2]) > 3 for b in main[i + 16:]), a
+        h = w.channel("terrain.height")[0]
+        at = lambda x, z: h[round(min(max(z, 0), n - 1)) * n + round(min(max(x, 0), n - 1))]  # noqa: E731
+        assert all(at(p[1], p[2]) < p[3] - .3 for p in main[4:-4]), "the bed lies under the water"
+        outer = inner = bends = 0  # deep under the outer bank of a bend
+        for a, b, c in zip(main[8:], main[11:], main[14:-8]):
+            u, v = (b[1] - a[1], b[2] - a[2]), (c[1] - b[1], c[2] - b[2])
+            turn = math.atan2(u[0] * v[1] - u[1] * v[0], u[0] * v[0] + u[1] * v[1])
+            if abs(turn) < .3:
+                continue
+            s = math.copysign(1 / math.hypot(*u), turn)
+            nx, nz = -u[1] * s, u[0] * s  # towards the inside
+            inner += at(b[1] + 1.7 * nx, b[2] + 1.7 * nz) - b[3]
+            outer += at(b[1] - 1.7 * nx, b[2] - 1.7 * nz) - b[3]
+            bends += 1
+        assert bends > 10, bends
+        assert outer / bends < inner / bends - .1, (bends, outer / bends, inner / bends)
+        side = w.call("terrain.river", path=[[128, 10], main[len(main) // 2][1:3]], width=3, wander=0)
+        assert side["river"] == 1
+        w.call("hydro.fill", rivers=True)
+        d = w.channel("hydro.depth")[0]
+        wet = [d[round(p[2]) * n + round(p[1])] for p in main[4:-4] + old]
+        assert sum(v > .1 for v in wet) > .9 * len(wet), "the bed and the old loops hold water"
+        joined = min(main, key=lambda p: math.hypot(p[1] - main[len(main) // 2][1], p[2] - main[len(main) // 2][2]))
+        assert abs(side["mouth"] - joined[3]) < .05, "a tributary meets the water it joins"
+        saved = w.call("save")
+        w.call("load", data=saved)
+        assert len(record(w, "terrain.rivers")) > len(rows)
+        for bad in ({"width": 0}, {"sinuosity": 9}, {"path": [[0, 0], [3, 0]]}):
+            refused(lambda: w.call("terrain.river", **bad))
+    with Tessera(size=129, seed=5) as w:  # in the hills it keeps to its valley, and it finds the largest one by itself
+        w.call("terrain.generate", preset="mountains")
+        r = w.call("terrain.river", width=4)
+        assert r["sinuosity"] < 1.5 and r["source"] > r["mouth"], r
 
 
 @test

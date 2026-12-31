@@ -26,6 +26,7 @@
 #include <map>
 #include <queue>
 
+#include "coastal.hpp"
 #include "ripples.hpp"
 #include "deep.hpp"
 #include "sea.hpp"
@@ -164,7 +165,7 @@ class Hydro : public Engine {
     d["name"] = "hydro";
     d["version"] = kVersion;
     d["summary"] = "Shallow-water flow with momentum and bed friction: rivers from beyond the map, springs, pouring, outlets; the border is open. Swell that breaks on the shore, steep fronts whose crests curl over, foam, hulls that press the water aside, and a wind sea on open water. Realtime ticks or baked to rest.";
-    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "terrain.inflow", "stone.instances", "stone.face", "settlement.solid", "settlement.roof", "weather.state", "weather.rain", "planet.state", "physics.hull", "physics.splash", "physics.poses", "physics.bodies", "sand.depth (display only)"});
+    d["reads"] = Json::list(std::vector<std::string>{"terrain.height", "terrain.cover", "terrain.inflow", "terrain.rivers", "stone.instances", "stone.face", "settlement.solid", "settlement.roof", "weather.state", "weather.rain", "planet.state", "physics.hull", "physics.splash", "physics.poses", "physics.bodies", "sand.depth (display only)"});
     declare(d, R"J({
       "hydro.depth":{"kind":"channel","for":"engines","holds":["depth of water over the ground, m; its surface is terrain.height plus this"],"range":[0,null],
         "when":"every tick while water moves"},
@@ -205,10 +206,12 @@ class Hydro : public Engine {
     d["presents"] = true;
     d["gpu"] = "Metal or Vulkan compute for transport and falling water";
     Json& o = d["ops"];
+    o["solver"] = op_spec("Inspect or select the transport solver. The default follows the shallow-water laws with dispersion; the learned flux model is an alternative.",
+                           Json::parse(R"({"kind":"default|native|coastal, omit to inspect","layers":"with coastal, three {i,o,w,b} layers of widths 18, 28, 28, 6; input-major weights; without them the model packaged in a local build"})"));
     o["reset"] = op_spec("Remove all water, ports, springs, edges and falling drops.", Json());
     o["pour"] = op_spec("Drop a volume from above a point; it lands and flows.", Json::parse(R"({"x":"metres","z":"metres","amount":"cubic metres, default 4","height":"metres above the surface, default 10"})"));
     o["rain"] = op_spec("Add an even depth everywhere under the open sky.", Json::parse(R"({"depth":"metres, default 0.05"})"));
-    o["fill"] = op_spec("Fill every cell below a level that is connected to a point. A lake that reaches the border goes on outside at the same level.", Json::parse(R"({"x":"metres","z":"metres","level":"water surface height"})"));
+    o["fill"] = op_spec("Fill every cell below a level that is connected to a point. A lake that reaches the border goes on outside at the same level.", Json::parse(R"({"x":"metres","z":"metres","level":"water surface height","rivers":"true instead: the beds of terrain.river and their old loops, each to its own height; hydro.river then keeps them running"})"));
     o["port"] = op_spec("Place, change or remove a source or outlet (max 64).", Json::parse(R"({"x":"metres","z":"metres","kind":"source|outlet|none","rate":"cubic metres per second, 0.1..1000"})"));
     o["edge"] = op_spec("What lies beyond a part of the map border. By default water runs on out of the map (outflow). The sea and a lake hold their level, give or take water and go on along the border wherever the ground lies lower; a river comes in; a wall stops everything.",
                         Json::parse(R"({"side":"north (z=0)|south (z=max)|west (x=0)|east (x=max)|all","kind":"outflow|sea|lake|inflow|wall","from":"metres along the side, default 0","to":"metres along the side, default the whole side","rate":"inflow, cubic metres per second, 0.1..1000","level":"surface height; a lake needs one, the sea defaults to planet.state sea_level with tide, else 0"})"));
@@ -235,6 +238,26 @@ class Hydro : public Engine {
     prepare(ctx);
     const int n = ctx.n;
     auto& d = ctx.channel("hydro.depth").data;
+    if (op == "solver") {
+      if (a.has("kind")) {
+        const std::string kind = a.text("kind", "");
+        std::unique_ptr<hydro::Coastal> next;
+        if (kind == "coastal") {
+          next = learned(a.get("layers"));
+        } else if (kind != "native" && kind != "default") throw Error("hydro solver kind must be default, native or coastal");
+        momentum(ctx, true);
+        coastal_ = std::move(next);
+        solver_mode_ = kind;
+        rest_ = 0;
+        awake_ = true;
+        currents(ctx);
+      }
+      Json r = Json::object();
+      r["kind"] = coastal_ ? "coastal" : "native";
+      r["device"] = ctx.device;
+      r["selection"] = solver_mode_;
+      return r;
+    }
     if (op == "reset") {
       ripples_.clear(ctx);
       std::fill(d.begin(), d.end(), 0.f);
@@ -270,7 +293,7 @@ class Hydro : public Engine {
       awake_ = true;
       return stats(ctx);
     }
-    if (op == "fill") return fill(ctx, a);
+    if (op == "fill") return a.flag("rivers", false) ? fill_beds(ctx) : fill(ctx, a);
     if (op == "port") {
       int k = ctx.index(a.num("x", n / 2.0), a.num("z", n / 2.0));
       std::string kind = a.text("kind", "source");
@@ -495,15 +518,29 @@ class Hydro : public Engine {
     s["sea_time"] = sea_time_;
     if (deep_.on()) s["easing"] = Json::list(deep_.state());
     if (ripples_.on()) s["ripples"] = ripples_.save();
+    if (solver_mode_ != "default") s["solver_mode"] = solver_mode_;
+    if (coastal_) s["coastal"] = coastal_->save(!packaged_);
     return s;
   }
   void load(Context& ctx, const Json& s) override {
+    const Json& state = s.get("coastal");
+    const bool custom = !state.get("layers").is_null();
+    const std::string mode = s.text("solver_mode", custom ? "coastal" : "default");
+    std::unique_ptr<hydro::Coastal> next;
+    if (mode == "coastal")
+      next = learned(state.get("layers"));
+    else if (mode != "native" && mode != "default")
+      throw Error("invalid hydro solver selection");
+    if (next && !state.is_null())
+      next->load(state.get("momentum"), size_t(ctx.n) * ctx.n);
     awake_ = s.flag("awake", false);
     sea_time_ = s.num("sea_time", 0);
     ripples_.load(ctx, s.get("ripples"));
     drops_.clear();
     for (const auto& p : s.get("drops").items()) drops_.push_back({p[0].number(), p[1].number(), p[2].number(), p[3].number(), p[4].number()});
     momentum(ctx, true);
+    coastal_ = std::move(next);
+    solver_mode_ = mode;
     if (const Json& e = s.get("easing"); e.size() == speed_.size() * 6) {
       const auto& d = ctx.channel("hydro.depth").data;
       std::vector<float> state;
@@ -516,10 +553,27 @@ class Hydro : public Engine {
     size_t i = 0;
     for (auto* list : {&speed_, &flow_})
       for (Pair& v : *list) v.x = float(e[i].number()), v.z = float(e[i + 1].number()), i += 2;
+    if (coastal_ && state.is_null()) {
+      const Channel* d = ctx.find("hydro.depth");
+      const auto pl = ctx.records.find("planet.state");
+      const float gravity = pl != ctx.records.end() ? float(pl->second.num("gravity", 9.81)) : 9.81f;
+      if (d && d->data.size() == speed_.size())
+        coastal_->seed(ctx.n, gravity, d->data, speed_);
+    }
   }
 
  private:
   hydro::Deep deep_;
+  // The learned flux model: with layers of its own, or the one a local build carries.
+  std::unique_ptr<hydro::Coastal> learned(const Json& layers) {
+    auto next = layers.is_null() ? hydro::Coastal::make_default() : std::make_unique<hydro::Coastal>(layers);
+    if (!next) throw Error("this build carries no learned flux model; pass its layers");
+    packaged_ = layers.is_null();
+    return next;
+  }
+  std::unique_ptr<hydro::Coastal> coastal_;
+  bool packaged_ = false;  // coastal_ came with the build, so a save need not hold it
+  std::string solver_mode_ = "default";
   std::vector<Pair> speed_, flow_;  // velocity, discharge per metre of edge
   // Both parts by themselves, as whole rows are worked.
   struct Apart {
@@ -575,7 +629,12 @@ class Hydro : public Engine {
   }
   void momentum(Context& ctx, bool clear) {
     size_t cells = size_t(ctx.n) * ctx.n;
-    if (clear || speed_.size() != cells) speed_.assign(cells, {}), flow_ = speed_, deep_.clear();
+    if (clear || speed_.size() != cells) {
+      speed_.assign(cells, {});
+      flow_ = speed_;
+      deep_.clear();
+      if (coastal_) coastal_->clear();
+    }
   }
   struct Port {
     int k;
@@ -1326,6 +1385,29 @@ class Hydro : public Engine {
     }
     return out;
   }
+  // Marks where no wall stands but a hull shoves the water about, under it and
+  // around: the steps it makes there break and are no waves, see deep.inl. Taken
+  // for waves they would go along with it, tower up astern and push it on.
+  static void beside(const std::vector<float>& hull, int n, std::vector<Pair>& walls) {
+    constexpr int kAbout = 16, kFade = 16;  // m of it in full and fading; its waves are the same with more
+    if (std::none_of(hull.begin(), hull.end(), [](float v) { return v > 0; })) return;
+    // How far each cell lies from the nearest of them, at most kFar.
+    const int kFar = kAbout + kFade;
+    std::vector<int> far(hull.size(), kFar);
+    for (size_t k = 0; k < far.size(); ++k) {
+      if (hull[k] > 0) far[k] = 0;
+      if (k % size_t(n)) far[k] = std::min(far[k], far[k - 1] + 1);
+      if (k >= size_t(n)) far[k] = std::min(far[k], far[k - size_t(n)] + 1);
+    }
+    for (size_t k = far.size(); k-- > 0;) {
+      if (k % size_t(n) + 1 < size_t(n)) far[k] = std::min(far[k], far[k + 1] + 1);
+      if (k + size_t(n) < far.size()) far[k] = std::min(far[k], far[k + size_t(n)] + 1);
+      if (far[k] == kFar) continue;
+      const float mark = float(-1e9 * (1 + clamp(double(kFar - far[k]) / kFade, 0, 1)));
+      for (float* w : {&walls[k].x, &walls[k].z})
+        if (*w < -1e8f) *w = mark;
+    }
+  }
   std::vector<float> walls_;  // as the flow last found them
 
   // Per-cell Manning's n from terrain.cover unless an explicit hydro.bed override is set.
@@ -1503,7 +1585,7 @@ class Hydro : public Engine {
     const std::vector<float> lift = rock_lift(ctx);
     std::vector<float> h = raw_h;
     const std::vector<float> rm = roughness_map(ctx);
-    const std::vector<Pair> walls = barriers(ctx);
+    std::vector<Pair> walls = barriers(ctx);
     walls_ = solid(ctx);
     auto& d = ctx.channel("hydro.depth").data;
     for (size_t k = 0; k < lift.size(); ++k) h[k] += lift[k], d[k] = above_rock(d[k], lift[k]);
@@ -1511,6 +1593,7 @@ class Hydro : public Engine {
     // how thick the water is, so that is the same as a bed raised by as much.
     const std::vector<float> hull = pressed(ctx);
     for (size_t k = 0; k < hull.size(); ++k) h[k] += hull[k];
+    beside(hull, n, walls);
     auto ps = ports(ctx);
     auto bs = border(ctx);
     Surge none;
@@ -1523,7 +1606,7 @@ class Hydro : public Engine {
                    std::any_of(bs.begin(), bs.end(), [](const Border& b) { return b.kind == kComesIn; }) || rolling;
     long steps = std::lround(seconds / kStep), done = 0;
     bool gpu_used = false;
-    if (ctx.device == "gpu" && steps > 0) {
+    if (!coastal_ && ctx.device == "gpu" && steps > 0) {
       try {
         done = run_gpu(ctx, h, d, rm, walls, ps, bs, waves, steps, settle, feeding);
         gpu_used = true;
@@ -1535,7 +1618,58 @@ class Hydro : public Engine {
         ctx.notes.push_back(std::string("hydro gpu path failed, using cpu: ") + e.what());
       }
     }
-    if (!gpu_used) {
+    if (coastal_) {
+      const auto& planet = std::as_const(ctx).record("planet.state");
+      coastal_->sea_level(float(planet.num("sea_level", 0)));
+      bool device_coast = ctx.device == "gpu";
+      auto& foam = ctx.channel("hydro.foam", 2).data;
+      pass_ = kStep;
+      for (; done < steps && awake_; ++done) {
+        if (!drops_.empty())
+          fall(h, d.data(), n);
+        for (const auto& p : ps)
+          if (p.kind > 0)
+            d[p.k] += float(p.rate * kStep);
+        if (rolling)
+          waves.move(bs, sea_time_);
+        sea_time_ += kStep;
+        double peak = 0;
+        if (device_coast) {
+          try {
+            peak = coastal_->advance_gpu(n, float(g_), float(kStep), h, walls, d, flow_, speed_, foam);
+          } catch (const std::exception& e) {
+            if (ctx.gpu_required) {
+              for (size_t k = 0; k < lift.size(); ++k) d[k] = to_ground(d[k], lift[k]);
+              throw Error(std::string("coastal GPU failed: ") + e.what());
+            }
+            ctx.notes.push_back(std::string("coastal GPU unavailable: ") + e.what());
+            device_coast = false;
+          }
+        }
+        if (!device_coast)
+          peak = coastal_->advance(n, float(g_), float(kStep), h, walls, d, flow_, speed_, foam);
+        gpu_used = device_coast;
+        for (const auto& p : ps) {
+          if (p.kind >= 0)
+            continue;
+          const double out = std::min<double>(d[p.k], p.rate * kStep);
+          d[p.k] -= float(out);
+          peak = std::max(peak, out);
+        }
+        peak = std::max(peak, apply_border(h, d, bs, kStep));
+        const bool still = peak < kStill && drops_.empty();
+        rest_ = !feeding && still ? rest_ + 1 : 0;
+        if (settle && feeding && still)
+          rest_ = 25;
+        if (rest_ > 24)
+          sleep();
+        foam_time_ += kStep;
+        if (done % kWatch == kWatch - 1 || done + 1 == steps || !awake_) {
+          dry(ctx, foam_time_, h.data(), d.data());
+          foam_time_ = 0;
+        }
+      }
+    } else if (!gpu_used) {
       lay(h, n);
       speeds_.take(speed_), flows_.take(flow_), stops_.take(walls), nexts_ = speeds_;
       for (int each = 1; done < steps && awake_; ++done) {
@@ -1565,6 +1699,7 @@ class Hydro : public Engine {
     r["seconds"] = done * kStep;
     r["settled"] = !awake_;
     r["device"] = gpu_used ? "gpu" : "cpu";
+    if (coastal_) r["solver"] = "coastal";
     return r;
   }
 
@@ -1682,7 +1817,13 @@ class Hydro : public Engine {
 
     // Crests that go over.
     std::vector<hydro::Lip> lips;
-    hydro::curl(n, h.data(), d.data(), hull_, g_, to.data, lips);
+    // The learned update has already resolved and aerated this front. Applying
+    // the staggered solver's overturning displacement again folds the mesh.
+    if (!coastal_)
+      hydro::curl(n, h.data(), d.data(), hull_, g_, to.data, lips);
+    // No crest goes over beneath a hull.
+    for (size_t k = 0; k < hull_.size() && k < d.size(); ++k)
+      if (hull_[k] > 0) std::fill_n(to.cell(int(k)), 4, 0.f);
     Json rows = Json::array();
     for (const hydro::Lip& l : lips) rows.push(Json::list<double>({l.x, l.y, l.z, l.vx, l.vy, l.vz, l.rate}));
     moved |= !lips.empty();
@@ -1695,21 +1836,30 @@ class Hydro : public Engine {
       double cells[2] = {0, 0}, deep[2] = {0, 0};
       for (size_t i = 0; i < d.size(); ++i)
         if (d[i] > .3f) ++cells[sea && sea->data[i] > 0], deep[sea && sea->data[i] > 0] += d[i];
+      // Over a lake the wind has only the water upwind to raise waves; a coast
+      // or an island shelters what lies behind it.
+      const double open = hydro::typical_fetch(speed), beyond[2] = {std::min(std::sqrt(cells[0]), open), open};
+      const hydro::WindReach reach = hydro::wind_reach(n, d, sea ? &sea->data : nullptr, toward, beyond);
+      double raised[2] = {1, 1};
       for (int k = 0; k < 2; ++k) {
         if (!cells[k]) continue;
-        // Over a lake the wind has only its width to raise waves.
-        const double fetch = k ? hydro::typical_fetch(speed) : std::min(std::sqrt(cells[k]), hydro::typical_fetch(speed));
+        const double fetch = clamp(reach.most[k], 10, open);
+        raised[k] = fetch;
         wind[k] = &wind_sea(k, speed, toward, fetch, std::max(2.0, deep[k] / cells[k]), ctx.seed);
         winds_[k].sea->advance(time);
         moved = true;
       }
       share_out(int(d.size()), kRows * n, [&](int first, int last) {
         for (size_t i = size_t(first); i < size_t(last); ++i) {
-          const hydro::WindSea* from = wind[sea && sea->data[i] > 0];
+          const int kind = sea && sea->data[i] > 0;
+          const hydro::WindSea* from = wind[kind];
           if (!from || d[i] < .3f) continue;
-          const auto w = from->at(double(i % size_t(n)), double(i / size_t(n)));
+          const double x = double(i % size_t(n)), z = double(i / size_t(n));
+          const auto w = from->at(x, z);
+          // The energy of waves grows with the water they have run over.
+          const double grown = std::sqrt(std::min(1.0, reach.at(x, z) / raised[kind]));
           // No higher than the depth lets waves stand.
-          const float keep = float(std::min(1.0, .5 * (d[i] - .3) / std::max(from->height(), .05)));
+          const float keep = float(std::min(grown, .5 * (d[i] - .3) / std::max(from->height(), .05)));
           float* f = to.cell(int(i));
           f[0] += w.x * keep, f[1] += w.y * keep, f[2] += w.z * keep, f[3] = w.white * keep;
         }
@@ -1723,14 +1873,15 @@ class Hydro : public Engine {
   }
 
   // Where a hull presses the water down the surface goes on as it stands around
-  // it, from the sides inwards.
+  // it, from the sides inwards. What shifts it otherwise, as the wind sea does,
+  // goes over into that as the hull presses down, so that nothing jumps.
   bool close(const std::vector<float>& h, const std::vector<float>& d, std::vector<double>& level, Channel& to) {
     const int n = to.n;
     std::vector<uint8_t> known(d.size());
     std::vector<int> under, ring;
     for (size_t k = 0; k < d.size(); ++k) {
       known[k] = !(hull_[k] > 0);
-      if (!known[k]) under.push_back(int(k)), std::fill_n(to.cell(int(k)), 4, 0.f);
+      if (!known[k]) under.push_back(int(k));
     }
     if (under.empty()) return false;
     for (std::vector<int> left = under, rest; !left.empty(); left.swap(rest)) {
@@ -1755,8 +1906,9 @@ class Hydro : public Engine {
     }
     for (int k : under) {
       // Under what lies lightly on it the water keeps the shape the flow gives it.
-      const double own = double(h[size_t(k)]) + d[size_t(k)] + hull_[size_t(k)] + to.cell(k)[1];
-      level[size_t(k)] = own + (level[size_t(k)] - own) * clamp(hull_[size_t(k)] / .5, 0, 1);
+      const double own = double(h[size_t(k)]) + d[size_t(k)] + hull_[size_t(k)] + to.cell(k)[1], closed = clamp(hull_[size_t(k)] / .5, 0, 1);
+      level[size_t(k)] = own + (level[size_t(k)] - own) * closed;
+      for (int c : {0, 2, 3}) to.cell(k)[c] *= float(1 - closed);
       to.cell(k)[1] = float(level[size_t(k)] - h[size_t(k)] - d[size_t(k)]);
     }
     return true;
@@ -1847,6 +1999,7 @@ class Hydro : public Engine {
     std::fill(speed_.begin(), speed_.end(), Pair{});
     std::fill(flow_.begin(), flow_.end(), Pair{});
     deep_.clear();
+    if (coastal_) coastal_->clear();
   }
 
   long run_gpu(Context& ctx, const std::vector<float>& h, std::vector<float>& d, const std::vector<float>& rm, const std::vector<Pair>& walls, const std::vector<Port>& ps, std::vector<Border> bs, Surge& waves, long steps,
@@ -1932,6 +2085,30 @@ class Hydro : public Engine {
     return done;
   }
 
+  // Beds that terrain.river cut, filled to the height it gave their water.
+  Json fill_beds(Context& ctx) {
+    const int n = ctx.n;
+    const auto it = ctx.records.find("terrain.rivers");
+    if (it == ctx.records.end() || !it->second.size()) throw Error("no rivers: terrain.river cuts them");
+    if (!ctx.find("terrain.height")) throw Error("rivers need terrain.height");
+    const auto& h = ctx.channel("terrain.height").data;
+    auto& d = ctx.channel("hydro.depth").data;
+    std::vector<float> near(h.size(), 1e9f), level(h.size(), 0);
+    for (const Json& row : it->second.items()) {
+      const double px = row[1].number(), pz = row[2].number(), reach = .75 * row[4].number() + 1;
+      for (int z = std::max(0, int(pz - reach)); z <= std::min(n - 1, int(pz + reach) + 1); ++z)
+        for (int x = std::max(0, int(px - reach)); x <= std::min(n - 1, int(px + reach) + 1); ++x) {
+          const size_t k = size_t(z) * n + x;
+          const float away = float(std::hypot(x - px, z - pz));
+          if (away <= reach && away < near[k]) near[k] = away, level[k] = float(row[3].number());
+        }
+    }
+    for (size_t k = 0; k < h.size(); ++k)
+      if (near[k] < 1e8f) d[k] = std::max(d[k], level[k] - h[k]);
+    ctx.touch("hydro.depth");
+    awake_ = true;
+    return stats(ctx);
+  }
   Json fill(Context& ctx, const Json& a) {
     const int n = ctx.n;
     const auto& h = ctx.channel("terrain.height").data;
