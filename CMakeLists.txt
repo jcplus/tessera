@@ -33,7 +33,7 @@ if(TESSERA_VULKAN)
   set(spirv "${CMAKE_CURRENT_BINARY_DIR}/pipelines.inc")
   add_custom_command(OUTPUT "${spirv}"
     COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tools/embed_spirv.py" "${TESSERA_GLSLC}" "${spirv}"
-    DEPENDS tools/embed_spirv.py src/kernel/vulkan/probe.comp engines/hydro/transport.comp engines/hydro/coastal.comp engines/hydro/coastal_compute.inl engines/render/raster.comp engines/render/coastal_appearance.inl engines/render/coastal_caustics.comp engines/render/coastal_caustics.inl engines/render/clouds.comp engines/fire/flow.comp engines/render/smoke.comp engines/hydro/spray.comp engines/hydro/deep.comp engines/sand/sand.comp
+    DEPENDS tools/embed_spirv.py src/kernel/vulkan/probe.comp engines/hydro/transport.comp engines/hydro/coastal.comp engines/hydro/coastal_compute.inl engines/render/raster.comp engines/render/coastal_appearance.inl engines/render/coastal_caustics.comp engines/render/coastal_caustics.inl engines/render/interior.inl engines/render/clouds.comp engines/fire/flow.comp engines/render/smoke.comp engines/hydro/spray.comp engines/hydro/deep.comp engines/sand/sand.comp
     VERBATIM)
   list(APPEND KERNEL_SOURCES src/kernel/vulkan/backend.cpp "${spirv}")
 elseif(APPLE AND TESSERA_GPU)
@@ -145,6 +145,9 @@ foreach(part caustics appearance)
   file(READ "${part_file}" ${part}_source)
 endforeach()
 set(caustic_source "${caustics_source}")
+set(interior_file "${CMAKE_CURRENT_SOURCE_DIR}/engines/render/interior.inl")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${interior_file}")
+file(READ "${interior_file}" interior_source)
 configure_file(engines/render/coastal_sources.inc.in "${CMAKE_CURRENT_BINARY_DIR}/coastal_sources.inc" @ONLY)
 
 foreach(engine ${TESSERA_ENGINES})

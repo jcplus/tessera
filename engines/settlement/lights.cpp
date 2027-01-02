@@ -13,6 +13,7 @@ namespace {
 constexpr double kPost = 5.1;     // height of a street lamp's light
 constexpr double kApart = 26;     // metres from one lamp to the next, on alternate sides
 constexpr float kGlow[3] = {1, .64f, .3f};
+constexpr double kShine = .46;  // gain of a lit room seen through its window, times the colour of its pane
 
 double draw(int a, int b, int c) {
   uint32_t h = uint32_t(a) * 73856093u ^ uint32_t(b) * 19349663u ^ uint32_t(c) * 83492791u;
@@ -47,7 +48,7 @@ bool seen_inside(const Site& b, const Scene& scene) {
   return b.rooms && has_rooms(b) && (!scene.has_eye || std::hypot(b.x - scene.eye[0], b.z - scene.eye[2]) < kInside + std::max(b.w, b.d) / 2);
 }
 
-void present_lights(const Context& ctx, const std::vector<Road>& roads, const std::vector<Site>& sites, Scene& scene) {
+void present_lights(const Context& ctx, const std::vector<Road>& roads, const std::vector<Site>& sites, Scene& scene, std::vector<Glimpse>& shown) {
   // Street lamps stand there by day as well.
   struct Post {
     double x, y, z, nx, nz;
@@ -102,7 +103,10 @@ void present_lights(const Context& ctx, const std::vector<Road>& roads, const st
     scene.shine(l);
   }
   std::map<std::tuple<std::string, std::string, std::string, double, double, int, int>, std::vector<Pane>> known;
-  for (const Site& b : sites) {
+  std::map<std::pair<size_t, size_t>, Window*> windows;
+  for (Glimpse& g : shown) windows[{g.site, g.pane}] = &g.window;
+  for (size_t site = 0; site < sites.size(); ++site) {
+    const Site& b = sites[site];
     auto [it, added] = known.try_emplace({b.type, b.style, b.shape, b.w, b.d, b.floors, b.mirror});
     if (added) it->second = panes(b);
     const Kind* kind = is_fort(b.type) ? nullptr : kind_of(b.type);
@@ -146,18 +150,20 @@ void present_lights(const Context& ctx, const std::vector<Road>& roads, const st
     for (size_t i = 0; i < it->second.size(); ++i) {
       const Pane& p = it->second[i];
       if (in) {
-        int room = -1;
-        const double x = p.at[0] - p.face[0] * .6, z = p.at[2] - p.face[2] * .6;
-        for (size_t k = 0; k < in->rooms.size() && room < 0; ++k)
-          if (in->rooms[k].floor == p.floor && in->rooms[k].r.holds(x, z)) room = int(k);
+        const int room = room_behind(*in, p);
         if (room < 0 || !on[size_t(room)]) continue;
         Lamp l;
         l.at[0] = float(b.x + c * p.at[0] + s * p.at[2]), l.at[1] = float(y0 + p.at[1]), l.at[2] = float(b.z - s * p.at[0] + c * p.at[2]);
         l.face[0] = float(c * p.face[0] + s * p.face[2]), l.face[2] = float(-s * p.face[0] + c * p.face[2]);
         warmth(coolness(room + 10), .7, l);
-        l.half_w = open ? 0.f : float(p.half_w), l.half_h = open ? 0.f : float(p.half_h);
+        // Where the room itself is seen, the pane does not glow.
+        const auto window = windows.find({site, i});
+        const bool through = open || window != windows.end();
+        if (window != windows.end())
+          for (int k = 0; k < 3; ++k) window->second->gain[k] = float(kShine * l.color[k]);
+        l.half_w = through ? 0.f : float(p.half_w), l.half_h = through ? 0.f : float(p.half_h);
         if (p.floor == 0) l.cast = float(1.1 * p.half_w * p.half_h * 4), l.reach = 9;
-        if (!open || p.floor == 0) scene.shine(l);
+        if (!through || p.floor == 0) scene.shine(l);
         continue;
       }
       const int n = int(i) + 10;

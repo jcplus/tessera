@@ -768,6 +768,13 @@ const Interior& interior_of(const Site& b) {
   return known[key] = std::move(l.in);
 }
 
+int room_behind(const Interior& in, const Pane& p) {
+  const double x = p.at[0] - p.face[0] * .6, z = p.at[2] - p.face[2] * .6;
+  for (size_t k = 0; k < in.rooms.size(); ++k)
+    if (in.rooms[k].floor == p.floor && in.rooms[k].r.holds(x, z)) return int(k);
+  return -1;
+}
+
 Json to_json(const Interior& in) {
   auto near = [](double v) { return std::round(v * 1000) / 1000; };
   Json rooms = Json::array(), ways = Json::array(), pieces = Json::array(), spots = Json::array(), solid = Json::array();

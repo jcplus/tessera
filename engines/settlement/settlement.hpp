@@ -351,7 +351,8 @@ constexpr double kPanelInset = 0;
 // buildings.cpp
 uint32_t barn_wall(const Style& s);
 // `inside`: with the rooms of interior_of, their openings unglazed.
-Mesh building(const Site& b, SolidParts* solid = nullptr, double roof_snow = 0, bool inside = false);
+// `seen`: with the glass set back, for windows with their rooms to lie before it.
+Mesh building(const Site& b, SolidParts* solid = nullptr, double roof_snow = 0, bool inside = false, bool seen = false);
 Mesh fortification(const Site& b, SolidParts* solid = nullptr);
 // The glass of a building, in its own axes: the middle of each pane, the way
 // it faces, half its size, and its floor. `shop`: a shop window or a lobby.
@@ -369,8 +370,24 @@ bool flue(const Site& b, P3& mouth);
 // How near a building has to be for its rooms to be drawn, metres.
 constexpr double kInside = 60;
 bool seen_inside(const Site& b, const Scene& scene);
-// Lit windows, rooms and street lamps at the time of weather.state.
-void present_lights(const Context& ctx, const std::vector<Road>& roads, const std::vector<Site>& sites, Scene& scene);
+// A pane of a building behind which its room is shown.
+struct Glimpse {
+  size_t site, pane;  // in the sites, and in panes() of that one
+  Window window;
+};
+// Lit windows, rooms and street lamps at the time of weather.state; the panes
+// of `shown` that are lit take the colour of their light.
+void present_lights(const Context& ctx, const std::vector<Road>& roads, const std::vector<Site>& sites, Scene& scene, std::vector<Glimpse>& shown);
+
+// glimpse.cpp
+// Beyond kInside and as far as this, windows show their rooms to who can draw
+// that, metres; at most kGlimpsed rooms to a picture, the nearest.
+constexpr double kGlimpse = 200;
+constexpr size_t kGlimpsed = 24;
+using Shells = std::map<std::string, std::shared_ptr<const Mesh>>;  // buildings with their rooms, by plan
+// Chooses the panes, and tells the scene what each room looks like.
+std::vector<Glimpse> glimpses(const Context& ctx, const std::vector<Site>& sites, Scene& scene, Shells& known);
+std::string mesh_key(const Site& b);  // the same for buildings that are alike
 
 // ground.cpp
 // Style of the place from the climate band and the height above the sea.
@@ -399,6 +416,7 @@ class Settlement : public Engine {
 #endif
   plant::Moss moss_;
   plant::Climbers climbers_;
+  Shells shells_;
   void present_climbers(const Context& ctx, const std::vector<Site>& sites, Scene& scene);
   double since_ = 1;  // seconds since the crossings were looked at
   // The cloth of settlement.flags, made anew when the list changes.

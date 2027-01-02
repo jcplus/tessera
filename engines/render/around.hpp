@@ -22,15 +22,37 @@
 //   32..35 coastal optical field offset (0: absent), grid side, metres per cell,
 //          model metres per world unit. Each cell: bed, surface, albedo RGB, caustic.
 //          The water transmission coefficients follow the last cell.
+//   36     windows seen   37 where their records begin, over 64
+//   38     radians across a pixel (0: a parallel view)   39 else metres across one
+//   40..42 where a parallel view looks
+//          The records and rooms of the windows are laid out as interior.inl tells.
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <vector>
 
 namespace tessera::render {
 
 struct Around {
-  static constexpr int kHead = 36, kWide = 128, kHigh = 32, kLamps = 16;
+  static constexpr int kHead = 44, kWide = 128, kHigh = 32, kLamps = 16;
   std::vector<float> q = std::vector<float>(kHead, 0.f);
+
+  // Large blocks that stay the same from picture to picture, told by `id`, which
+  // follow q at their places. They are copied once, into whatever reads the table.
+  struct Block {
+    size_t at;
+    uint64_t id;
+    const std::vector<float>* data;
+  };
+  std::vector<Block> tail;
+  size_t size() const { return tail.empty() ? q.size() : tail.back().at + tail.back().data->size(); }
+  void settle() {  // the whole table in q
+    q.resize(size(), 0.f);
+    for (const Block& b : tail) std::copy(b.data->begin(), b.data->end(), q.begin() + b.at);
+    tail.clear();
+  }
 };
 
 }  // namespace tessera::render

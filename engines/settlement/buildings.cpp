@@ -94,7 +94,7 @@ Json wings_of(const Site& b) {
   return out;
 }
 
-Mesh building(const Site& b, SolidParts* solid, double roof_snow, bool inside) {
+Mesh building(const Site& b, SolidParts* solid, double roof_snow, bool inside, bool seen) {
   const Kind& k = *kind_of(b.type);
   const Style& s = kStyles[std::max(0, style_index(b.style))];
   const std::string id = k.id;
@@ -178,6 +178,7 @@ Mesh building(const Site& b, SolidParts* solid, double roof_snow, bool inside) {
     return m;
   }
   if (inside) hollow(kit, b, k, s, masses, interior_of(b));
+  const double back = seen ? .007 : 0;  // of the glass, behind the windows that show the rooms
 #ifdef TESSERA_WITH_MANIFOLD
   const bool furnished = collision && b.rooms;  // what stands inside stops things too
   if (furnished)
@@ -231,7 +232,7 @@ Mesh building(const Site& b, SolidParts* solid, double roof_snow, bool inside) {
           kit.mat = m_wood;
           fc.rect(kit, o.face, u0 - .1, u1 + .1, o.y - .1, o.y + o.h + .1, .02 - kPanelInset, office ? s.trim : 0x3a3a3c);
           kit.mat = m_glass;
-          fc.rect(kit, o.face, u0, u1, o.y, o.y + o.h, .04 - kPanelInset, s.glass);
+          fc.rect(kit, o.face, u0, u1, o.y, o.y + o.h, .04 - kPanelInset - back, s.glass);
         }
         if (shop) {
           kit.mat = m_wall;
@@ -244,7 +245,7 @@ Mesh building(const Site& b, SolidParts* solid, double roof_snow, bool inside) {
         kit.mat = m_wood;
         if (!office) fc.rect(kit, o.face, u0 - .08, u1 + .08, o.y - .08, o.y + o.h + .08, .02 - kPanelInset, s.trim);
         kit.mat = m_glass;
-        fc.rect(kit, o.face, u0, u1, o.y, o.y + o.h, .035 - kPanelInset, s.glass);
+        fc.rect(kit, o.face, u0, u1, o.y, o.y + o.h, .035 - kPanelInset - back, s.glass);
         kit.mat = m_wood;
         if (!office) {
           fc.rect(kit, o.face, o.u - .03, o.u + .03, o.y, o.y + o.h, .045 - kPanelInset, s.trim);

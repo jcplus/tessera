@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <set>
 #include <tuple>
 
 #include "around.hpp"
@@ -16,6 +17,7 @@
 #include "coastal_appearance.hpp"
 #include "coastal_sources.inc"
 #include "dive.hpp"
+#include "interior.hpp"
 #include "lampshade.hpp"
 #include "sheen.hpp"
 #include "smoke.hpp"
@@ -50,6 +52,11 @@ using namespace shared;
 #define OPT_RIPPLES ripples(optical,float2(p.x,p.z)*(4.f*model),.04f)
 #define OPT_SKY sky_seen(optical,normalize(refl))
 #include "coastal_appearance.inl"
+#define O2 float2
+#define ROOM_SKY(r) sky_seen(optical,r)
+#include "interior.inl"
+#undef ROOM_SKY
+#undef O2
 #undef OPT_RIPPLES
 #undef OPT_SKY
 #undef OPTICS
@@ -150,6 +157,9 @@ using namespace metal;
 #define OPT_RIPPLES ripples(optical,float2(p.x,p.z)*(4.f*model),.04f)
 #define OPT_SKY sky_seen(optical,normalize(refl))
 )" + kCoastalAppearance + R"(
+#define O2 float2
+#define ROOM_SKY(r) sky_seen(optical,r)
+)" + kInteriorLaws + R"(
 struct Map { float4 x, y, z, info; };
 struct Inst { float4 r0, r1, r2, r3; };
 // eye.w: the gain of the exposure.
@@ -263,6 +273,10 @@ fragment float4 fs(V i [[stage_in]], constant U& u [[buffer(1)]], device const f
   float4 fog = mist(around, u.eye.xyz, -normalize(toEye), length(toEye), u.sun.xyz);
   if (dot(i.n, i.n) < 1e-6) return float4(pow(clamp(((i.c + far * f) * fog.w + fog.rgb) * u.eye.w, 0.0, 1.0), float3(1 / 2.2)), 1);
   float3 n = normalize(i.n);
+  if (i.mat.x > 3.5) {  // a window, see interior.hpp
+    float3 room = pane_seen(int(i.mat.x - 3.5), i.w, -normalize(toEye), length(toEye), u.sky.rgb, around);
+    return float4(pow(clamp((mix(room, far, f) * fog.w + fog.rgb) * u.eye.w, 0.0, 1.0), float3(1 / 2.2)), 1);
+  }
   if (i.mat.x > 1.5) i.mat.x -= 2;  // thin, see kThin
   else if (dot(n, i.face) * dot(i.face, toEye) < 0) n = -n;
   float loose = min(-i.film * 2.5, 1.0), snow = 0;
@@ -309,6 +323,8 @@ class Render : public Engine {
     declare(d, R"J({
       "render.exposure":{"kind":"object","for":"internal","holds":{"stops":"gain the eye has adapted to","target":"gain asked for by the meter",
         "metered":"mean of the picture, stops"},"when":"render.image with exposure auto"},
+      "render.interior":{"kind":"table","for":"host","holds":["red of a point of a photo, linear 0..1, times white the light of the scene","green","blue","metres from the opening into the room; points row by row from the top, the 25 photos in turn"],"when":"render.capture, the last room taken"},
+      "render.interior_guide":{"kind":"table","for":"host","holds":["metres to the nearest surface of the room, negative inside it; cells across run fastest, then down, then into the room"],"when":"render.capture, the last room taken"},
       "render.lampshade":{"kind":"table","for":"host","holds":["for each of 128 distances, evenly to the reach of the lamp: metres its light has to rise for each metre along the ground to pass over what stands nearer, -1e6 for nothing","metres from the lamp at which that becomes what the next distance has, 1e6 for not before it"],"when":"render.lampshades"},
       "render.texture":{"kind":"table","for":"host","holds":["red, linear 0..1","green","blue","height, 0..1","slope along u","slope along v","roughness, 0..1","metal, 0..1"],"when":"render.texture, the last one asked for"}})J");
     d["presents"] = false;
@@ -318,20 +334,27 @@ class Render : public Engine {
       "width":"default 1280","height":"default 800","yaw":"degrees around the target, default 20",
       "pitch":"degrees above the horizon, default 38","distance":"metres, default 1.2 x size",
       "target":"[x,y,z], default world centre","fov":"degrees, default 37","projection":"perspective|orthographic",
-      "supersample":"cpu antialiasing factor 1..4, default 2","path":"write a PNG here",
+      "supersample":"cpu antialiasing factor 1..4, default 2","far_rooms":"bool: windows of far buildings show their rooms, default true","path":"write a PNG here",
       "metres_per_unit":"physical metres per world unit for optical depth, default 1","encode":"base64: inline PNG; rgb8: inline base64 of packed RGB bytes, no PNG compression","fog":"exp2 density per metre, default 0.55/(1.2 x size), the same from any camera distance, scaled by weather","shadows":"samples per side of each cascade of the sun's shadow, 256..8192, 0 for none, default 2048","cascades":"cascades of the sun's shadow, nearest first, 1..4, default 4; the last holds all in view","exposure":"stops of gain, -16..16, default 0; or \"auto\" to meter the picture","compensation":"auto: stops added to the metered gain, -16..16, default 0","limits":"auto: [least, most] stops of gain, default [-2, 1.5], so that night stays darker than day","low":"auto: share of the darkest pixels left out of the meter, default 0.1","high":"auto: share of pixels up to the brightest counted, default 0.9","seconds":"auto: since the last picture; the eye adapts from render.exposure towards the meter, 0 at once, default 0","brighter":"auto: rate per second at which the eye adapts to more light, default 3","darker":"auto: rate per second at which it adapts to less, default 1","occlusion":"0..1 darkening where the sky is hidden, default 0.75","cloud_scale":"pixels to a ray through the clouds, each way, 1..8, default 2","reuse_clouds":"reuse previous frame's cloud rays in consecutive views, default false","ignore_weather":"use the fixed daylight instead of weather.state, default false"})"));
     o["submit"] = op_spec("Add meshes or posed bodies for standalone use (no other engines needed).", Json::parse(R"J({"meshes":"[{name, positions[], colors[], indices[], material: {roughness, metal, sheen, specular} 0..1 each, default a plain matte surface}]","bodies":"[{body: preset name or {preset|archetype, params, colors, pattern}, x, y, z, yaw, pitch (nose up), roll (right side down) (degrees), clip, time (seconds), face: {movement: 0..1}, bipeds only, names under `face` in people.looks}]","plants":"[{plant: preset name or {preset|archetype, params, colors}, variant, x, y, z, yaw, pitch, roll (degrees), clip: calm|breeze|gale (sway, not for succulents), time (seconds)}]","crafts":"[{craft: preset name or {preset|archetype, params, colors}, x, y, z, yaw, pitch, roll (degrees), scale}]; the answer lists under `crafts` the size of each and its mounts in the world: {name: nozzle|wingtip|launch|wheel, at, way, radius}"})J"));
     o["texture"] = op_spec("Work out a surface that repeats without a seam, from how the stuff is made, into the table render.texture: poured concrete, a floor, painted steel, wood, what is under the skin of each, matted silk, knitted wool. As new; with worn the years that grime.wear has worked out lie over it. The live renderer draws with these; render.image does not yet.",
                            Json::parse(R"({"kind":"concrete | floor | aggregate | steel | rust | wood | raw_wood | silk | knit","worn":"bool: with the wear of the surface that grime.wear last laid out, over its whole square","size":"points to a side, 16..2048, default 512","seed":"default 1","list":"true to tell the kinds with their size in metres instead"})"));
+    o["capture"] = op_spec("Photograph the room behind an opening, 25 times through it from outside, and keep it under a name for windows to show. The opening is the whole front wall of the room's box; what stands before it is left out. Light, lamps and shadows are those of render.image, without air. Gives past_back, the share of the photos that looks past the back wall, and fills the tables render.interior and render.interior_guide.",
+                           Json::parse(R"J({"name":"of the room; one of the same name is replaced, at most 64","at":"[x,y,z], middle of the opening","yaw":"degrees, the way out of the room, 0 for +z, default 0","width":"metres of the opening, 0.1..100","height":"metres of the opening, 0.1..100","depth":"metres of the room behind it, 0.1..100","tile":"points across a photo, 32..480, default 240; up they follow the shape of the opening, 16..480","guide":"cells to a side of the distance field, 16..96, default 64","white":"brightness stored as white, 0.5..100, default 4"})J"));
+    o["windows"] = op_spec("Set up windows that show captured rooms. Each is seen from its front only and casts no shadow. All are checked before any is taken.",
+                           Json::parse(R"J({"windows":"[{room, at: [x,y,z] middle of the pane, yaw: degrees the way out, default 0, width, height (metres), part: [u0,v0,u1,v1] of the room's opening from its top left, default all of it, gain: of the colour, a number or [r,g,b] 0..100, default 1, day: share of the light of the sky added to the gain, 0..100, default 0, glass: 0..1 mirroring of the sky, default 1}]; added to those there are, at most 4096","clear":"drop those there are first"})J"));
     o["lampshades"] = op_spec("Work out what stands in the light of lamps that stay where they are, into the table render.lampshade, for a renderer of the host: 1024 directions from +x to +z of each lamp in turn. A point at a distance d along the ground from a lamp at height y is in shadow below y + d times the first value there, or the next one if d is past the second. What people, animals, aircraft and passing effects hide is left out, and what hangs clear of the ground. render.image works them out by itself. Asked again after something has moved, only the lamps near it are worked out anew: changed tells for each lamp whether its table is another than the last time.",
                               Json::parse(R"J({"lamps":"[{at: [x,y,z], reach: metres, 0.2..200}], default those of the scene that no body carries","most":"lamps at most, 1..256, default 32"})J"));
     o["crafts"] = op_spec("The crafts that submit takes, fighter, flying_wing and missile: params with ranges, colour regions.", Json());
-    o["clear"] = op_spec("Drop submitted meshes.", Json());
+    o["clear"] = op_spec("Drop submitted meshes, captured rooms and windows.", Json());
     return d;
   }
 
   Json call(Context& ctx, const std::string& op, const Json& a) override {
+    if (op == "capture") return capture(ctx, a);
+    if (op == "windows") return interiors_.set_windows(a);
     if (op == "reset" || op == "clear") {
+      interiors_.clear();
       extra_.meshes.clear();
       extra_.instances.clear();
       return Json::object();
@@ -512,6 +535,7 @@ class Render : public Engine {
   }
 
   void present(Context&, Scene& scene) override {
+    interiors_.present(scene);
     for (const auto& m : extra_.meshes) scene.add(m);
     for (const auto& [name, list] : extra_.instances) {
       auto& to = scene.instances[name];
@@ -523,6 +547,10 @@ class Render : public Engine {
   Scene extra_;
   Clouds clouds_;
   Smoke smoke_;
+  render::Interiors interiors_;
+  std::shared_ptr<gpu::Buffer> around_;
+  std::map<size_t, std::pair<uint64_t, size_t>> standing_;  // where in it: which block, how long
+  size_t rooms_taken_ = 0;  // by the picture being drawn
   render::Lampshades shades_, told_shades_;  // for pictures, and for a host that draws for itself
   std::string mirror_sky_key_;
   std::vector<float> mirror_sky_;
@@ -820,7 +848,7 @@ class Render : public Engine {
   // holds all that is in view. The others each hold a slice of the view in
   // depth, as a ball about it, so that they keep their size as the camera
   // turns; they move by whole texels, so that the edges of shadows hold still.
-  static void place_maps(Frame& fr, Triangles& tris, int shadow_size, int cascades, double occlusion) {
+  static void place_maps(Frame& fr, Triangles& tris, int shadow_size, int cascades, double occlusion, const std::vector<V3>* box = nullptr) {
     const float* s = fr.light.sun;
     double sl = std::sqrt(double(s[0]) * s[0] + s[1] * s[1] + s[2] * s[2]);
     double across = std::hypot(s[0], s[2]);
@@ -839,7 +867,12 @@ class Render : public Engine {
       for (int i = 0; i < 3; ++i) d += (p[i] - fr.eye[i]) * fr.look[i];
       near = std::min(near, d), far = std::max(far, d);
     };
-    for (size_t di = 0; di < tris.view_draws.size(); ++di) {
+    if (box)  // the corners of what is to be covered, whatever looks at it
+      for (const V3& c : *box) {
+        const float p[3] = {float(c.x), float(c.y), float(c.z)};
+        add_point(p);
+      }
+    for (size_t di = 0; !box && di < tris.view_draws.size(); ++di) {
       const gpu::Draw& dr = tris.view_draws[di];
       if (dr.instance_count == 1) {
         const InstData& in = tris.instances[dr.first_instance];
@@ -1026,6 +1059,13 @@ class Render : public Engine {
   // Colour of a point on the triangle at t, weighted q0, q1, q2.
   static void shade(const Frame& fr, const std::vector<float>& sunmap, const std::vector<float>& open, const float* t, float q0, float q1, float q2,
                     float out[3]) {
+    light_of(fr, sunmap, open, t, q0, q1, q2, out);
+    for (int i = 0; i < 3; ++i) out[i] = std::pow(std::clamp(out[i], 0.f, 1.f), 1 / 2.2f);
+  }
+
+  // The light of that point as it reaches the eye, linear, with the gain.
+  static void light_of(const Frame& fr, const std::vector<float>& sunmap, const std::vector<float>& open, const float* t, float q0, float q1, float q2,
+                       float out[3]) {
     using laws::float3;
     const Light& L = fr.light;
     float a[kVertex];
@@ -1042,6 +1082,7 @@ class Render : public Engine {
     float u[3] = {t1[0] - t[0], t1[1] - t[1], t1[2] - t[2]}, v[3] = {t2[0] - t[0], t2[1] - t[1], t2[2] - t[2]};
     float face[3] = {u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]};
     auto dot = [](const float* x, const float* y) { return x[0] * y[0] + x[1] * y[1] + x[2] * y[2]; };
+    const bool pane = a[10] > 3.5f;  // a window, see interior.hpp
     if (a[10] > 1.5f) a[10] -= kThin;
     else if (dot(n, face) * dot(face, eye) < 0) n[0] = -n[0], n[1] = -n[1], n[2] = -n[2];
     const float far = std::sqrt(dot(eye, eye)), d = far * L.density;
@@ -1059,7 +1100,8 @@ class Render : public Engine {
     }
     const float3 normal(n[0], n[1], n[2]);
     laws::float4 wet(0, 0, 0, 1);
-    if (!glows) {
+    if (pane) lit = laws::pane_seen(int(a[10] + kThin - 3.5f), at, way, far, float3(L.sky[0], L.sky[1], L.sky[2]), q);
+    else if (!glows) {
       const float cloud = fr.clouds.at(p), shadow = dot(n, L.sun) > 0 ? laws::sunlit(sunmap.data(), at, normal) : 0;
       const float* open_map = reinterpret_cast<const float*>(&fr.open);
       // Light thrown back by the ground falls on what faces down and comes from
@@ -1090,8 +1132,7 @@ class Render : public Engine {
     for (int i = 0; i < 3; ++i) {
       const float f = 1 - std::exp(-d * d * (1 + (kVeil[i] - 1) * L.clear));
       float c = glows ? c3[i] + air[i] * f : c3[i] * wet.w + mirrored[i] + (air[i] - c3[i] * wet.w - mirrored[i]) * f;
-      c = (c * fog.w + misty[i]) * fr.gain;
-      out[i] = std::pow(std::clamp(c, 0.f, 1.f), 1 / 2.2f);
+      out[i] = (c * fog.w + misty[i]) * fr.gain;
     }
   }
 
@@ -1153,14 +1194,20 @@ class Render : public Engine {
       }
   }
 
-  static void cpu(const Frame& fr, const Triangles& all, int ss, std::vector<float>& rgba) {
-    std::vector<float> sunmap(kSunHead), open;
+  // Depth maps of the sun's cascades, behind their table, and of the sky.
+  static void draw_maps(const Frame& fr, const Triangles& all, std::vector<float>& sunmap, std::vector<float>& open) {
+    sunmap.resize(kSunHead);
     sun_table(fr, sunmap.data());
     for (const Map& c : fr.cascades) {
       const std::vector<float> depth = draw_map(c, all);
       sunmap.insert(sunmap.end(), depth.begin(), depth.end());
     }
     if (fr.open.size > 0) open = draw_map(fr.open, all);
+  }
+
+  static void cpu(const Frame& fr, const Triangles& all, int ss, std::vector<float>& rgba) {
+    std::vector<float> sunmap, open;
+    draw_maps(fr, all, sunmap, open);
     const int W = fr.w * ss, H = fr.h * ss;
     // Nearest triangle per sample first, colour afterwards.
     struct Hit {
@@ -1184,6 +1231,29 @@ class Render : public Engine {
         o[0] += c[0], o[1] += c[1], o[2] += c[2], o[3] += 1;
       }
     for (float& v : rgba) v /= float(ss * ss);  // premultiplied coverage
+  }
+
+  // The table in a buffer of the device. The buffer is kept, and a block that
+  // already stands at its place is not written again.
+  std::shared_ptr<gpu::Buffer> table_of(const Around& a) {
+    const size_t bytes = a.size() * 4;
+    if (!around_ || around_->bytes < bytes) around_ = gpu::buffer(bytes + bytes / 4), standing_.clear();
+    float* to = static_cast<float*>(around_->data);
+    std::memcpy(to, a.q.data(), a.q.size() * 4);
+    // Whatever is written over stands no more.
+    const auto over = [&](size_t from, size_t until) {
+      for (auto it = standing_.begin(); it != standing_.end();)
+        it = it->first < until && it->first + it->second.second > from ? standing_.erase(it) : std::next(it);
+    };
+    over(0, a.q.size());
+    for (const Around::Block& b : a.tail) {
+      const auto it = standing_.find(b.at);
+      if (it != standing_.end() && it->second.first == b.id) continue;
+      over(b.at, b.at + b.data->size());
+      std::memcpy(to + b.at, b.data->data(), b.data->size() * 4);
+      standing_[b.at] = {b.id, b.data->size()};
+    }
+    return around_;
   }
 
   bool gpu(Context& ctx, const Frame& fr, const Triangles& all, std::vector<float>& rgba) {
@@ -1229,8 +1299,7 @@ class Render : public Engine {
     std::memcpy(u + 64, air, sizeof air);
     auto shade = gpu::buffer(std::max<size_t>(fr.clouds.light.size() * 4, 64));
     std::memcpy(shade->data, fr.clouds.light.data(), fr.clouds.light.size() * 4);
-    auto around = gpu::buffer(fr.around.q.size() * 4);
-    std::memcpy(around->data, fr.around.q.data(), fr.around.q.size() * 4);
+    const auto around = table_of(fr.around);
     const float clear[4] = {0, 0, 0, 0};
     std::vector<uint8_t> px;
     if (!gpu::raster(*program, "vs", "fs", *vb, *instb, all.view_draws, *ub, fr.w, fr.h, clear, px, &err, {sunmap.get(), open.get(), shade.get(), around.get()})) {
@@ -1749,6 +1818,7 @@ class Render : public Engine {
   // to less; without, it is there at once.
   static constexpr double kKey = .47;  // luminance the mean is brought to: a day as the lights of weather.state are set
   Json image(Context& ctx, const Json& a) {
+    rooms_taken_ = 0;
     const Json& how = a.get("exposure");
     if (how.is_null() || how.is_number()) {
       const double stops = how.is_number() ? how.number() : 0;
@@ -1808,64 +1878,26 @@ class Render : public Engine {
     return r;
   }
 
-  // The image as the op asks, with the gain of its exposure. With `meter` the
-  // picture is drawn on the CPU and its light, before the gain, goes there
-  // instead of into a PNG.
-  Json draw(Context& ctx, const Json& a, float gain, std::vector<float>* meter) {
-    ctx.ensure_size();
+  // The light of the moment, from the fixed daylight or the weather.
+  struct Lighting {
+    Heaven over;
+    Json weather;
+    bool cloudy = false;
+    const Json* flash = nullptr;
+    double space = 0, air_high = 1;  // on a real planet: how far out of its air the eye is
+  };
+  Lighting daylight(Context& ctx, const Json& a, Light& L, double globe, double out, bool ortho_view) {
+    Lighting lit;
+    bool& cloudy = lit.cloudy;
+    const Json*& flash = lit.flash;
+    Json& weather = lit.weather;
+    Heaven& over = lit.over;
+    double& space = lit.space;
+    double& air_high = lit.air_high;
     const int n = ctx.n;
-    Frame fr;
-    fr.w = std::clamp(a.integer("width", 1280), 16, 8192);
-    fr.h = std::clamp(a.integer("height", 800), 16, 8192);
-    int ss = std::clamp(a.integer("supersample", 2), 1, 4);
-    int shadow_size = a.integer("shadows", 2048);
-    if (shadow_size && (shadow_size < 256 || shadow_size > 8192)) throw Error("shadows must be 0 or 256..8192");
-    const int cascades = a.integer("cascades", 4);
-    if (cascades < 1 || cascades > 4) throw Error("cascades must be 1..4");
-    int cloud_scale = a.integer("cloud_scale", 2);
-    if (cloud_scale < 1 || cloud_scale > 8) throw Error("cloud_scale must be 1..8");
-    const float water_units = float(a.num("metres_per_unit", 1.0));
-    if (!(water_units > 0 && water_units <= 1000)) throw Error("metres_per_unit must be in (0,1000]");
-    double occlusion = a.num("occlusion", .75);
-    if (!(occlusion >= 0 && occlusion <= 1)) throw Error("occlusion must be 0..1");
-    double centre = (n - 1) / 2.0, mean = 0;
-    if (const Channel* h = ctx.find("terrain.height")) {
-      for (float v : h->data) mean += v;
-      mean /= h->data.size();
-    }
-    double target[3] = {centre, mean, centre};
-    if (a.get("target").is_array()) {
-      const Json& t = a.get("target");
-      for (int i = 0; i < 3; ++i) target[i] = t[i].number();
-    }
-    double yaw = a.num("yaw", 20) * M_PI / 180, pitch = clamp(a.num("pitch", 38), -89.9, 90) * M_PI / 180;
-    double dist = a.num("distance", n * 1.2), aspect = double(fr.w) / fr.h;
-    bool ortho_view = a.text("projection", "perspective") == "orthographic";
-    double eye[3] = {target[0] + dist * std::cos(pitch) * std::sin(yaw), target[1] + dist * std::sin(pitch), target[2] + dist * std::cos(pitch) * std::cos(yaw)};
-    Scene scene;
-    scene.has_eye = true, std::copy(eye, eye + 3, scene.eye);
-    if (ctx.gather) ctx.gather(scene);
-    if (scene.meshes.empty()) present(ctx, scene);
-    double up[3] = {0, 1, 0};
-    if (std::fabs(pitch) > 89.5 * M_PI / 180) up[0] = 0, up[1] = 0, up[2] = -1;
-    M4 view = look_at(eye, target, up);
-    // On a real planet the view reaches the mountains behind the horizon, and
-    // starts where the first of them can be.
-    double nearest = .5, farthest = dist * 6 + 1200, globe = 0, out = 0;
-    if (auto ps = ctx.records.find("planet.state"); ps != ctx.records.end() && ps->second.is_object() && ps->second.text("mode", "") == "real" && !ortho_view) {
-      globe = ps->second.num("radius", 0);
-      const double mid = (n - 1) / 2., tall = 1.6 * ps->second.num("relief", 0);
-      out = std::max(0., std::sqrt((eye[0] - mid) * (eye[0] - mid) + (eye[1] + globe) * (eye[1] + globe) + (eye[2] - mid) * (eye[2] - mid)) - globe);
-      nearest = std::max(clamp(.02 * dist, .5, 2), .6 * (out - tall));
-      farthest = std::max(farthest, std::sqrt(out * (out + 2 * globe)) + std::sqrt(tall * (tall + 2 * globe)));
-    }
-    M4 proj = ortho_view ? ortho(n / 2.0 * std::max(1.0, aspect), n / 2.0 * std::max(1.0, 1 / aspect), .1, dist * 4 + 1000)
-                         : perspective(a.num("fov", 37) * M_PI / 180, aspect, nearest, farthest);
-    fr.vp = mul(proj, view);
     auto srgb = [](uint32_t hex, float k, float out[3]) {
       for (int i = 0; i < 3; ++i) out[i] = std::pow(((hex >> (16 - 8 * i)) & 255) / 255.f, 2.2f) * k;
     };
-    Light& L = fr.light;
     double sl = std::sqrt(58.0 * 58 + 92 * 92 + 38 * 38);
     L.sun[0] = float(-58 / sl), L.sun[1] = float(92 / sl), L.sun[2] = float(38 / sl);
     srgb(0xcce3ff, 1.1f, L.sky), srgb(0xb0ae9c, 1.1f, L.ground), srgb(0xffedcf, 1.05f, L.sun_color), srgb(0xd6ebec, 1, L.fog);
@@ -1878,17 +1910,12 @@ class Render : public Engine {
     }
     // On a real planet the haze follows its size, and thins out as the eye
     // leaves the air; what is left above is space.
-    double space = 0, air_high = 1;
     if (globe > 0) {
       air_high = clamp(.02 * globe, 10, 8000);
       space = 1 - std::exp(-std::max(0., out - air_high) / (4 * air_high));
       L.density = float(.55 / std::min(.6 * globe, 40000.) * (.45 + .55 * air_density) * std::min(1., 3 * air_high / std::max(out, 1.)));
       if (a.has("fog")) L.density = float(a.num("fog", 0));
     } else L.density = float(ortho_view ? 0 : a.num("fog", .55 / (n * 1.2) * (.45 + .55 * air_density)));
-    bool cloudy = false;
-    const Json* flash = nullptr;
-    Json weather;
-    Heaven over;
     for (int i = 0; i < 3; ++i) over.sun[i] = L.sun[i];
     auto ws = ctx.records.find("weather.state");
     if (ws != ctx.records.end() && ws->second.is_object() && ws->second.get("light").is_object() && !a.flag("ignore_weather", false)) {
@@ -1931,16 +1958,14 @@ class Render : public Engine {
       if (cloudy) std::copy(between, between + 3, L.sun_color);
       flash = &ws->second.get("flash");
     }
-    const bool lightning = flash && flash->is_object();
-    for (int i = 0; i < 3; ++i) L.eye[i] = float(eye[i]);
-    const double tall = std::tan(a.num("fov", 37) * M_PI / 360);
-    show_lamps(scene, L, 2 * tall / fr.h, ortho_view ? n * std::max(1.0, 1 / aspect) / fr.h : 0);
-    const render::Dive dive(ctx, eye, !ortho_view);
-    if (dive.depth() > 0)  // the light that comes through the surface is worked out afterwards
-      for (Mesh& m : scene.meshes)
-        if (m.name == "water" || m.name.rfind("water.", 0) == 0) m.casts_shadow = false;
-    Triangles tris(scene, fr.vp);
-    if (cloudy) {
+    return lit;
+  }
+
+  // The shadows of the clouds over what is drawn, and a stroke of lightning.
+  void overhead(Frame& fr, const Lighting& sky, const Triangles& tris) {
+    Light& L = fr.light;
+    const Json* flash = sky.flash;
+    if (sky.cloudy) {
       double lo[3] = {1e30, 1e30, 1e30}, hi[3] = {-1e30, -1e30, -1e30};
       for (size_t di = 0; di < tris.view_draws.size(); ++di) {
         const gpu::Draw& dr = tris.view_draws[di];
@@ -1956,7 +1981,7 @@ class Render : public Engine {
       }
       fr.clouds = clouds_.shade(lo, hi);
     }
-    if (lightning) {
+    if (flash && flash->is_object()) {
       // The channel takes the place of the sun while it is the brighter one.
       const Json &beam = flash->get("beam"), &way = flash->get("direction"), &spread = flash->get("spread");
       const double middle = fr.clouds.at(L.eye);  // what the clouds leave of the sun
@@ -1966,6 +1991,334 @@ class Render : public Engine {
       }
       for (size_t i = 0; i < 3 && spread.size() == 3; ++i) L.sky[i] += float(spread[i].number()), L.ground[i] += float(.5 * spread[i].number()), L.fog[i] += float(.35 * spread[i].number());
     }
+  }
+
+  // The lamps listed by what they reach, and the table of sheen.
+  void light_lamps(Context& ctx, Around& around, const Scene& scene, const Triangles& tris, const double eye[3], const double target[3], int shadow_size) {
+    const int n = ctx.n;
+    // Tables of what stands in their light for the lamps that reach nearest to
+    // the eye and what it looks at.
+    std::vector<Lamp> near = scene.lamps;
+    std::vector<std::pair<double, size_t>> order;
+    for (size_t i = 0; i < near.size(); ++i) {
+      const Lamp& l = near[i];
+      if (render::Lampshades::suits(l)) order.push_back({std::min(std::hypot(l.at[0] - eye[0], l.at[1] - eye[1], l.at[2] - eye[2]), std::hypot(l.at[0] - target[0], l.at[1] - target[1], l.at[2] - target[2])) - l.reach, i});
+    }
+    std::sort(order.begin(), order.end());
+    for (size_t i = shadow_size ? size_t(render::Lampshades::kMost) : 0; i < order.size(); ++i) near[order[i].second].cast = 0;
+    fill_lamps(around, scene.lamps, shades_.of(scene, near, ground_of(ctx)), n);
+    for (size_t k = 12; k < tris.vertices.size(); k += kVertex)
+      if (tris.vertices[k] > 0) {  // some sheen
+        around.q[13] = float(around.q.size());
+        around.q.insert(around.q.end(), render::kSheenAlbedo, render::kSheenAlbedo + 1024);
+        break;
+      }
+  }
+
+  // What 25 cameras see through an opening, about `at` with `out` the way out
+  // of the room: they stand a depth of the room outside it and share the
+  // opening as their film. `fr` holds the light, `miss` gives what a view
+  // meets that meets nothing; `past` counts the points beyond the back wall.
+  template <class Miss>
+  static std::vector<render::Interiors::Photo> photograph(Frame& fr, const Triangles& tris, const render::Interiors::Shape& shape, const V3& at, const V3& out, Miss&& miss, bool shaded,
+                                                          size_t& past) {
+    constexpr int kSamples = 2;
+    fr.w = shape.across * kSamples, fr.h = shape.up * kSamples;
+    const double wide = shape.width, high = shape.height, deep = shape.depth, range = deep + .02;
+    const V3 right{out.z, 0, -out.x}, up{0, 1, 0}, corner = at - right * (wide / 2) + up * (high / 2);
+    Light& L = fr.light;
+    std::vector<float> sunmap, open;
+    draw_maps(fr, tris, sunmap, open);
+    std::vector<render::Interiors::Photo> photos(render::Interiors::kPhotos);
+    struct Hit {
+      float depth = 2, q0 = 0, q1 = 0;
+      uint32_t first_v = ~0u, inst_id = 0;
+    };
+    for (int k = 0; k < render::Interiors::kPhotos; ++k) {
+      const double kx = render::Interiors::kAcross[k % 5], ky = render::Interiors::kUp[k / 5];
+      const V3 from = corner + right * ((.5 - kx) * wide) - up * ((.5 - ky) * high) + out * deep;
+      for (int i = 0; i < 3; ++i) L.eye[i] = float(i == 0 ? from.x : i == 1 ? from.y : from.z);
+      // Off axis: the near plane is the opening and the film exactly fills it.
+      const double near = deep - 1e-4, far = 11 * deep + 100;
+      M4 vp;
+      for (int j = 0; j < 4; ++j) {
+        const V3 axis = j == 0 ? V3{1, 0, 0} : j == 1 ? V3{0, 1, 0} : j == 2 ? V3{0, 0, 1} : V3{0, 0, 0};
+        const V3 rel = j == 3 ? corner * -1 : axis;  // what column j adds to a point as seen from the corner
+        const double u = dot(rel, right) / wide, v = -dot(rel, up) / high, z = -dot(rel, out), one = j == 3;
+        const double w = z + deep * one;
+        vp[j * 4 + 0] = 2 * deep * u - 2 * kx * z - deep * one;
+        vp[j * 4 + 1] = deep * one - 2 * deep * v + 2 * ky * z;
+        vp[j * 4 + 2] = (w * (far + near) - 2 * far * near * one) / (far - near);
+        vp[j * 4 + 3] = w;
+      }
+      std::vector<Hit> hits(size_t(fr.w) * fr.h);
+      raster(tris, vp, fr.w, fr.h, [&](size_t i, double z, double q0, double q1, uint32_t first_v, uint32_t inst_id) {
+        if (z < hits[i].depth) hits[i] = {float(z), float(q0), float(q1), first_v, inst_id};
+      });
+      render::Interiors::Photo& photo = photos[size_t(k)];
+      photo.light.assign(size_t(shape.across) * shape.up * 3, 0.f);
+      photo.depth.assign(size_t(shape.across) * shape.up, 0.f);
+      for (int y = 0; y < shape.up; ++y)
+        for (int x = 0; x < shape.across; ++x) {
+          const size_t to = size_t(y) * shape.across + x;
+          float depths[kSamples * kSamples];
+          for (int s = 0; s < kSamples * kSamples; ++s) {
+            const int sx = x * kSamples + s % kSamples, sy = y * kSamples + s / kSamples;
+            const Hit& hit = hits[size_t(sy) * fr.w + sx];
+            float c[3];
+            if (hit.first_v == ~0u) {
+              V3 d = corner + right * ((sx + .5) / fr.w * wide) - up * ((sy + .5) / fr.h * high) - from;
+              d = unit(d);
+              const double way[3] = {d.x, d.y, d.z};
+              miss(way, c);
+              depths[s] = 1e9f;
+            } else {
+              float tri[kTriangle];
+              const InstData& in = tris.instances[hit.inst_id];
+              for (uint32_t v = 0; v < 3; ++v) xform_vertex(&tris.vertices[size_t(hit.first_v + v) * kVertex], in, tri + v * kVertex);
+              const float q[3] = {hit.q0, hit.q1, 1 - hit.q0 - hit.q1};
+              light_of(fr, sunmap, open, tri, q[0], q[1], q[2], c);
+              V3 p{0, 0, 0};
+              for (int v = 0; v < 3; ++v) p = p + V3{tri[v * kVertex], tri[v * kVertex + 1], tri[v * kVertex + 2]} * q[v];
+              depths[s] = float(-dot(p - at, out));
+              if (shaded) {  // under even light, faces are told apart by the way they look
+                V3 m{0, 0, 0};
+                for (int v = 0; v < 3; ++v) m = m + V3{tri[v * kVertex + 3], tri[v * kVertex + 4], tri[v * kVertex + 5]} * q[v];
+                if (dot(m, m) > 1e-6) {
+                  m = unit(m);
+                  if (dot(m, from - p) < 0) m = m * -1;
+                  const double by = .72 + .16 * m.y + .12 * std::fabs(dot(m, right));
+                  for (float& v : c) v = float(v * by);
+                }
+              }
+            }
+            for (int i = 0; i < 3; ++i) photo.light[to * 3 + i] += std::max(0.f, c[i]) / (kSamples * kSamples);
+          }
+          // A depth that was measured, never a mean of several.
+          std::sort(depths, depths + kSamples * kSamples);
+          const float d = depths[(kSamples * kSamples - 1) / 2];
+          past += d > range + .01;
+          photo.depth[to] = float(std::clamp<double>(d, 1e-4, range));
+        }
+    }
+    return photos;
+  }
+
+  // The rooms that windows in view ask for and that are not yet held: each is
+  // taken of its building alone, under even light from all round and none from
+  // sun or lamps, so that it serves at any hour.
+  void take_rooms(Context& ctx, const Scene& scene, const std::vector<const Window*>& windows) {
+    struct Job {
+      const std::string* name;
+      const RoomView* view;
+      std::shared_ptr<render::Interiors::Room> room;
+    };
+    std::vector<Job> jobs;
+    std::set<std::string> asked;
+    for (const Window* w : windows) {
+      const auto it = scene.rooms.find(w->room);
+      if (interiors_.has(w->room) || it == scene.rooms.end() || !it->second.mesh || !asked.insert(w->room).second) continue;
+      jobs.push_back({&it->first, &it->second, nullptr});
+    }
+    share_out(int(jobs.size()), 1, [&](int from, int to) {
+      for (int j = from; j < to; ++j) jobs[size_t(j)].room = take_room(*jobs[size_t(j)].view);
+    });
+    for (Job& job : jobs) interiors_.keep_own(*job.name, std::move(job.room));
+    rooms_taken_ += jobs.size();
+  }
+
+  static std::shared_ptr<render::Interiors::Room> take_room(const RoomView& view) {
+    render::Interiors::Shape shape;
+    shape.width = std::clamp<double>(view.width, .1, 100), shape.height = std::clamp<double>(view.height, .1, 100), shape.depth = std::clamp<double>(view.depth, .1, 100);
+    shape.across = 96, shape.guide = 32, shape.white = 4;
+    shape.up = 2 * int(std::clamp(std::round(shape.across * shape.height / shape.width / 2), 8., 96.));
+    const V3 at{view.at[0], view.at[1], view.at[2]}, out{view.face[0], 0, view.face[2]};
+    Scene alone;
+    alone.meshes.push_back(within_sight(*view.mesh, shape, at, out));
+    M4 every{};
+    every[15] = 1;
+    const Triangles tris(alone, every);
+    Frame fr;
+    Light& L = fr.light;
+    L.sun[0] = 0, L.sun[1] = 1, L.sun[2] = 0, L.density = 0;
+    for (int i = 0; i < 3; ++i) L.sun_color[i] = 0, L.sky[i] = L.ground[i] = L.fog[i] = 1;
+    size_t past = 0;
+    const auto photos = photograph(fr, tris, shape, at, out, [](const double[3], float c[3]) { c[0] = c[1] = c[2] = .6f; }, true, past);
+    return render::Interiors::pack(shape, photos);
+  }
+
+  // The triangles of a building that some camera of the room can see: those
+  // that do not lie wholly before the opening, or wholly beyond one side of all
+  // that is seen through it. The photos are the same as of the whole building.
+  static Mesh within_sight(const Mesh& m, const render::Interiors::Shape& shape, const V3& at, const V3& out) {
+    const V3 right{out.z, 0, -out.x};
+    const double wide = shape.width, high = shape.height, deep = shape.depth;
+    const double across = 2 * render::Interiors::kAcross[4] * wide / 2 + wide / 2, upward = 2 * render::Interiors::kUp[4] * high / 2 + high / 2;
+    std::vector<uint8_t> beyond(m.positions.size() / 3);
+    for (size_t v = 0; v < beyond.size(); ++v) {
+      const V3 p = V3{m.positions[v * 3], m.positions[v * 3 + 1], m.positions[v * 3 + 2]} - at;
+      const double x = dot(p, right), y = p.y, z = -dot(p, out);
+      // A cut through the sight of the outermost camera widens by this a metre of depth.
+      const double wider = z / deep, a = wide / 2 + (across - wide / 2) * wider, b = high / 2 + (upward - high / 2) * wider;
+      beyond[v] = (z < -.05) | (x > a + .05) << 1 | (x < -a - .05) << 2 | (y > b + .05) << 3 | (y < -b - .05) << 4;
+    }
+    Mesh out_;
+    out_.name = m.name, out_.material = m.material, out_.double_sided = m.double_sided, out_.casts_shadow = m.casts_shadow, out_.glows = m.glows, out_.thin = m.thin;
+    std::vector<uint32_t> to(beyond.size(), ~0u);
+    const auto copy = [](std::vector<float>& into, const std::vector<float>& from, size_t v, size_t n) {
+      if (!from.empty()) into.insert(into.end(), from.begin() + v * n, from.begin() + (v + 1) * n);
+    };
+    for (size_t t = 0; t + 2 < m.indices.size(); t += 3) {
+      if (beyond[m.indices[t]] & beyond[m.indices[t + 1]] & beyond[m.indices[t + 2]]) continue;
+      for (int k = 0; k < 3; ++k) {
+        const uint32_t v = m.indices[t + k];
+        if (to[v] == ~0u) {
+          to[v] = uint32_t(out_.positions.size() / 3);
+          copy(out_.positions, m.positions, v, 3), copy(out_.normals, m.normals, v, 3), copy(out_.colors, m.colors, v, 3);
+          copy(out_.film, m.film, v, 1), copy(out_.materials, m.materials, v, 4), copy(out_.charge, m.charge, v, 2), copy(out_.tangents, m.tangents, v, 3);
+        }
+        out_.indices.push_back(to[v]);
+      }
+    }
+    return out_;
+  }
+
+  // A room photographed through its opening by 25 cameras that stand a depth of
+  // the room outside it and share the opening as their film.
+  Json capture(Context& ctx, const Json& a) {
+    const std::string name = a.text("name", "");
+    if (name.empty()) throw Error("a room needs a name");
+    const render::Interiors::Shape shape = render::Interiors::read(a);
+    const Json& where = a.get("at");
+    if (!where.is_array() || where.size() != 3) throw Error("a room needs at: [x, y, z], the middle of its opening");
+    V3 at{where[0].number(), where[1].number(), where[2].number()};
+    const double yaw = a.num("yaw", 0) * M_PI / 180;
+    for (double v : {at.x, at.y, at.z, yaw})
+      if (!std::isfinite(v)) throw Error("at and yaw must be finite");
+    if (!interiors_.room_for(name)) throw Error("at most 64 rooms");
+    ctx.ensure_size();
+    const double wide = shape.width, high = shape.height, deep = shape.depth;
+    const V3 out{std::sin(yaw), 0, std::cos(yaw)}, right{out.z, 0, -out.x}, up{0, 1, 0};
+    const V3 middle = at + out * deep, beyond = at - out * (deep / 2);
+    const double eye[3] = {middle.x, middle.y, middle.z}, target[3] = {beyond.x, beyond.y, beyond.z};
+    Frame fr;
+    Scene scene;
+    scene.has_eye = true, std::copy(eye, eye + 3, scene.eye);
+    if (ctx.gather) ctx.gather(scene);
+    if (scene.meshes.empty() && scene.windows.empty()) present(ctx, scene);
+    Light& L = fr.light;
+    Lighting sky = daylight(ctx, a, L, 0, 0, false);
+    L.density = 0;  // the air comes in when the window is drawn
+    for (int i = 0; i < 3; ++i) L.eye[i] = float(eye[i]);
+    show_lamps(scene, L, wide / (shape.across * deep), 0);
+    M4 every{};
+    every[15] = 1;  // nothing is left out of view
+    Triangles tris(scene, every);
+    overhead(fr, sky, tris);
+    for (int i = 0; i < 3; ++i) fr.eye[i] = eye[i];
+    fr.look[0] = -out.x, fr.look[1] = 0, fr.look[2] = -out.z;
+    fr.wide = wide / 2 / deep, fr.high = high / 2 / deep;
+    std::vector<V3> box;
+    for (int c = 0; c < 8; ++c)
+      box.push_back(at + right * ((c & 1 ? .5 : -.5) * wide) + up * ((c & 2 ? .5 : -.5) * high) + out * (c & 4 ? .05 : -deep - .05));
+    place_maps(fr, tris, 2048, 1, .75, &box);
+    light_lamps(ctx, fr.around, scene, tris, eye, target, 2048);
+    const Firmament firmament(sky.over, L);
+    size_t past = 0;
+    const auto photos = photograph(fr, tris, shape, at, out, [&](const double way[3], float c[3]) { firmament.at(way, 0, c); }, false, past);
+    const size_t bytes = interiors_.keep(name, shape, photos, &ctx.tables["render.interior"], &ctx.tables["render.interior_guide"]);
+    const double beyond_back = double(past) / (double(render::Interiors::kPhotos) * shape.across * shape.up);
+    Json r = Json::object();
+    r["name"] = name, r["width"] = wide, r["height"] = high, r["depth"] = deep, r["white"] = shape.white;
+    r["tile"] = shape.across, r["tile_height"] = shape.up, r["guide"] = shape.guide, r["bytes"] = double(bytes), r["past_back"] = beyond_back;
+    if (beyond_back > .002) r["note"] = "the cameras look past the back wall: is depth right, and is the room closed?";
+    return r;
+  }
+
+  // The image as the op asks, with the gain of its exposure. With `meter` the
+  // picture is drawn on the CPU and its light, before the gain, goes there
+  // instead of into a PNG.
+  Json draw(Context& ctx, const Json& a, float gain, std::vector<float>* meter) {
+    ctx.ensure_size();
+    const int n = ctx.n;
+    Frame fr;
+    fr.w = std::clamp(a.integer("width", 1280), 16, 8192);
+    fr.h = std::clamp(a.integer("height", 800), 16, 8192);
+    int ss = std::clamp(a.integer("supersample", 2), 1, 4);
+    int shadow_size = a.integer("shadows", 2048);
+    if (shadow_size && (shadow_size < 256 || shadow_size > 8192)) throw Error("shadows must be 0 or 256..8192");
+    const int cascades = a.integer("cascades", 4);
+    if (cascades < 1 || cascades > 4) throw Error("cascades must be 1..4");
+    int cloud_scale = a.integer("cloud_scale", 2);
+    if (cloud_scale < 1 || cloud_scale > 8) throw Error("cloud_scale must be 1..8");
+    const float water_units = float(a.num("metres_per_unit", 1.0));
+    if (!(water_units > 0 && water_units <= 1000)) throw Error("metres_per_unit must be in (0,1000]");
+    double occlusion = a.num("occlusion", .75);
+    if (!(occlusion >= 0 && occlusion <= 1)) throw Error("occlusion must be 0..1");
+    double centre = (n - 1) / 2.0, mean = 0;
+    if (const Channel* h = ctx.find("terrain.height")) {
+      for (float v : h->data) mean += v;
+      mean /= h->data.size();
+    }
+    double target[3] = {centre, mean, centre};
+    if (a.get("target").is_array()) {
+      const Json& t = a.get("target");
+      for (int i = 0; i < 3; ++i) target[i] = t[i].number();
+    }
+    double yaw = a.num("yaw", 20) * M_PI / 180, pitch = clamp(a.num("pitch", 38), -89.9, 90) * M_PI / 180;
+    double dist = a.num("distance", n * 1.2), aspect = double(fr.w) / fr.h;
+    bool ortho_view = a.text("projection", "perspective") == "orthographic";
+    double eye[3] = {target[0] + dist * std::cos(pitch) * std::sin(yaw), target[1] + dist * std::sin(pitch), target[2] + dist * std::cos(pitch) * std::cos(yaw)};
+    Scene scene;
+    scene.has_eye = true, std::copy(eye, eye + 3, scene.eye);
+    scene.sees_rooms = a.flag("far_rooms", true);
+    if (!ortho_view) {  // a cone about the corners of the view
+      const double tall = std::tan(a.num("fov", 37) * M_PI / 360);
+      double len = 0;
+      for (int i = 0; i < 3; ++i) len += (target[i] - eye[i]) * (target[i] - eye[i]);
+      for (int i = 0; i < 3; ++i) scene.look[i] = (target[i] - eye[i]) / std::sqrt(len);
+      scene.cone = 1 / std::sqrt(1 + tall * tall * (1 + aspect * aspect));
+    }
+    if (ctx.gather) ctx.gather(scene);
+    if (scene.meshes.empty() && scene.windows.empty()) present(ctx, scene);
+    double up[3] = {0, 1, 0};
+    if (std::fabs(pitch) > 89.5 * M_PI / 180) up[0] = 0, up[1] = 0, up[2] = -1;
+    M4 view = look_at(eye, target, up);
+    // On a real planet the view reaches the mountains behind the horizon, and
+    // starts where the first of them can be.
+    double nearest = .5, farthest = dist * 6 + 1200, globe = 0, out = 0;
+    if (auto ps = ctx.records.find("planet.state"); ps != ctx.records.end() && ps->second.is_object() && ps->second.text("mode", "") == "real" && !ortho_view) {
+      globe = ps->second.num("radius", 0);
+      const double mid = (n - 1) / 2., tall = 1.6 * ps->second.num("relief", 0);
+      out = std::max(0., std::sqrt((eye[0] - mid) * (eye[0] - mid) + (eye[1] + globe) * (eye[1] + globe) + (eye[2] - mid) * (eye[2] - mid)) - globe);
+      nearest = std::max(clamp(.02 * dist, .5, 2), .6 * (out - tall));
+      farthest = std::max(farthest, std::sqrt(out * (out + 2 * globe)) + std::sqrt(tall * (tall + 2 * globe)));
+    }
+    M4 proj = ortho_view ? ortho(n / 2.0 * std::max(1.0, aspect), n / 2.0 * std::max(1.0, 1 / aspect), .1, dist * 4 + 1000)
+                         : perspective(a.num("fov", 37) * M_PI / 180, aspect, nearest, farthest);
+    fr.vp = mul(proj, view);
+    Light& L = fr.light;
+    Lighting sky = daylight(ctx, a, L, globe, out, ortho_view);
+    Heaven& over = sky.over;
+    Json& weather = sky.weather;
+    const bool cloudy = sky.cloudy, lightning = sky.flash && sky.flash->is_object();
+    const Json* flash = sky.flash;
+    const double space = sky.space, air_high = sky.air_high;
+    for (int i = 0; i < 3; ++i) L.eye[i] = float(eye[i]);
+    const double tall = std::tan(a.num("fov", 37) * M_PI / 360);
+    show_lamps(scene, L, 2 * tall / fr.h, ortho_view ? n * std::max(1.0, 1 / aspect) / fr.h : 0);
+    const render::Dive dive(ctx, eye, !ortho_view);
+    if (dive.depth() > 0)  // the light that comes through the surface is worked out afterwards
+      for (Mesh& m : scene.meshes)
+        if (m.name == "water" || m.name.rfind("water.", 0) == 0) m.casts_shadow = false;
+    double ahead[3];
+    for (int i = 0; i < 3; ++i) ahead[i] = -view[i * 4 + 2];
+    Mesh panes;
+    const auto windows = interiors_.seen(scene, fr.vp.data(), eye, ahead, ortho_view, panes);
+    if (!windows.empty()) scene.add(std::move(panes));
+    take_rooms(ctx, scene, windows);
+    Triangles tris(scene, fr.vp);
+    overhead(fr, sky, tris);
     for (int i = 0; i < 3; ++i) fr.eye[i] = eye[i], fr.look[i] = -view[i * 4 + 2];
     fr.parallel = ortho_view;
     fr.wide = ortho_view ? n / 2.0 * std::max(1.0, aspect) : tall * aspect, fr.high = ortho_view ? n / 2.0 * std::max(1.0, 1 / aspect) : tall;
@@ -1989,25 +2342,10 @@ class Render : public Engine {
         }
       } else fill_sky(fr.around, firmament, eye, cloudy);
       fill_waves(fr.around, weather, 2 * tall / fr.h);
-    }
+    } else if (!tris.wet && std::any_of(windows.begin(), windows.end(), [](const Window* w) { return w->glass > 0; }))
+      fill_sky(fr.around, firmament, eye, cloudy);  // for the panes to mirror
     if (!ortho_view) fill_mist(ctx, fr.around, L, weather);
-    // Tables of what stands in their light for the lamps that reach nearest to
-    // the eye and what it looks at.
-    std::vector<Lamp> near = scene.lamps;
-    std::vector<std::pair<double, size_t>> order;
-    for (size_t i = 0; i < near.size(); ++i) {
-      const Lamp& l = near[i];
-      if (render::Lampshades::suits(l)) order.push_back({std::min(std::hypot(l.at[0] - eye[0], l.at[1] - eye[1], l.at[2] - eye[2]), std::hypot(l.at[0] - target[0], l.at[1] - target[1], l.at[2] - target[2])) - l.reach, i});
-    }
-    std::sort(order.begin(), order.end());
-    for (size_t i = shadow_size ? size_t(render::Lampshades::kMost) : 0; i < order.size(); ++i) near[order[i].second].cast = 0;
-    fill_lamps(fr.around, scene.lamps, shades_.of(scene, near, ground_of(ctx)), n);
-    for (size_t k = 12; k < tris.vertices.size(); k += kVertex)
-      if (tris.vertices[k] > 0) {  // some sheen
-        fr.around.q[13] = float(fr.around.q.size());
-        fr.around.q.insert(fr.around.q.end(), render::kSheenAlbedo, render::kSheenAlbedo + 1024);
-        break;
-      }
+    light_lamps(ctx, fr.around, scene, tris, eye, target, shadow_size);
     bool optics_gpu = false;
     const auto water = std::find_if(scene.meshes.begin(), scene.meshes.end(), [](const Mesh& m) { return m.name == "water"; });
     if (tris.wet && dive.depth() <= 0 && water != scene.meshes.end()) {
@@ -2022,6 +2360,12 @@ class Render : public Engine {
       }
       if (!ready) render::coastal_appearance(ctx, *water, fr.around, water_units, false);
     }
+    if (!windows.empty()) {  // last, so that what is told by its place in the table stays small
+      auto& q = fr.around.q;
+      q[38] = ortho_view ? 0.f : float(2 * tall / fr.h), q[39] = ortho_view ? float(2 * fr.high / fr.h) : 0.f;
+      for (int i = 0; i < 3; ++i) q[size_t(40 + i)] = float(ahead[i]);
+      interiors_.lay(fr.around, windows, L.sky);
+    }
     std::vector<float> rgba;
     std::string device = "cpu";
     if (ctx.device == "gpu" && !meter) {
@@ -2033,7 +2377,7 @@ class Render : public Engine {
         ctx.notes.push_back(std::string("render gpu unavailable: ") + e.what());
       }
     }
-    if (device == "cpu") cpu(fr, tris, ss, rgba);
+    if (device == "cpu") fr.around.settle(), cpu(fr, tris, ss, rgba);
     // Sky behind uncovered pixels, in linear light while clouds are laid over it.
     std::vector<float> behind(size_t(fr.w) * fr.h * 3);
     double look[3], side[3], rise[3];  // the rows of the view matrix
@@ -2143,6 +2487,7 @@ class Render : public Engine {
       r["water_optics"] = "coastal";
       r["caustic_device"] = optics_gpu ? "gpu" : "cpu";
     }
+    if (!windows.empty()) r["windows"] = windows.size(), r["rooms_taken"] = rooms_taken_;
     r["cloud_rays"] = double(rays);
     if (rays) r["cloud_device"] = cloud_gpu ? "gpu" : "cpu";
     if (dive.depth() > 0) r["under_water"] = dive.depth();

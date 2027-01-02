@@ -6995,6 +6995,7 @@ def outputs_are_what_is_declared():
         w.call("hydro.ripples", x=34, z=24, size=12, cell=.1)
         w.call("render.texture", kind="concrete", size=64)
         w.call("render.lampshades", lamps=[dict(at=[8, 60, 8], reach=5)])
+        w.call("render.capture", name="hut", at=[8, 60, 8], width=2, height=2, depth=2, tile=32, guide=16)
         who = w.call("physics.add", shape="capsule", radius=.2, height=.92, upright=True, position=[32, 1, 24])["id"]
         grub = w.call("physics.add", shape="convex", points=grub_sack(1.4), position=[20, .35, 22], material="wood")["id"]
         w.call("fauna.embody", of=grub, body={"preset": "giant_grub", "params": {"length": 1.4, "girth": .42}}, roam=1, slime=.6)
@@ -9710,6 +9711,424 @@ def footsteps_splashes_rain_wind_fire_and_thunder_are_heard():
         w.call("load", data=saved)
         b = w.call("sound.state")
         assert all(a[k] == b[k] for k in ("on", "at", "yaw", "rate", "full", "keep", "begun")), (a, b)
+
+
+# An open room 4 m wide, 3 m high and 4 m deep behind an opening in z = 0, with
+# things standing in it at several depths.
+def room_meshes(card=False):
+    meshes = []
+
+    def quad(a, b, c, d, colour):
+        meshes.append(dict(name="q%d" % len(meshes), positions=[v for p in (a, b, c, d) for v in p], colors=list(colour) * 4, indices=[0, 1, 2, 0, 2, 3]))
+
+    def box(x0, x1, y0, y1, z0, z1, colour):
+        quad((x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1), colour)
+        quad((x1, y0, z0), (x0, y0, z0), (x0, y1, z0), (x1, y1, z0), colour)
+        quad((x0, y0, z0), (x0, y0, z1), (x0, y1, z1), (x0, y1, z0), colour)
+        quad((x1, y0, z1), (x1, y0, z0), (x1, y1, z0), (x1, y1, z1), colour)
+        quad((x0, y1, z1), (x1, y1, z1), (x1, y1, z0), (x0, y1, z0), colour)
+        quad((x0, y0, z0), (x1, y0, z0), (x1, y0, z1), (x0, y0, z1), colour)
+
+    quad((-2, 0, -4), (2, 0, -4), (2, 3, -4), (-2, 3, -4), (.55, .5, .4))  # back wall
+    quad((-2, 0, 0), (-2, 0, -4), (-2, 3, -4), (-2, 3, 0), (.45, .12, .1))
+    quad((2, 0, -4), (2, 0, 0), (2, 3, 0), (2, 3, -4), (.1, .22, .45))
+    quad((-2, 0, 0), (2, 0, 0), (2, 0, -4), (-2, 0, -4), (.3, .2, .12))  # floor
+    quad((-2, 3, -4), (2, 3, -4), (2, 3, 0), (-2, 3, 0), (.7, .7, .66))
+    for i in range(6):  # a pattern on the back wall
+        for j in range(4):
+            if (i + j) % 2:
+                x, y = -1.8 + i * .6, .5 + j * .55
+                quad((x, y, -3.98), (x + .6, y, -3.98), (x + .6, y + .55, -3.98), (x, y + .55, -3.98), (.12, .3, .16))
+    box(-1.5, -.3, 0, .8, -2.6, -1.7, (.6, .35, .1))  # a chest
+    box(.5, 1.7, .9, 1.0, -2.2, -1.3, (.75, .7, .6))  # a table
+    for x in (.55, 1.57):
+        for z in (-2.15, -1.43):
+            box(x, x + .08, 0, .9, z, z + .08, (.25, .2, .15))
+    box(.9, 1.15, 1.0, 1.4, -1.9, -1.65, (.8, .1, .1))
+    box(-.25, -.1, 0, 1.9, -1.1, -.95, (.1, .1, .12))  # a lamp stand and its shade
+    box(-.45, .1, 1.9, 2.25, -1.3, -.75, (.9, .75, .3))
+    box(-2, -1.3, 1.4, 1.5, -3.9, -2.9, (.5, .5, .55))  # shelves
+    box(-2, -1.3, 2.1, 2.2, -3.9, -2.9, (.5, .5, .55))
+    if card:
+        quad((.7, 1.7, -.01), (1.0, 1.7, -.01), (1.0, 2.0, -.01), (.7, 2.0, -.01), (0, 1, 0))
+    return meshes
+
+
+ROOM = dict(name="study", at=[0, 1.5, 0], width=4, height=3, depth=4)
+WINDOW = dict(room="study", at=[0, 1.5, 0], width=4, height=3, glass=0)
+# None of them where a camera of the capture stands.
+ROOM_VIEWS = [(12, 6, 8), (-30, 10, 7), (45, 0, 7), (-44, 28, 6.5), (8, -12, 3), (27, 18, 2.6)]
+
+
+def room_shot(w, view, size=(320, 240)):
+    yaw, pitch, distance = view
+    r = w.call("render.image", width=size[0], height=size[1], target=[0, 1.5, 0], yaw=yaw, pitch=pitch, distance=distance,
+               fog=0, ignore_weather=True, encode="base64")
+    raw = png_ok(base64.b64decode(r["png_base64"]), pixels=True)
+    return [raw[y * (size[0] * 3 + 1) + 1:(y + 1) * (size[0] * 3 + 1)] for y in range(size[1])]
+
+
+def pane_points(view, size=(320, 240), margin=2):
+    """The pixels that look through the opening, and where in it: (x, y, u, v)."""
+    yaw, pitch, distance = math.radians(view[0]), math.radians(view[1]), view[2]
+    back = (math.cos(pitch) * math.sin(yaw), math.sin(pitch), math.cos(pitch) * math.cos(yaw))
+    eye = [t + distance * b for t, b in zip((0, 1.5, 0), back)]
+    f = [-b for b in back]
+    s = (-f[2], 0, f[0])
+    s = [c / math.hypot(s[0], s[2]) for c in s]
+    u = (s[1] * f[2] - s[2] * f[1], s[2] * f[0] - s[0] * f[2], s[0] * f[1] - s[1] * f[0])
+    tall, (w, h) = math.tan(math.radians(37) / 2), size
+
+    def at(x, y):
+        px, py = (x / w * 2 - 1) * tall * w / h, (1 - y / h * 2) * tall
+        d = [f[i] + s[i] * px + u[i] * py for i in range(3)]
+        if d[2] >= 0:
+            return None
+        k = -eye[2] / d[2]
+        return (eye[0] + d[0] * k + 2) / 4, (3 - eye[1] - d[1] * k) / 3
+    out = []
+    for y in range(h):
+        for x in range(w):
+            around = [at(x + .5 + a, y + .5 + b) for a in (-margin, margin) for b in (-margin, margin)]
+            if all(p and 0 < p[0] < 1 and 0 < p[1] < 1 for p in around):
+                out.append((x, y) + at(x + .5, y + .5))
+    return out
+
+
+def room_world(device="cpu", card=False):
+    w = Tessera("render", size=33, device=device)
+    w.call("submit", meshes=room_meshes(card))
+    return w
+
+
+def room_pictures(views, card=False, device="cpu"):
+    """The real room from each view, then the same through one window: (truth, shown, what capture said, the photos)."""
+    with room_world(device, card) as w:
+        truth = [room_shot(w, v) for v in views]
+        start = time.time()
+        told = w.call("capture", **ROOM)
+        told["seconds"] = time.time() - start
+        photos, (count, comps, _) = w.view("render.interior")
+        photos = (list(photos), comps)
+        w.call("submit", clear=True)
+        w.call("windows", windows=[WINDOW])
+        return truth, [room_shot(w, v) for v in views], told, photos
+
+
+def flat_error(truth, points, photos, told):
+    """Mean error of the middle photo alone, laid on the opening."""
+    (data, comps), w, h = photos, told["tile"], told["tile_height"]
+    first, total = 12 * w * h, 0
+    for x, y, u, v in points:
+        gx, gy = min(max(u * w - .5, 0), w - 1.001), min(max(v * h - .5, 0), h - 1.001)
+        i, j = int(gx), int(gy)
+        tx, ty = gx - i, gy - j
+        for c in range(3):
+            def p(a, b):
+                return data[(first + (j + b) * w + i + a) * comps + c]
+            light = ((p(0, 0) * (1 - tx) + p(1, 0) * tx) * (1 - ty) + (p(0, 1) * (1 - tx) + p(1, 1) * tx) * ty) * told["white"]
+            total += abs(255 * min(light, 1) ** (1 / 2.2) - truth[y][x * 3 + c])
+    return total / (3 * len(points))
+
+
+def pane_error(a, b, points):
+    return sum(abs(a[y][x * 3 + c] - b[y][x * 3 + c]) for x, y, *_ in points for c in range(3)) / (3 * len(points))
+
+
+@test
+def rooms_seen_through_windows_match_the_room():
+    truth, shown, told, photos = room_pictures(ROOM_VIEWS)
+    assert told["past_back"] < .002 and "note" not in told and told["bytes"] > 0, told
+    measured = []
+    for view, a, b in zip(ROOM_VIEWS, truth, shown):
+        points = pane_points(view)
+        assert len(points) > 5000, (view, len(points))
+        measured.append((round(pane_error(a, b, points), 2), round(flat_error(a, points, photos, told), 2)))
+    print("room: capture %.2f s, %d bytes, past_back %.5f; (window, flat) error per view %s" % (told["seconds"], told["bytes"], told["past_back"], measured))
+    assert all(e <= 6 and flat >= 3 * e for e, flat in measured), measured
+
+
+@test
+def windows_share_a_room_by_parts():
+    view = (25, 8, 7)
+    with room_world() as w:
+        w.call("capture", **ROOM)
+        w.call("submit", clear=True)
+        w.call("windows", windows=[WINDOW])
+        whole = room_shot(w, view)
+        parts = [(.05, .1, .35, .9), (.5, .3, .95, .65)]
+        w.call("windows", clear=True, windows=[dict(WINDOW, part=list(p), width=(p[2] - p[0]) * 4, height=(p[3] - p[1]) * 3,
+                                                    at=[(p[0] + p[2]) * 2 - 2, 3 - (p[1] + p[3]) * 1.5, 0]) for p in parts])
+        cut = room_shot(w, view)
+        for u0, v0, u1, v1 in parts:
+            points = [p for p in pane_points(view) if u0 + .01 < p[2] < u1 - .01 and v0 + .01 < p[3] < v1 - .01]
+            assert len(points) > 500 and pane_error(whole, cut, points) < .6, (len(points), pane_error(whole, cut, points))
+
+
+@test
+def things_on_the_glass_stay_put():
+    truth, shown, _, _ = room_pictures(ROOM_VIEWS[:4], card=True)
+
+    def middle(image):
+        at = [(x, y) for y, row in enumerate(image) for x in range(len(row) // 3)
+              if row[x * 3 + 1] > 120 and row[x * 3] < 60 and row[x * 3 + 2] < 60]
+        assert len(at) > 100, len(at)
+        return sum(p[0] for p in at) / len(at), sum(p[1] for p in at) / len(at), len(at)
+    for a, b in zip(truth, shown):
+        p, q = middle(a), middle(b)
+        assert math.hypot(p[0] - q[0], p[1] - q[1]) < 1 and abs(p[2] - q[2]) < .15 * p[2], (p, q)
+
+
+@test
+def windows_are_checked_before_they_are_taken():
+    view = ROOM_VIEWS[0]
+    with room_world() as w:
+        before = room_shot(w, view)
+
+        def refused(op, **args):
+            try:
+                w.call(op, **args)
+            except TesseraError:
+                return True
+            return False
+        assert refused("windows", windows=[WINDOW]), "no room yet"
+        for bad in (dict(name=""), dict(width=0), dict(depth=-1), dict(tile=10), dict(tile=1000), dict(guide=4), dict(white=0), dict(at=[0, 0])):
+            assert refused("capture", **dict(ROOM, **bad)), bad
+        assert refused("windows", windows=[WINDOW]), "nothing was kept"
+        w.call("capture", **ROOM)
+        for bad in (dict(room="none"), dict(at=[0, 1]), dict(width=0), dict(part=[.5, 0, .2, 1]), dict(part=[0, 0, 2, 1]), dict(glass=2), dict(gain=-1), dict(gain=[1, 1])):
+            assert refused("windows", windows=[WINDOW, dict(WINDOW, **bad)]), bad
+        assert room_shot(w, view) == before, "a refused list changes nothing"
+        w.call("windows", windows=[WINDOW])
+        assert room_shot(w, view) != before
+        w.call("windows", clear=True)
+        assert room_shot(w, view) == before
+        # A window seen from behind is not drawn.
+        w.call("windows", windows=[dict(WINDOW, yaw=180)])
+        assert room_shot(w, view) == before
+
+
+@test
+def gpu_rooms_match_cpu():
+    with Tessera(size=33, device="auto") as probe:
+        if probe.call("devices")["in_use"] != "gpu":
+            return
+    shots = []
+    for device in ("cpu", "gpu"):
+        with room_world(device) as w:
+            w.call("capture", **ROOM)
+            w.call("submit", clear=True)
+            w.call("windows", windows=[dict(WINDOW, glass=1)])
+            shots.append([room_shot(w, v) for v in ROOM_VIEWS])
+    means = [round(pane_error(a, b, pane_points(v)), 3) for v, a, b in zip(ROOM_VIEWS, *shots)]
+    print("rooms cpu/gpu mean difference per view", means)
+    assert max(means) < 2, means
+
+
+def far_building(kind, rooms, hour, device="cpu"):
+    """One building at the middle of level land: the world and how high it stands."""
+    w, _, g = (furnished(kind, hour, device) if rooms else (Tessera(size=65, seed=5, device=device), None, None))
+    if not rooms:
+        w.call("terrain.generate", amplitude=0)
+        w.call("weather.reset", hour=hour, day_of_year=170, time_scale=0)
+        w.call("weather.set", cloud=.1, rain=0, fog=0)
+        assert w.call("settlement.place", mode="single", type=kind, x=32, z=32, yaw=0, clear=True)["ok"]
+        g = w.channel("terrain.height")[0][32 * 65 + 32]
+    return w, g
+
+
+def far_shot(w, g, side, yaw=0):
+    """The building from `side` metres beyond where it stops being drawn with its rooms, at one size in the picture."""
+    s = record(w, "settlement.sites")[0]
+    edge = 60 + max(s["w"], s["d"]) / 2
+    flat, pitch = edge + side, 3
+    fov = 2 * math.degrees(math.atan(math.tan(math.radians(5)) * edge / flat))
+    return sky_shot(w, width=320, height=180, fov=fov, target=[32, g + 3, 32], distance=flat / math.cos(math.radians(pitch)), yaw=yaw, pitch=pitch)
+
+
+def pane_mask(pairs):
+    """The pixels inside the windows that show rooms: where such pictures differ from those of shut buildings."""
+    found = {(x, y) for a, b in pairs for y, (p, q) in enumerate(zip(a, b)) for x, (i, j) in enumerate(zip(p, q)) if sum(abs(m - n) for m, n in zip(i, j)) > 9}
+    return sorted((x, y) for x, y in found if all((x + a, y + b) in found for a, b in ((1, 0), (-1, 0), (0, 1), (0, -1))))
+
+
+def mask_error(a, b, mask):
+    return sum(abs(m - n) for x, y in mask for m, n in zip(a[y][x], b[y][x])) / (3 * len(mask))
+
+
+@test
+def far_windows_carry_on_from_the_rooms():
+    for kind in ("house", "shop"):
+        shots = {}
+        for hour in (12, 21):
+            for rooms in (True, False):
+                w, g = far_building(kind, rooms, hour)
+                with w:
+                    if rooms:
+                        shots[hour, "near"] = far_shot(w, g, -.5)[0]
+                    shots[hour, rooms], r = far_shot(w, g, .5)
+                    assert ("windows" in r) == rooms, (kind, r.get("windows"))
+        mask = pane_mask([(shots[h, True], shots[h, False]) for h in (12, 21)])
+        assert len(mask) > 300, (kind, len(mask))
+        for hour in (12, 21):
+            new, old = (mask_error(shots[hour, k], shots[hour, "near"], mask) for k in (True, False))
+            print("far windows", kind, hour, "differ from the room by", round(new, 2), "shut", round(old, 2))
+            assert new < old / 2, (kind, hour, new, old)
+
+
+@test
+def far_windows_follow_the_eye():
+    for kind in ("house", "shop"):
+        shots = {}
+        for rooms in (True, False):
+            w, g = far_building(kind, rooms, 12)
+            with w:
+                for yaw in (-14, 14):
+                    shots[rooms, yaw] = far_shot(w, g, .5, yaw)[0]
+                    if rooms:
+                        shots["near", yaw] = far_shot(w, g, -.5, yaw)[0]
+        masks = {yaw: pane_mask([(shots[True, yaw], shots[False, yaw])]) for yaw in (-14, 14)}
+        # The panes, each by its bounds, in the same order from either side.
+        panes = {}
+        for yaw, mask in masks.items():
+            left, found = set(mask), []
+            while left:
+                group, edge = [], [left.pop()]
+                while edge:
+                    x, y = edge.pop()
+                    group.append((x, y))
+                    for p in ((x + a, y + b) for a in range(-3, 4) for b in range(-3, 4)):
+                        if p in left:
+                            left.discard(p)
+                            edge.append(p)
+                if len(group) > 60:
+                    xs, ys = zip(*group)
+                    found.append((min(xs), min(ys), max(xs), max(ys)))
+            panes[yaw] = sorted(found, key=lambda b: (b[1] // 20, b[0]))
+
+        def crop(image, b):  # 16 by 16 of the pane, so two of different shapes compare
+            return [image[round(b[1] + (b[3] - b[1]) * (j + .5) / 16)][round(b[0] + (b[2] - b[0]) * (i + .5) / 16)] for j in range(16) for i in range(16)]
+
+        def apart(p, q):
+            return sum(abs(m - n) for i, j in zip(p, q) for m, n in zip(i, j)) / (3 * len(p))
+
+        assert panes[-14] and len(panes[-14]) == len(panes[14]), (kind, panes)
+        # Seen from one side, the window is like the room seen from that side more than from the other.
+        own = other = 0
+        for a, b in zip(panes[-14], panes[14]):
+            for yaw, mine, theirs in ((-14, a, b), (14, b, a)):
+                real = crop(shots["near", yaw], mine)
+                own += apart(crop(shots[True, yaw], mine), real)
+                other += apart(crop(shots[True, -yaw], theirs), real)
+        print("far windows", kind, "against the room from the same side", round(own, 1), "from the other", round(other, 1))
+        assert own < .85 * other, (kind, own, other)
+
+
+@test
+def far_rooms_are_taken_once_for_buildings_alike():
+    with Tessera(size=65, seed=5) as w:
+        w.call("terrain.generate", amplitude=0)
+        w.call("weather.reset", hour=12, day_of_year=170, time_scale=0)
+        w.call("weather.set", cloud=.1, rain=0, fog=0)
+
+        def build(x):
+            assert w.call("settlement.place", mode="single", type="house", x=x, z=32, yaw=0, rooms=True, clear=False, w=8, d=7, floors=2, style="brick", shape="rect")["ok"]
+
+        def shot():
+            return sky_shot(w, width=160, height=100, fov=30, target=[32, 4, 32], distance=90, pitch=5)[1]
+
+        build(24)
+        first = shot()
+        assert first["windows"] > 0 and first["rooms_taken"] > 0, first["windows"]
+        build(40)
+        both = shot()
+        assert both["windows"] > first["windows"], (first["windows"], both["windows"])
+        a, b = record(w, "settlement.sites")
+        if all(a.get(k) == b.get(k) for k in ("style", "shape", "w", "d", "floors", "mirror")):
+            assert both["rooms_taken"] == 0, both["rooms_taken"]
+        else:
+            raise AssertionError(("not alike", a, b))
+        w.call("weather.set", hour=22)
+        night = shot()
+        assert night["rooms_taken"] == 0 and night["windows"] == both["windows"], night
+
+
+@test
+def far_rooms_stop_at_two_dozen_with_the_nearest():
+    with Tessera(size=129, seed=5) as w:
+        w.call("terrain.generate", amplitude=0)
+        w.call("weather.reset", hour=22, day_of_year=170, time_scale=0)
+        w.call("weather.set", cloud=.1, rain=0, fog=0)
+        # Ten houses of ten plans, each further from the eye than the last.
+        spots = [(22 + 10.5 * i, 72 - 5 * i) for i in range(10)]
+        for i, (x, z) in enumerate(spots):
+            assert w.call("settlement.place", mode="single", type="house", x=x, z=z, yaw=0, rooms=True, clear=False, w=8 + .05 * i, d=7, floors=2, style="brick", shape="rect")["ok"]
+        view = dict(width=640, height=360, fov=46, target=[64, 3, 45], distance=95, pitch=6, yaw=0)
+        shut, r = sky_shot(w, far_rooms=False, **view)
+        assert "windows" not in r, r.keys()
+        seen, r = sky_shot(w, **view)
+        assert r["rooms_taken"] == 24, ("more rooms in view than are shown", r["rooms_taken"])
+        # The columns of each house, and how many of its pixels its rooms changed.
+        half = math.tan(math.radians(23)) * 640 / 360
+        eye = (64, 45 + 95 * math.cos(math.radians(6)))
+        changed, far = [], []
+        for i, (x, z) in enumerate(spots):
+            deep = eye[1] - z - 3.5
+            left, right = (int(320 + (x + side - eye[0]) / deep / half * 320) for side in (-4.6, 4.6))
+            changed.append(sum(sum(abs(a - b) for a, b in zip(shut[y][c], seen[y][c])) > 9 for y in range(360) for c in range(max(left, 0), min(right, 640))))
+            far.append(math.hypot(x - eye[0], z - eye[1]))
+        print("far rooms shown by house, nearest first:", [changed[i] for i in sorted(range(10), key=far.__getitem__)])
+        order = sorted(range(10), key=far.__getitem__)
+        shown = [changed[i] > 20 for i in order]
+        assert shown[0] and not shown[-1] and shown == sorted(shown, reverse=True), (shown, changed)
+        # A house past the count glows as it did.
+        assert changed[order[-1]] == 0 and any(max(shut[y][x]) > 120 for y in range(360) for x in range(640)), changed
+
+
+@test
+def a_village_without_rooms_has_no_windows_to_see_through():
+    with Tessera(size=65, seed=5) as w:
+        w.call("terrain.generate", amplitude=0)
+        w.call("weather.reset", hour=21, day_of_year=170, time_scale=0)
+        w.call("settlement.develop", x=32, z=32, radius=28, density="village", seed=3)
+        r = sky_shot(w, width=160, height=100, fov=37, target=[32, 2, 32], distance=130, pitch=14)[1]
+        assert "windows" not in r and "rooms_taken" not in r, r.keys()
+        w.call("settlement.furnish", group=record(w, "settlement.sites")[0]["group"])
+
+        def scene():
+            with zipfile.ZipFile(os.path.join(TMP, "far.zip")) as z:
+                return z.read("scene.glb")
+
+        w.export(os.path.join(TMP, "far.zip"))
+        before = scene()
+        assert sky_shot(w, width=160, height=100, fov=37, target=[32, 2, 32], distance=130, pitch=14)[1]["windows"] > 0
+        w.export(os.path.join(TMP, "far.zip"))
+        assert scene() == before, "a picture changes nothing that is exported"
+
+
+@test
+def gpu_far_rooms_match_cpu():
+    with Tessera(size=33, device="auto") as probe:
+        if probe.call("devices")["in_use"] != "gpu":
+            return
+    shots = {}
+    FAR_VIEWS = [(12, 20, 130), (12, 110, 100), (21, 110, 100), (21, 20, 130), (12, 20, 130)]
+    for device in ("cpu", "gpu"):
+        with Tessera(size=65, seed=5, device=device) as w:
+            w.call("terrain.generate", amplitude=0)
+            w.call("weather.reset", hour=12, day_of_year=170, time_scale=0)
+            w.call("weather.set", cloud=.1, rain=0, fog=0)
+            w.call("settlement.develop", x=32, z=32, radius=28, density="village", seed=3, rooms=True)
+            # One after another, so that what the device keeps from the last picture is tried.
+            for view in FAR_VIEWS:
+                w.call("weather.set", hour=view[0])
+                shots[device, view], r = sky_shot(w, width=240, height=150, fov=37, target=[32, 2, 32], distance=view[2], pitch=14, yaw=view[1])
+                assert r["windows"] > 0, r.keys()
+    for view in FAR_VIEWS:
+        a, b = shots["cpu", view], shots["gpu", view]
+        mean = sum(abs(m - n) for p, q in zip(a, b) for i, j in zip(p, q) for m, n in zip(i, j)) / (3 * 240 * 150)
+        print("far rooms cpu/gpu mean difference", view, round(mean, 3))
+        assert mean < 2, (view, mean)
 
 
 @test

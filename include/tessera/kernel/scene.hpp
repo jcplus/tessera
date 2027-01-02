@@ -140,6 +140,30 @@ struct Lamp {
   std::string from;           // the engine it came from
 };
 
+// A window with a room behind it, which a renderer draws from what it holds of
+// the room of that name. It shows `part` of the room's opening, u0 v0 u1 v1
+// from the top left.
+struct Window {
+  float at[3] = {0, 0, 0};    // middle of the pane
+  float face[3] = {0, 0, 1};  // outward normal, level
+  float width = 1, height = 1;
+  float part[4] = {0, 0, 1, 1};
+  float gain[3] = {1, 1, 1};  // of the colour of the room
+  float glass = 1;            // 0 for none .. 1 a pane that mirrors the sky
+  float day = 0;              // share of the light of the sky added to the gain
+  std::string room;
+  std::string from;           // the engine it came from
+};
+
+// A room that a renderer has to photograph before windows can show it: the
+// opening in the axes of the mesh, which is a building with its rooms.
+struct RoomView {
+  float at[3] = {0, 0, 0};    // middle of the opening, the room's wall inside
+  float face[3] = {0, 0, 1};  // the way out of the room, level
+  float width = 1, height = 1, depth = 1;
+  std::shared_ptr<const Mesh> mesh;
+};
+
 // Smoke and flames as a box of cells, x running fastest, then y, then z.
 struct Volume {
   std::string name;
@@ -156,6 +180,9 @@ struct Scene {
   std::vector<Mesh> meshes;
   std::vector<Lamp> lamps;
   std::vector<Volume> volumes;
+  std::vector<Window> windows;
+  std::map<std::string, RoomView> rooms;  // by the name windows give them
+  bool sees_rooms = false;                // whether the asker can draw windows
   // Instances reference a mesh by name. A mesh with no instances is drawn once
   // at the origin.
   std::map<std::string, std::vector<Instance>> instances;
@@ -165,6 +192,9 @@ struct Scene {
   // Where it is looked at from, if known, for what is drawn finer near by.
   bool has_eye = false;
   double eye[3] = {0, 0, 0};
+  // The way the view looks and the cosine of the half angle of a cone that
+  // holds it; -1 for all round.
+  double look[3] = {0, 0, 0}, cone = -1;
   // Radians that a pixel of the picture spans, 0 if not known: what has moved
   // by less than half of one since it was last made may stay as it was.
   double pixel = 0;
@@ -179,6 +209,10 @@ struct Scene {
   void shine(Lamp l) {
     l.from = from;
     lamps.push_back(std::move(l));
+  }
+  void glaze(Window w) {
+    w.from = from;
+    windows.push_back(std::move(w));
   }
   const Mesh* find(const std::string& name) const;
 };

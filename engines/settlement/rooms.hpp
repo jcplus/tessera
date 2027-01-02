@@ -59,6 +59,7 @@ struct Interior {
 constexpr int kMostRooms = 300;
 bool has_rooms(const Site& b);  // whether a building of its kind can have any
 const Interior& interior_of(const Site& b);
+int room_behind(const Interior& in, const Pane& p);  // the room a pane is a window of, -1 for none
 Json to_json(const Interior& in);
 
 // inside.cpp

@@ -70,6 +70,9 @@ to each with its own copyright line. Keep this file with every copy of Tessera, 
 - three.js
   Copyright 2010-2026 Three.js Authors
 
+- depth-interior-mapping
+  Copyright (c) 2026 Janek Mann
+
 Under the Apache License 2.0, see LICENSE
 -----------------------------------------
 

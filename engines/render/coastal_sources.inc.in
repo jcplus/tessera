@@ -5,3 +5,6 @@ inline constexpr char kCoastalCaustics[] = R"TESSERA(
 inline constexpr char kCoastalAppearance[] = R"TESSERA(
 @appearance_source@
 )TESSERA";
+inline constexpr char kInteriorLaws[] = R"TESSERA(
+@interior_source@
+)TESSERA";

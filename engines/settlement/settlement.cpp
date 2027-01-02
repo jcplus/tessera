@@ -237,8 +237,6 @@ void Settlement::build_colliders(Context& ctx) {
 }
 #endif
 
-namespace {
-
 std::string mesh_key(const Site& b) {
   char key[240];
   if (is_fort(b.type))
@@ -249,6 +247,8 @@ std::string mesh_key(const Site& b) {
     std::snprintf(key, sizeof key, "settlement.%s.%s.%s%d.%gx%gx%d", b.type.c_str(), b.style.c_str(), b.shape.c_str(), b.mirror, std::round(b.w * 100) / 100, std::round(b.d * 100) / 100, b.floors);
   return key;
 }
+
+namespace {
 
 // Writes settlement.roof: metres from the ground up to the highest roof over
 // each sample, 0 under the open sky.
@@ -288,8 +288,8 @@ void mark_roofs(Context& ctx, const std::vector<Site>& sites) {
 }
 
 // The mesh of a building where it stands.
-Mesh standing(const Context& ctx, const Site& b, double snow, bool inside = false) {
-  Mesh m = is_fort(b.type) ? fortification(b) : building(b, nullptr, snow, inside);
+Mesh standing(const Context& ctx, const Site& b, double snow, bool inside = false, bool seen = false) {
+  Mesh m = is_fort(b.type) ? fortification(b) : building(b, nullptr, snow, inside, seen);
   const float x = float(b.x), y = float(ctx.height(b.x, b.z)), z = float(b.z), c = std::cos(float(b.yaw)), s = std::sin(float(b.yaw));
   for (size_t i = 0; i + 2 < m.positions.size(); i += 3) {
     float *p = &m.positions[i], *q = &m.normals[i];
@@ -345,16 +345,20 @@ void Settlement::present(Context& ctx, Scene& scene) {
   const Channel* rsnow = ctx.find("weather.roof_snow");
   const Channel* moss = ctx.find("flora.moss");
   std::map<std::string, bool> made;
+  std::vector<Glimpse> shown = glimpses(ctx, sites, scene, shells_);
+  std::vector<char> seen_through(sites.size(), 0);
+  for (const Glimpse& g : shown) seen_through[g.site] = 1;
   int number = -1;
   for (const Site& b : sites) {
     const double snow_m = rsnow ? rsnow->data[size_t(ctx.index(b.x, b.z))] : 0.0;
     const int snow_bin = int(std::lround(clamp(snow_m / .12, 0.0, 1.0) * 10));
     const bool inside = seen_inside(b, scene);
-    const std::string key = mesh_key(b) + (inside ? "_in" : "") + (snow_bin > 0 ? "_s" + std::to_string(snow_bin) : "");
+    const bool seen = seen_through[size_t(number + 1)];
+    const std::string key = mesh_key(b) + (inside ? "_in" : seen ? "_seen" : "") + (snow_bin > 0 ? "_s" + std::to_string(snow_bin) : "");
     ++number;
     const bool mossy = plant::mossy(moss, b.x, b.z, std::hypot(b.w, b.d) / 2);
     if (!mossy && !made.count(key)) {
-      Mesh m = is_fort(b.type) ? fortification(b) : building(b, nullptr, snow_bin * .012, inside);
+      Mesh m = is_fort(b.type) ? fortification(b) : building(b, nullptr, snow_bin * .012, inside, seen);
       m.name = key;
       scene.add(std::move(m));
       made[key] = true;
@@ -373,7 +377,7 @@ void Settlement::present(Context& ctx, Scene& scene) {
     }
     in.r = float(shade * (.95 + .1 * tint)), in.g = float(shade * (.96 + .08 * tint)), in.b = float(shade * (.97 + .06 * (1 - tint)));
     if (mossy) {  // no two bear the same moss
-      Mesh m = standing(ctx, b, snow_bin * .012, inside);
+      Mesh m = standing(ctx, b, snow_bin * .012, inside, seen);
       m.name = "settlement.mossy." + std::to_string(number);
       const float tone[3] = {in.r, in.g, in.b};
       for (size_t i = 0; i < m.colors.size(); ++i) m.colors[i] *= tone[i % 3];
@@ -403,7 +407,8 @@ void Settlement::present(Context& ctx, Scene& scene) {
   present_climbers(ctx, sites, scene);
   present_roads(ctx, roads, sites, scene);
   present_bridges(ctx, find_bridges(ctx, roads), scene);
-  present_lights(ctx, roads, sites, scene);
+  present_lights(ctx, roads, sites, scene, shown);
+  for (const Glimpse& g : shown) scene.glaze(g.window);
   present_flags(ctx, scene);
   // Cultivated field lots: plowed soil ridges, golden crop rows, and wooden perimeter fencing.
   auto lots_it = ctx.records.find("settlement.lots");
